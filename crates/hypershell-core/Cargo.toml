@@ -1,0 +1,23 @@
+[package]
+name = "hypershell-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hypershell mechanism library (policy, probe, enforcement)"
+publish.workspace = true
+
+[lib]
+name = "hypershell_core"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+blake3.workspace = true
+base64 = "0.22"
+
+[build-dependencies]
+libc.workspace = true

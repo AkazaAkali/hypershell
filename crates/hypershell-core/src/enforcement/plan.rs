@@ -1,0 +1,446 @@
+use super::{cgroup::CgroupLease, terminal::TerminalLease, LaunchError, LaunchSpec, Stage};
+use crate::{
+    capabilities::{assess, CapabilityAssessment, ProbeReport, Readiness},
+    filesystem,
+    policy::PolicySnapshot,
+};
+use serde::Serialize;
+use std::{
+    ffi::{CStr, CString, OsString},
+    fs::{self, OpenOptions},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Low-level cgroup transport descriptors. Production plans create their own
+/// private managed leaf; external targets cannot substitute limit enforcement.
+#[derive(Debug)]
+pub struct CgroupTarget {
+    pub(super) directory: OwnedFd,
+    pub(super) procs: OwnedFd,
+}
+
+impl CgroupTarget {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let directory = super::internal_fd(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(path)?
+                .into(),
+        )?;
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: a valid live directory descriptor and writable statfs storage.
+        if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful fstatfs initialized stat.
+        if unsafe { stat.assume_init() }.f_type != 0x6367_7270 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cgroup target is not cgroup v2",
+            ));
+        }
+        // SAFETY: the directory remains alive and the static name is NUL terminated.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c"cgroup.procs".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh uniquely owned descriptor.
+        let procs = super::internal_fd(unsafe { OwnedFd::from_raw_fd(fd) })?;
+        Ok(Self { directory, procs })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandlockRuleSpec {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// Parent compilation evidence, not proof that a child has installed it.
+/// Actual restrict/filter installation errors are reported before exec.
+#[derive(Debug, Clone, Serialize)]
+pub struct KernelEnforcementReport {
+    pub observed_abi: u32,
+    pub enforced_abi: u32,
+    pub assessment: CapabilityAssessment,
+    pub outer_listener_conflict: bool,
+    pub seccomp_instructions: usize,
+    pub resource_limits_enforced: bool,
+}
+
+/// Owns every byte and fd needed by the child. Raw argv/envp pointer arrays are
+/// formed only on the launcher thread, immediately before fork, from this data.
+#[derive(Debug)]
+pub struct LaunchPlan {
+    pub(super) snapshot: Arc<PolicySnapshot>,
+    pub(super) executable: CString,
+    pub(super) argv: Vec<CString>,
+    pub(super) envp: Vec<CString>,
+    pub(super) cwd: CString,
+    pub(super) keep_fds: Vec<OwnedFd>,
+    pub(super) cgroup: Option<CgroupTarget>,
+    pub(super) managed_cgroup: Option<CgroupLease>,
+    pub(super) filesystem: Option<filesystem::PreparedFilesystem>,
+    pub(super) terminal: Option<TerminalLease>,
+    pub(super) stdin: Option<Vec<u8>>,
+    landlock_rules: Vec<LandlockRuleSpec>,
+    pub(super) landlock_fd: Option<OwnedFd>,
+    pub(super) seccomp: Vec<libc::sock_filter>,
+    pub(super) enforcement_ready: bool,
+    enforcement_report: Option<KernelEnforcementReport>,
+    #[cfg(test)]
+    pub(super) test_unconfined: bool,
+    pub(super) inject_failure: Option<Stage>,
+    pub(super) setup_timeout: Duration,
+    #[cfg(test)]
+    pub(super) close_range_errno: Option<i32>,
+}
+
+impl LaunchPlan {
+    pub fn prepare(
+        snapshot: Arc<PolicySnapshot>,
+        mut spec: LaunchSpec,
+    ) -> Result<Self, LaunchError> {
+        if snapshot.process().interactive() && spec.terminal.is_none() {
+            return Err(LaunchError::Unsupported("interactive policy requires an exclusively allocated PTY; IPC/SDK terminal transport is not implemented"));
+        }
+        if !snapshot.process().interactive() && spec.terminal.is_some() {
+            return Err(invalid(
+                "terminal requires process.interactive=true in the policy",
+            ));
+        }
+        if spec.terminal.is_some() && spec.stdin.is_some() {
+            return Err(invalid(
+                "stdin cannot be combined with an interactive terminal",
+            ));
+        }
+        let executable = spec.resolve_command(&snapshot)?;
+        let cwd = spec.cwd.as_ref().unwrap();
+        let env = &spec.env;
+        let argv = spec
+            .argv
+            .iter()
+            .map(|value| cstring(value.as_bytes(), "argv contains NUL"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let envp = env
+            .iter()
+            .map(|(key, value)| {
+                let mut bytes = key.as_bytes().to_vec();
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_bytes());
+                cstring(&bytes, "environment contains NUL")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if spec.keep_fds.iter().any(|fd| fd.as_raw_fd() < 3) {
+            return Err(invalid(
+                "keep_fds must not take ownership of stdin/stdout/stderr",
+            ));
+        }
+        let mut landlock_rules = Vec::new();
+        for (paths, writable) in [
+            (snapshot.fs().readonly(), false),
+            (snapshot.fs().writable(), true),
+        ] {
+            landlock_rules.extend(
+                paths
+                    .iter()
+                    .cloned()
+                    .map(|path| LandlockRuleSpec { path, writable }),
+            );
+        }
+        Ok(Self {
+            snapshot,
+            executable: cstring(executable.as_os_str().as_bytes(), "executable contains NUL")?,
+            argv,
+            envp,
+            cwd: cstring(cwd.as_os_str().as_bytes(), "cwd contains NUL")?,
+            keep_fds: spec.keep_fds,
+            cgroup: spec.cgroup,
+            managed_cgroup: None,
+            filesystem: None,
+            terminal: spec
+                .terminal
+                .map(|terminal| {
+                    terminal
+                        .claim()
+                        .map_err(|error| invalid(&error.to_string()))
+                })
+                .transpose()?,
+            stdin: spec.stdin,
+            landlock_rules,
+            landlock_fd: None,
+            seccomp: Vec::new(),
+            enforcement_ready: false,
+            enforcement_report: None,
+            #[cfg(test)]
+            test_unconfined: false,
+            inject_failure: None,
+            setup_timeout: Duration::from_secs(3),
+            #[cfg(test)]
+            close_range_errno: None,
+        })
+    }
+
+    /// Compile supported kernel policy and resource limits in the parent. No caller thread
+    /// is restricted. Successful child installation is still mandatory.
+    pub fn compile_enforcement(mut self, probe: &ProbeReport) -> Result<Self, LaunchError> {
+        self.validate_enforcement_scope(probe)?;
+        self.filesystem = Some(filesystem::prepare(&self.snapshot)?);
+        if self.cgroup.is_some() {
+            return Err(LaunchError::Unsupported("execution requires a fresh private cgroup; external targets cannot supply resource enforcement"));
+        }
+        validate_cgroup_grants(self.snapshot.fs().writable())?;
+        // Probe reports are serializable observations, not authority: query
+        // the running kernel again and never compile above its ABI or ABI3.
+        let actual = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<u8>(),
+                0,
+                1,
+            )
+        };
+        if actual < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let observed = u32::try_from(actual).map_err(|_| invalid("invalid Landlock ABI"))?;
+        let abi = observed.min(probe.abi.unwrap_or(0)).min(3);
+        let mut effective_probe = probe.clone();
+        effective_probe.abi = Some(abi);
+        // Check unrelated requirements before creating any cgroup resources.
+        effective_probe.cgroup_writable = true;
+        let prerequisites = assess(&effective_probe, self.snapshot.requirements());
+        if prerequisites.status == Readiness::FailClosed {
+            return Err(invalid(&format!(
+                "kernel enforcement refused: {:?}",
+                prerequisites.blockers
+            )));
+        }
+        let limits = self.snapshot.limits();
+        self.managed_cgroup =
+            CgroupLease::create_for_current_user(limits.max_memory(), limits.max_processes())?;
+        if let Some(lease) = &self.managed_cgroup {
+            let (directory, procs) = lease.duplicate_target_fds()?;
+            self.cgroup = Some(CgroupTarget { directory, procs });
+        }
+        // Neither probe booleans nor its path confer delegation authority.
+        effective_probe.cgroup_writable = self.managed_cgroup.is_some();
+        let mut assessment = assess(&effective_probe, self.snapshot.requirements());
+        if assessment.status == Readiness::FailClosed {
+            return Err(invalid(&format!(
+                "kernel enforcement refused: {:?}",
+                assessment.blockers
+            )));
+        }
+        if self.managed_cgroup.is_none() {
+            for event in &mut assessment.audit_events {
+                let crate::capabilities::AuditEvent::DegradeUsed { reason, .. } = event;
+                *reason = format!("no current-user cgroup delegation; requested memory={:?}, pids={:?} hard limits are not enforced", limits.max_memory(), limits.max_processes());
+            }
+        }
+        let ruleset = super::landlock::compile(self.filesystem.as_ref().unwrap(), abi)?;
+        let program = super::seccomp::compile(&self.snapshot, abi, self.terminal.is_some())?;
+        self.enforcement_report = Some(KernelEnforcementReport {
+            observed_abi: observed,
+            enforced_abi: abi,
+            assessment,
+            outer_listener_conflict: probe.listener_errno == Some(libc::EBUSY),
+            seccomp_instructions: program.len(),
+            resource_limits_enforced: self.managed_cgroup.is_some(),
+        });
+        self.landlock_fd = Some(ruleset);
+        self.seccomp = program;
+        self.enforcement_ready = true;
+        #[cfg(test)]
+        {
+            self.test_unconfined = false;
+        }
+        Ok(self)
+    }
+
+    fn validate_enforcement_scope(&self, probe: &ProbeReport) -> Result<(), LaunchError> {
+        if !self.keep_fds.is_empty() {
+            return Err(LaunchError::Unsupported(
+                "extra inherited fd capabilities are not supported by enforcement",
+            ));
+        }
+        crate::network::validate_policy(&self.snapshot)?;
+        if self.snapshot.requirements().supervisor_required {
+            return Err(LaunchError::Unsupported(
+                if probe.listener_errno == Some(libc::EBUSY) {
+                    "outer seccomp NEW_LISTENER conflict (EBUSY); required supervisor is unsupported; select an explicit kernel-only profile or use the future broker"
+                } else {
+                    "required seccomp NEW_LISTENER/supervisor is unsupported; select an explicit kernel-only profile or use the future broker"
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn with_cgroup(mut self, target: CgroupTarget) -> Self {
+        // Replacing a target cannot retain a previously compiled proof.
+        self.enforcement_ready = false;
+        self.enforcement_report = None;
+        self.cgroup = Some(target);
+        self
+    }
+    /// Release a never-executed plan with observable cleanup errors.
+    pub(crate) fn discard_prepared(mut self) -> Result<(), LaunchError> {
+        let cgroup = self.managed_cgroup.as_mut().map(|lease| lease.cleanup());
+        let filesystem = self
+            .filesystem
+            .as_mut()
+            .map(|filesystem| filesystem.cleanup());
+        let mut errors = Vec::new();
+        if let Some(Err(error)) = cgroup {
+            errors.push(format!("cgroup discard: {error}"));
+        }
+        if let Some(Err(error)) = filesystem {
+            errors.push(format!("filesystem discard: {error}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")).into())
+        }
+    }
+    pub fn cgroup_path(&self) -> Option<&Path> {
+        self.managed_cgroup.as_ref().map(CgroupLease::path)
+    }
+    pub fn executable(&self) -> &CStr {
+        &self.executable
+    }
+    pub fn argv(&self) -> &[CString] {
+        &self.argv
+    }
+    pub fn environment(&self) -> &[CString] {
+        &self.envp
+    }
+    pub fn cwd(&self) -> &CStr {
+        &self.cwd
+    }
+    pub fn generation(&self) -> u64 {
+        self.snapshot.generation()
+    }
+    pub fn profile_hash(&self) -> &str {
+        self.snapshot.profile_hash()
+    }
+    pub fn landlock_rules(&self) -> &[LandlockRuleSpec] {
+        &self.landlock_rules
+    }
+    pub fn enforcement_ready(&self) -> bool {
+        self.enforcement_ready
+    }
+    pub fn enforcement_report(&self) -> Option<&KernelEnforcementReport> {
+        self.enforcement_report.as_ref()
+    }
+
+    pub(super) fn protect_template(&mut self, pid: u32) -> Result<(), LaunchError> {
+        super::seccomp::protect_process(&mut self.seccomp, pid)?;
+        self.enforcement_report
+            .as_mut()
+            .ok_or_else(|| invalid("clone policy is not compiled"))?
+            .seccomp_instructions = self.seccomp.len();
+        Ok(())
+    }
+}
+
+fn invalid(message: &str) -> LaunchError {
+    LaunchError::InvalidPlan(message.into())
+}
+
+fn validate_cgroup_grants(writable: &[PathBuf]) -> Result<(), LaunchError> {
+    use std::os::unix::ffi::OsStringExt;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    for line in mounts.lines() {
+        let (fields, filesystem) = line
+            .split_once(" - ")
+            .ok_or_else(|| invalid("malformed mountinfo while protecting cgroups"))?;
+        if filesystem.split_whitespace().next() != Some("cgroup2") {
+            continue;
+        }
+        let encoded = fields
+            .split_whitespace()
+            .nth(4)
+            .ok_or_else(|| invalid("missing cgroup mount point"))?
+            .as_bytes();
+        let mut decoded = Vec::new();
+        let mut index = 0;
+        while index < encoded.len() {
+            if encoded[index] == b'\\' {
+                let digits = encoded
+                    .get(index + 1..index + 4)
+                    .ok_or_else(|| invalid("invalid mount point escape"))?;
+                if digits.iter().any(|byte| !(b'0'..=b'7').contains(byte)) {
+                    return Err(invalid("invalid mount point escape"));
+                }
+                let value = (digits[0] - b'0') as u16 * 64
+                    + (digits[1] - b'0') as u16 * 8
+                    + (digits[2] - b'0') as u16;
+                if value == 0 || value > 255 {
+                    return Err(invalid("invalid mount point byte"));
+                }
+                decoded.push(value as u8);
+                index += 4;
+            } else {
+                decoded.push(encoded[index]);
+                index += 1;
+            }
+        }
+        let mount = PathBuf::from(OsString::from_vec(decoded));
+        if writable
+            .iter()
+            .any(|root| root.starts_with(&mount) || mount.starts_with(root))
+        {
+            return Err(invalid(
+                "writable grant overlaps cgroup2 controls and could escape resource limits",
+            ));
+        }
+    }
+    Ok(())
+}
+fn cstring(bytes: &[u8], message: &str) -> Result<CString, LaunchError> {
+    CString::new(bytes).map_err(|_| invalid(message))
+}
+
+#[cfg(test)]
+pub(super) fn test_plan(executable: &str, argv: &[&str]) -> LaunchPlan {
+    use crate::policy::{CompileContext, PolicyCompiler};
+    let snapshot = PolicyCompiler::new(None)
+        .compile_source(
+            "launch-test",
+            "schema=1",
+            &CompileContext {
+                workspace: "/".into(),
+                job_scratch: "/tmp/hypershell-launch-test".into(),
+                home: "/tmp".into(),
+                uid: 1000,
+            },
+            None,
+        )
+        .unwrap();
+    let mut spec = LaunchSpec::new(if argv.is_empty() {
+        vec![executable]
+    } else {
+        argv.to_vec()
+    });
+    spec.cwd = Some("/".into());
+    let mut plan = LaunchPlan::prepare(Arc::new(snapshot), spec).unwrap();
+    plan.executable = CString::new(executable).unwrap();
+    plan.test_unconfined = true;
+    plan
+}

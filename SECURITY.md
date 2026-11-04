@@ -1,0 +1,22 @@
+﻿# Security policy
+
+There is no guaranteed security-response SLA. Reports should identify the exact commit, OS/kernel, architecture, profile and capability probe results.
+
+## Reporting a vulnerability
+
+Do not include exploit details, secrets or sensitive logs in a public issue. Open a private security issue on this repository: [private report](https://gitcode.com/openeuler/hypershell/issues/create?type=security).
+
+That form creates a security issue visible only to the reporter and project members until it is fixed. From the repository Issues page, choose **安全漏洞**, then **报告安全漏洞**. If the private form is unavailable, open an issue that only asks for a private contact channel, and wait for a maintainer before sharing technical details.
+
+Include a minimal reproducer, expected versus observed enforcement, the affected commit and platform, and whether the workload or caller controls the policy. Redact credentials and unrelated host data. There is no guaranteed response deadline.
+
+## Trust boundary and limitations
+
+- The host kernel, runtime installation, calling application and selected policy are trusted. Malicious root or another hostile process with the same UID is outside the threat model. Runtime file validation is not publisher authentication.
+- Unsupported policy obligations fail closed. Any explicitly allowed degradation changes the guarantees; inspect capability results and audit records. A skipped test is not evidence of isolation.
+- Linux default profiles require Landlock ABI 3, seccomp and real systemd user cgroup delegation. A successful probe alone does not establish that a selected policy is ready.
+- `network=host` permits access to loopback, private networks and cloud metadata endpoints. Restricted egress is not implemented. Select `network=none` for offline execution.
+- macOS supports process-group cleanup, not complete descendant containment. Descendants that create another session can escape cancellation. Hard memory/pids limits and PTY are unsupported. `cleanup_completed` confirms only the reported scope; `reaped` remains false on macOS.
+- Abrupt runtime death does not guarantee full descendant or scratch/cgroup cleanup. The normal cleanup contract must not be treated as a crash-recovery guarantee.
+
+See [enforcement](docs/enforcement.md), [network boundaries](docs/network.md), [lifecycle](docs/lifecycle.md) and [filesystem](docs/filesystem.md).

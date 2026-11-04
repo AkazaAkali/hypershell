@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1180" viewBox="0 0 1500 1180" font-family="system-ui, -apple-system, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4b5563"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2b6cb0"/>
+    </marker>
+    <style>
+      .bt{font-size:14px;font-weight:700;fill:#111827}
+      .bd{font-size:12px;fill:#374151}
+      .bl{font-size:15px;font-weight:700;fill:#111827}
+      .note{font-size:11px;fill:#6b7280}
+      .cap{font-size:13px;fill:#4b5563}
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1500" height="1180" fill="#ffffff"/>
+  <text x="750" y="42" text-anchor="middle" font-size="26" font-weight="700" fill="#111827">Hypershell 当前实现架构</text>
+  <text x="750" y="68" text-anchor="middle" class="note">Rust 沙箱运行时 + Python SDK · 依据当前代码：crates/hypershell-core · crates/hypershell · python/hypershell · profiles/</text>
+  <text x="1150" y="100" class="note">实线箭头 = 调用 / 数据流</text>
+  <text x="1150" y="116" class="note">蓝色虚线 = 私有 IPC / exec 关系</text>
+
+  <!-- Band 1: Entry -->
+  <rect x="24" y="100" width="1452" height="130" rx="10" fill="#FFFBF3" stroke="#E7B36A" stroke-dasharray="6 4"/>
+  <text x="40" y="124" class="bl">入口层（不在 TCB）</text>
+  <rect x="44" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
+  <text x="58" y="162" class="bt">CLI · crate hypershell</text>
+  <text x="58" y="182" class="bd">run · check · learn · profile</text>
+  <text x="58" y="198" class="bd">serve --stdio</text>
+  <rect x="401" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
+  <text x="415" y="162" class="bt">Python SDK · python/hypershell</text>
+  <text x="415" y="182" class="bd">Sandbox · Executor · Result</text>
+  <text x="415" y="198" class="bd">client（proto=2 传输）</text>
+  <rect x="758" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
+  <text x="772" y="162" class="bt">策略预设 profiles/*.toml</text>
+  <text x="772" y="182" class="bd">python-code · agent-base</text>
+  <text x="772" y="198" class="bd">jiuwen-swarm · macOS 变体</text>
+  <rect x="1115" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
+  <text x="1129" y="162" class="bt">两种入口 · 同一内核</text>
+  <text x="1129" y="182" class="bd">Agent Guard：run --profile -- CMD</text>
+  <text x="1129" y="198" class="bd">Exec Sandbox：Sandbox.run / Executor</text>
+
+  <!-- Band 2: binary -->
+  <rect x="24" y="270" width="1452" height="160" rx="10" fill="#F3F8FD" stroke="#4E7FB5"/>
+  <text x="40" y="292" class="bl">crate hypershell — Rust 单二进制 / 控制面</text>
+  <rect x="44" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
+  <text x="58" y="332" class="bt">命令解析与分发</text>
+  <text x="58" y="354" class="bd">main.rs · linux_main.rs</text>
+  <text x="58" y="372" class="bd">run_cmd · check · learn</text>
+  <text x="58" y="390" class="bd">profile_cmd</text>
+  <rect x="401" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
+  <text x="415" y="332" class="bt">私有 stdio 服务</text>
+  <text x="415" y="354" class="bd">serve --stdio（proto=2 帧）</text>
+  <text x="415" y="372" class="bd">cli_control · connection</text>
+  <text x="415" y="390" class="bd">pty · 信号转发</text>
+  <rect x="758" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
+  <text x="772" y="332" class="bt">共享 Runtime 入口</text>
+  <text x="772" y="354" class="bd">Runtime::run / prepare</text>
+  <text x="772" y="372" class="bd">execute / wait</text>
+  <text x="772" y="390" class="bd">pool_ensure · shutdown</text>
+  <rect x="1115" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
+  <text x="1129" y="332" class="bt">审计</text>
+  <text x="1129" y="354" class="bd">AuditSink · JSONL</text>
+  <text x="1129" y="372" class="bd">Probe / Policy</text>
+  <text x="1129" y="390" class="bd">Sandbox 事件</text>
+
+  <!-- Band 3: core -->
+  <rect x="24" y="470" width="1452" height="230" rx="10" fill="#F2FAF4" stroke="#4C9A62"/>
+  <text x="40" y="492" class="bl">crate hypershell-core — 机制库（不依赖 CLI / Python）</text>
+  <rect x="44" y="508" width="341" height="174" rx="8" fill="#EAF5EC" stroke="#4C9A62" stroke-width="1.5"/>
+  <text x="58" y="532" class="bt">policy + capabilities</text>
+  <text x="58" y="556" class="bd">PolicyCompiler（TOML 单调合并）</text>
+  <text x="58" y="574" class="bd">→ PolicySnapshot（generation/hash）</text>
+  <text x="58" y="598" class="bd">Capability Probe → Assessment</text>
+  <text x="58" y="616" class="bd">fail-closed · ABI 补偿 / degrade</text>
+  <rect x="401" y="508" width="341" height="174" rx="8" fill="#EAF5EC" stroke="#4C9A62" stroke-width="1.5"/>
+  <text x="415" y="532" class="bt">execution</text>
+  <text x="415" y="556" class="bd">Runtime · ExecBackend</text>
+  <text x="415" y="574" class="bd">Launcher 线程（唯一 fork 点）</text>
+  <text x="415" y="598" class="bd">Pools · Job 注册表</text>
+  <text x="415" y="616" class="bd">收集器 / 回收</text>
+  <rect x="758" y="508" width="341" height="174" rx="8" fill="#EAF5EC" stroke="#4C9A62" stroke-width="1.5"/>
+  <text x="772" y="532" class="bt">enforcement</text>
+  <text x="772" y="556" class="bd">plan（LaunchPlan）· launcher</text>
+  <text x="772" y="574" class="bd">child · landlock · seccomp</text>
+  <text x="772" y="598" class="bd">cgroup · capture · terminal</text>
+  <text x="772" y="616" class="bd">reaper（Linux）/ seatbelt（macOS）</text>
+  <rect x="1115" y="508" width="341" height="174" rx="8" fill="#EAF5EC" stroke="#4C9A62" stroke-width="1.5"/>
+  <text x="1129" y="532" class="bt">跨切面</text>
+  <text x="1129" y="556" class="bd">filesystem（plain/scratch/workspace）</text>
+  <text x="1129" y="574" class="bd">network · unix</text>
+  <text x="1129" y="598" class="bd">protocol（proto=2 schema）</text>
+  <text x="1129" y="616" class="bd">control（Controller）· audit</text>
+
+  <!-- Band 4: backends -->
+  <rect x="24" y="740" width="1452" height="120" rx="10" fill="#F8F3FD" stroke="#8A5DB5"/>
+  <text x="40" y="762" class="bl">执行后端 ExecutionBackend</text>
+  <rect x="130" y="778" width="600" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
+  <text x="146" y="802" class="bt">ExecBackend</text>
+  <text x="146" y="823" class="bd">clone3(INTO_CGROUP | PIDFD) + execve（一次性子进程）</text>
+  <text x="146" y="840" class="bd">用于 Agent Guard 与 Sandbox.run</text>
+  <rect x="770" y="778" width="650" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
+  <text x="786" y="802" class="bt">ZygoteBackend（Linux）</text>
+  <text x="786" y="823" class="bd">python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + Landlock/seccomp 收窄</text>
+  <text x="786" y="840" class="bd">用于 Executor.run(code / path / call)</text>
+
+  <!-- Band 5: kernel enforcement -->
+  <rect x="24" y="890" width="1452" height="120" rx="10" fill="#FEF2F2" stroke="#C0504D"/>
+  <text x="40" y="912" class="bl">内核强制层（Linux；macOS 走 Seatbelt）</text>
+  <rect x="60" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
+  <text x="76" y="952" class="bt">Landlock 路径域</text>
+  <text x="76" y="973" class="bd">默认 ABI3 上限</text>
+  <rect x="410" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
+  <text x="426" y="952" class="bt">seccomp BPF</text>
+  <text x="426" y="973" class="bd">默认 deny 列表</text>
+  <rect x="760" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
+  <text x="776" y="952" class="bt">cgroup v2</text>
+  <text x="776" y="973" class="bd">memory.max / pids.max</text>
+  <rect x="1110" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
+  <text x="1126" y="952" class="bt">macOS 26 arm64：Seatbelt</text>
+  <text x="1126" y="973" class="bd">进程组清理，无 cgroup / PTY</text>
+
+  <!-- Band 6: kernel -->
+  <rect x="24" y="1040" width="1452" height="90" rx="10" fill="#EEF1F4" stroke="#607D8B"/>
+  <text x="40" y="1062" class="bl">OS 内核 / 宿主</text>
+  <rect x="100" y="1076" width="1300" height="40" rx="8" fill="#ECEFF1" stroke="#607D8B" stroke-width="1.5"/>
+  <text x="750" y="1101" text-anchor="middle" class="bd">Linux Kernel（Landlock · seccomp · cgroup v2 · namespaces 可选）　/　macOS XNU（Seatbelt）</text>
+
+  <!-- Arrows: entry -> binary -->
+  <line x1="214" y1="214" x2="214" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="571" y1="214" x2="571" y2="306" stroke="#2b6cb0" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrowBlue)"/>
+  <text x="582" y="264" class="note" fill="#2b6cb0">proto=2 stdio</text>
+  <line x1="928" y1="214" x2="928" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- binary -> core -->
+  <line x1="750" y1="430" x2="750" y2="468" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="763" y="454" class="note">Runtime 统一调用机制库（策略 / 能力 / 执行 / 强制）</text>
+
+  <!-- core -> backends -->
+  <line x1="750" y1="700" x2="750" y2="738" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="763" y="724" class="note">ExecutionBackend 执行</text>
+
+  <!-- backends -> enforcement -->
+  <line x1="750" y1="860" x2="750" y2="888" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="763" y="880" class="note">内核原语</text>
+
+  <!-- enforcement -> kernel -->
+  <line x1="750" y1="1010" x2="750" y2="1038" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="763" y="1030" class="note">系统调用</text>
+
+  <text x="750" y="1162" text-anchor="middle" class="cap">信任计算基 TCB = 内核 + hypershell 二进制 + 用户显式选定的 profile；项目内 hypershell.toml、Agent 代码、生成代码、Python SDK 均不在 TCB 内。</text>
+</svg>

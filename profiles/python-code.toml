@@ -1,0 +1,30 @@
+# Exec baseline. This is policy input; check does not install enforcement.
+schema = 1
+name = "python-code"
+abi_required = 3
+supervisor_required = false
+
+[fs]
+backend = "scratch"
+readonly = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache"]
+# Explicit standard-device capability; writable includes read access.
+writable = ["{job_scratch}", "/dev/null"]
+tmp = "private"
+
+[net]
+mode = "none"
+
+[unix]
+mode = "deny"
+
+[limits]
+max_memory = "512M"
+max_processes = 32
+max_output_bytes = 1048576
+
+[process]
+clean_env = true
+no_new_privs = true
+
+[degrade]
+allow = []

@@ -1,0 +1,4 @@
+# Conservative Exec baseline; no workspace or host network permission.
+schema = 1
+name = "default"
+extends = "python-code"

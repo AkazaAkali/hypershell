@@ -1,0 +1,16 @@
+schema = 1
+name = "python-code"
+[fs]
+backend = "scratch"
+readonly = ["/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/opt/homebrew", "/private/etc"]
+writable = ["{job_scratch}"]
+tmp = "private"
+[net]
+mode = "none"
+[unix]
+mode = "deny"
+[limits]
+max_output_bytes = 1048576
+[process]
+clean_env = true
+cleanup_scope = "process_group"

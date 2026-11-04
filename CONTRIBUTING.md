@@ -1,0 +1,44 @@
+﻿# Contributing
+
+Hypershell aims to be a minimal sandbox. Prefer small, focused changes using existing mechanisms. Discuss compatibility or adapter layers before adding them. Keep unsupported policy obligations fail-closed.
+
+For vulnerabilities, follow [SECURITY.md](SECURITY.md). Use GitHub issues for non-sensitive bugs and proposals, including the revision, platform, reproduction steps and expected behavior.
+
+## Development
+
+Use stable Rust (declared minimum 1.85), rustfmt, Clippy, and Python 3.11+. Run commands from the repository root. Linux AArch64:
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+rustup component add rust-docs
+RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
+export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
+cargo fmt --all -- --check
+cargo clippy --workspace --target aarch64-unknown-linux-musl --all-targets --all-features -- -D warnings
+cargo test --workspace --target aarch64-unknown-linux-musl --all-features
+cargo build --release --target aarch64-unknown-linux-musl
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e 'python[test]'
+python tests/contracts/test_exec.py -v
+python -m pytest -q python/tests
+```
+
+The editable build stages the release runtime. SDK tests need a valid bundled runtime even for import. On native Linux x86_64, use `x86_64-unknown-linux-musl` instead of the AArch64 musl target. On native macOS 26 arm64, use `aarch64-apple-darwin` instead of the musl target, omit the Linux linker setup, and also run `python tests/macos/test_seatbelt.py -v`.
+
+Linux default-profile integration tests require actual user cgroup delegation; consult [delegation setup](docs/cgroup-delegate.md). Report capability skips explicitly. Never loosen production policy to make tests pass.
+
+## Pull requests
+
+- Explain the problem, final behavior, validation performed and platform limitations.
+- Add regression tests for policy, protocol and lifecycle changes. Documentation-only changes need link/example checks, not a full runtime rebuild.
+- Update corresponding English and Chinese README sections together when behavior, commands, progress or risks change.
+- Keep the conservative Rust production-region count within the 14,520-line budget enforced by `tools/loc_gate.py`; report test regions and total Rust lines separately and never hide production code in test paths.
+- Keep commits focused; fold follow-up fixes into the relevant commit with amend and use force-with-lease when updating it. Squash merging is preferred.
+- Do not commit generated binaries, credentials or private host data.
+
+The design and mechanism documents under `docs/` describe current behavior; the README and CLI/SDK guides are the primary references.
+
+## Distribution notices
+
+Repository package builds collect locked Cargo notices and the active Rust toolchain library copyright file. Install `rust-docs`; missing notices fail the build. Collection may download locked dependencies for other targets. Wheel verification checks both notice files, and sdist rebuilds preserve them without Cargo. When distributing the standalone runtime, include `python/THIRD_PARTY_NOTICES.txt` and `python/RUST_LIBRARY_COPYRIGHT.html` from that same build.

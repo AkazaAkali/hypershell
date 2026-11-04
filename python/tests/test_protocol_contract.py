@@ -1,0 +1,58 @@
+"""Compare SDK metadata with actual Rust Serde definitions, not source regexes."""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from hypershell._platform import TARGET
+from hypershell.client import PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_WAIT_MS, REQUIRED_FEATURES
+from hypershell.result import STATES, REASONS, MAX_OUTPUT_BYTES, Result
+from test_sandbox_unit import wire_result
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module")
+def contract():
+    native_test = os.environ.get("HYPERSHELL_TEST_CORE")
+    if native_test:
+        artifact = Path(native_test)
+        assert artifact.is_absolute() and artifact.is_file(), "native core test must be an explicit existing artifact"
+        command = [str(artifact), "protocol::tests::sdk_contract", "--exact", "--nocapture"]
+    else:
+        command = [os.environ.get("CARGO", "cargo"), "test", "--offline", "--locked",
+            "--manifest-path", str(ROOT / "Cargo.toml"), "-p", "hypershell-core", "--target", TARGET,
+            "--lib", "protocol::tests::sdk_contract", "--", "--exact", "--nocapture"]
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(next(line.partition("SDK_CONTRACT=")[2]
+        for line in result.stdout.splitlines() if "SDK_CONTRACT=" in line))
+
+
+def test_sdk_constants_and_enum_sets_match_rust(contract):
+    assert (PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_WAIT_MS) == (
+        contract["proto"], contract["max_frame_bytes"], contract["max_output_bytes"], contract["max_wait_ms"])
+    assert set(STATES) == set(contract["states"])
+    assert set(REASONS) == set(contract["reasons"])
+    assert REQUIRED_FEATURES <= set(contract["features"])
+    for scope in contract["cleanup_scopes"]:
+        reaped = scope == "process_tree"
+        parsed = Result.from_wire("1", wire_result(reaped=reaped,
+            state_history=["exited"] + (["reaped"] if reaped else []),
+            cleanup={"scope":scope,"completed":True}))
+        assert parsed.cleanup_completed
+
+
+def test_schema_fields_and_required_keys_match_serde(contract):
+    schema = json.loads((ROOT / "docs/protocol.schema.json").read_text())
+    definitions = {value["properties"]["type"]["const"]:value for value in schema["$defs"].values()
+        if "properties" in value and "type" in value["properties"]}
+    assert set(definitions) == {sample["value"]["type"] for sample in contract["requests"]}
+    for sample in contract["requests"]:
+        definition = definitions[sample["value"]["type"]]
+        assert set(definition["properties"]) == set(sample["value"])
+        assert set(definition["required"]) == set(sample["required"])
+    assert schema["$defs"]["jobRun"]["properties"]["max_output_bytes"]["anyOf"][0]["maximum"] == MAX_OUTPUT_BYTES
+    assert schema["$defs"]["jobWait"]["properties"]["timeout_ms"]["anyOf"][0]["maximum"] == MAX_WAIT_MS

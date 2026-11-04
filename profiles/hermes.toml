@@ -1,0 +1,5 @@
+# UNVALIDATED PLACEHOLDER: Hermes compatibility has not been certified.
+# Fill private paths only after compatibility measurements; this is not production policy.
+schema = 1
+name = "hermes"
+extends = "agent-base"

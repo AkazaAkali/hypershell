@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77", "wheel>=0.43"]
+build-backend = "_build_backend"
+backend-path = ["tools"]
+
+[project]
+name = "hypershell"
+dynamic = ["version"]
+description = "Python client for the Hypershell out-of-process runtime"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html"]
+authors = [{ name = "Hypershell contributors" }]
+classifiers = ["Operating System :: POSIX :: Linux", "Operating System :: MacOS :: MacOS X", "Programming Language :: Python :: 3", "Programming Language :: Rust"]
+
+[project.urls]
+Repository = "https://gitcode.com/openeuler/hypershell"
+Documentation = "https://gitcode.com/openeuler/hypershell#readme"
+Issues = "https://gitcode.com/openeuler/hypershell/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hypershell*"]
+
+[tool.setuptools.package-data]
+hypershell = ["bin/hypershell", "bin/runtime-origin.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

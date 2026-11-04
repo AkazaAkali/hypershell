@@ -1,0 +1,15 @@
+﻿/target
+**/*.rs.bk
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.python-version
+/python/hypershell/bin/hypershell
+.pytest_cache/
+.idea/
+.vscode/
+*.swp
+output/

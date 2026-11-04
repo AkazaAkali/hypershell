@@ -1,0 +1,1 @@
+(version 1)(deny default)(allow process-exec)(allow file-read*)(deny file-read* (literal "/private/etc/hosts"))

@@ -1,0 +1,16 @@
+# Measured scope: official JiuwenSwarm (workswarm 0.2.7) --help only.
+# Non-production profile: model APIs, tools and complete sessions are unverified.
+# Install the source/virtualenv inside a dedicated workspace; no private host
+# state or credential directory is granted. agent-base supplies the measured
+# workspace/scratch/TTY writes, clean environment, private PTY and Unix deny.
+schema = 1
+name = "jiuwen-swarm"
+extends = "agent-base"
+
+[fs]
+deny = ["{home}/.ssh"]
+
+# Transitional D0-2 permission: IMDS (169.254.169.254), localhost and private
+# networks remain reachable. This profile does not provide restricted egress.
+[net]
+mode = "host"

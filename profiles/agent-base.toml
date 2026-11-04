@@ -1,0 +1,33 @@
+# Guard baseline only. Agent-specific state and credential paths need measurement.
+# WARNING: host networking leaves IMDS, localhost and private networks reachable.
+# This transitional network permission is D0-2, not restricted egress.
+schema = 1
+name = "agent-base"
+abi_required = 3
+supervisor_required = false
+
+[fs]
+backend = "plain"
+readonly = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache"]
+writable = ["{workspace}", "{job_scratch}", "/dev/tty", "/dev/null"]
+deny = ["/var/run/docker.sock", "/run/docker.sock", "/run/user/{uid}/bus"]
+tmp = "private"
+
+[net]
+mode = "host"
+
+[unix]
+mode = "deny"
+
+[limits]
+max_memory = "2G"
+max_processes = 128
+max_output_bytes = 1048576
+
+[process]
+clean_env = true
+no_new_privs = true
+interactive = true
+
+[degrade]
+allow = []

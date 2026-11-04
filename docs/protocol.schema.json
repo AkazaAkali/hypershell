@@ -1,0 +1,568 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hypershell proto=2 client requests",
+  "description": "JSON bodies carried by a four-byte big-endian length-prefixed frame (1..8388608 bytes). Every connection starts with hello; only proto=2 is supported. Structural schema validation does not authorize execution: the private stdio server compiles TOML and applies Runtime checks.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/policyRegister"
+    },
+    {
+      "$ref": "#/$defs/policyForget"
+    },
+    {
+      "$ref": "#/$defs/jobRun"
+    },
+    {
+      "$ref": "#/$defs/jobWait"
+    },
+    {
+      "$ref": "#/$defs/jobKill"
+    },
+    {
+      "$ref": "#/$defs/jobInspect"
+    },
+    {
+      "$ref": "#/$defs/jobList"
+    },
+    {
+      "$ref": "#/$defs/jobForget"
+    },
+    {
+      "$ref": "#/$defs/poolEnsure"
+    },
+    {
+      "$ref": "#/$defs/poolDrop"
+    }
+  ],
+  "$defs": {
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "u32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "optionalString": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "jobId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque job ID returned by this service. Clients must not interpret its representation."
+    },
+    "hello": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "hello"
+        },
+        "proto": {
+          "$ref": "#/$defs/u32"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "proto"
+      ]
+    },
+    "policyRegister": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "policy.register"
+        },
+        "profile": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "source": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "workspace": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "job_scratch": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "project": {
+          "$ref": "#/$defs/optionalString"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "description": "profile selects a server registry name (default python-code); source supplies TOML. Non-null profile and source cannot be supplied together. workspace and job_scratch must be absolute Linux paths when present. project is a TOML overlay which may only tighten the server policy."
+    },
+    "policyForget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "policy.forget"
+        },
+        "generation": {
+          "$ref": "#/$defs/u64"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "generation"
+      ]
+    },
+    "jobRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.run"
+        },
+        "generation": {
+          "$ref": "#/$defs/u64"
+        },
+        "argv": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "env": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_output_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1048576
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stdin": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "code": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "path": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "call": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "pool": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "args": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "JSON keyword arguments for call only. Never a Python object or pickle."
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "generation"
+      ],
+      "description": "Exactly one non-null execution input: nonempty argv for ExecBackend, or code/path/call for the clean Python zygote. Empty argv is equivalent to omission. args is permitted only with call; pool only with Python inputs (default python-code). Call args are JSON keyword arguments. cwd/env and limit overrides remain subject to the trusted registered snapshot; limits may only tighten it. Python paths/modules are read/imported only after confinement inside the disposable clone.",
+      "oneOf": [
+        {
+          "required": [
+            "argv"
+          ],
+          "properties": {
+            "argv": {
+              "minItems": 1
+            },
+            "code": {
+              "type": "null"
+            },
+            "path": {
+              "type": "null"
+            },
+            "call": {
+              "type": "null"
+            },
+            "args": {
+              "type": "null"
+            },
+            "pool": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "argv": {
+              "maxItems": 0
+            },
+            "code": {
+              "type": "string"
+            },
+            "path": {
+              "type": "null"
+            },
+            "call": {
+              "type": "null"
+            },
+            "args": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "argv": {
+              "maxItems": 0
+            },
+            "code": {
+              "type": "null"
+            },
+            "path": {
+              "type": "string"
+            },
+            "call": {
+              "type": "null"
+            },
+            "args": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "call"
+          ],
+          "properties": {
+            "argv": {
+              "maxItems": 0
+            },
+            "code": {
+              "type": "null"
+            },
+            "path": {
+              "type": "null"
+            },
+            "call": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "jobWait": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.wait"
+        },
+        "job_id": {
+          "$ref": "#/$defs/jobId"
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "job_id"
+      ],
+      "description": "Omitted or null timeout_ms defaults to 1000. Zero polls. Wait expiry returns job.pending and does not alter the execution deadline."
+    },
+    "jobKill": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.kill"
+        },
+        "job_id": {
+          "$ref": "#/$defs/jobId"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "job_id"
+      ]
+    },
+    "jobInspect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.inspect"
+        },
+        "job_id": {
+          "$ref": "#/$defs/jobId"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "job_id"
+      ]
+    },
+    "jobList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.list"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "jobForget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "job.forget"
+        },
+        "job_id": {
+          "$ref": "#/$defs/jobId"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "job_id"
+      ],
+      "description": "Requires the job to have a confirmed reaped result."
+    },
+    "poolEnsure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "pool.ensure"
+        },
+        "profile": {
+          "$ref": "#/$defs/optionalString"
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "description": "Ensure a clean Python pool for a known server profile name (default python-code). workers defaults to 2 and must be 1..32. Returns pool.ready with profile, workers, template_pid and spare_pids. This does not grant a job policy; each job uses its separately registered generation."
+    },
+    "poolDrop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": {
+          "const": "pool.drop"
+        },
+        "profile": {
+          "$ref": "#/$defs/optionalString"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "description": "Drop an idle Python pool for profile (default python-code), confirming template/spare cleanup before pool.dropped. Busy or queued work must first complete or be cancelled and reaped."
+    }
+  },
+  "examples": [
+    {
+      "id": 1,
+      "type": "hello",
+      "proto": 2
+    },
+    {
+      "id": 2,
+      "type": "policy.register",
+      "profile": "python-code"
+    },
+    {
+      "id": 3,
+      "type": "policy.forget",
+      "generation": 1
+    },
+    {
+      "id": 4,
+      "type": "job.run",
+      "generation": 1,
+      "argv": [
+        "/bin/echo",
+        "ok"
+      ],
+      "env": {
+        "LANG": "C"
+      },
+      "max_output_bytes": 4096
+    },
+    {
+      "id": 5,
+      "type": "job.wait",
+      "job_id": "3",
+      "timeout_ms": 1000
+    },
+    {
+      "id": 6,
+      "type": "job.kill",
+      "job_id": "3"
+    },
+    {
+      "id": 7,
+      "type": "job.inspect",
+      "job_id": "3"
+    },
+    {
+      "id": 8,
+      "type": "job.list"
+    },
+    {
+      "id": 9,
+      "type": "job.forget",
+      "job_id": "3"
+    },
+    {
+      "id": 10,
+      "type": "pool.ensure",
+      "profile": "python-code",
+      "workers": 1
+    },
+    {
+      "id": 11,
+      "type": "pool.drop",
+      "profile": "python-code"
+    },
+    {
+      "id": 12,
+      "type": "job.run",
+      "generation": 1,
+      "code": "print(1 + 1)",
+      "pool": "python-code"
+    },
+    {
+      "id": 13,
+      "type": "job.run",
+      "generation": 1,
+      "call": "json:dumps",
+      "args": {
+        "obj": {
+          "answer": 42
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "job.run",
+      "generation": 1,
+      "path": "/usr/share/example.py"
+    }
+  ]
+}
