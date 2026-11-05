@@ -236,6 +236,26 @@ class ExecContracts(unittest.TestCase):
         self.assertEqual(result['stdout'], b'preserved\n')
         self.assertFalse(log.exists(), 'target environment affected helper before confinement')
 
+    def test_finite_binary_stdin_is_exact_and_not_writable(self):
+        client = self.client()
+        code = ("import os, sys\n"
+                "try: os.write(0, b'overwrite')\n"
+                "except OSError: pass\n"
+                "else: raise RuntimeError('stdin is writable')\n"
+                "sys.stdout.buffer.write(sys.stdin.buffer.read())\n")
+        # A payload larger than a pipe buffer also checks that input setup does
+        # not wait for the child to start reading. The same contract runs on macOS.
+        for payload in (b'', bytes(range(256)) * 1024):
+            with self.subTest(size=len(payload)):
+                job, scratch, _ = self.start(
+                    client, [PYTHON, '-c', code],
+                    stdin=base64.b64encode(payload).decode('ascii'))
+                result = self.done(client, job)
+                self.assertEqual(result['exit_code'], 0, result)
+                self.assertEqual(result['stdout'], payload)
+                self.assertEqual(result['stderr'], b'')
+                self.assertFalse(scratch.exists())
+
     def test_binary_streams_and_combined_exact_budget(self):
         client = self.client()
         code = "import os; os.write(1,bytes([0,255,10])); os.write(2,bytes([254,0,10]))"

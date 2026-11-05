@@ -58,7 +58,7 @@ with Sandbox(network="none") as sandbox:
 
 `cleanup_completed` confirms only the reported scope. `reaped` means complete process-tree cleanup and remains false on macOS. Normal nonzero exits and timeouts return a `Result`; control, protocol and cleanup failures raise `HypershellError`. SDK options only tighten the selected policy. Interactive PTYs require the Linux CLI. Linux also provides the implemented Executor API for one-use Python clones: code/path/call, Future and async submission, with independently compiled policies and real per-job limits. Executor and pools are unavailable on macOS; Sandbox supports commands on both platforms. Streaming output and session support remain unimplemented. Results must include explicit cleanup evidence; older responses missing it are rejected. Runtime staging reads the native release path; `--source` may only name that same path.
 
-`job.run` also accepts an optional base64 `stdin` payload (<= 1 MiB) written to the child's fd 0 for finite input; stdin otherwise defaults to `/dev/null`.
+`job.run` also accepts an optional base64 `stdin` payload (<= 1 MiB) delivered byte-for-byte to the child's fd 0 for finite input, on Linux commands/Zygote and macOS commands. The input cannot be modified through fd 0 and has no temporary pathname while its contents are written or consumed; stdin otherwise defaults to `/dev/null`.
 
 The private proto=2 stdio service remains owned by its SDK caller. The standalone socket service and ps/inspect/kill CLI commands have been removed; job lifecycle requests remain available through stdio.
 

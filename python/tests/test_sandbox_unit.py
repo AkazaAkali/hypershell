@@ -385,3 +385,46 @@ def test_ok_reflects_cleanup_completed_for_process_group():
         state_history=["accepted", "prepared", "running", "exited"],
         cleanup={"scope": "process_group", "completed": False}))
     assert not failed.ok
+
+
+@pytest.mark.parametrize("fields", [
+    {"cwd": 1}, {"cwd": b"/tmp"}, {"cwd": "/tmp/\0bad"}, {"cwd": "\ud800"},
+    {"env": []}, {"env": {"X": 1}}, {"env": {1: "value"}},
+    *({"env": {key: "value"}} for key in ("", "X=Y", "X\0", "\ud800")),
+    *({"env": {"X": value}} for value in ("bad\0value", "\ud800")),
+])
+@pytest.mark.parametrize("started", [False, True])
+def test_invalid_cwd_env_are_local_and_sandbox_remains_usable(fields, started):
+    sandbox = Sandbox()
+    try:
+        if started:
+            sandbox.__enter__()
+        with pytest.raises((TypeError, ValueError)):
+            sandbox.run(["/bin/true"], **fields)
+        if started:
+            client = FakeClient.instances[0]
+            assert not client.calls and not client.closed
+        else:
+            assert not FakeClient.instances
+        assert sandbox.run(["/bin/true"], cwd="/tmp", env={"X": "valid"}).returncode == 0
+        assert len(FakeClient.instances) == 1
+    finally:
+        sandbox.close()
+
+
+def test_run_copies_environment_before_any_ipc():
+    env = {"X": "original"}
+    with Sandbox() as sandbox:
+        client = FakeClient.instances[0]
+        original = client.request
+
+        def mutate_input(kind, **fields):
+            if kind == "policy.register":
+                env["X"] = "changed"
+            return original(kind, **fields)
+
+        client.request = mutate_input
+        sandbox.run(["/bin/true"], env=env)
+        run = next(fields for kind, fields in client.calls if kind == "job.run")
+        assert run["env"] == {"X": "original"}
+

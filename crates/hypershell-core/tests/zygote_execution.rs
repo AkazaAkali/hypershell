@@ -145,6 +145,26 @@ fn cgroup(pid: u32) -> PathBuf {
 }
 
 #[test]
+fn python_clone_reads_binary_stdin_and_cannot_modify_it() {
+    let Some(probe) = kernel() else { return };
+    let fixture = Fixture::new();
+    let runtime = Runtime::new(probe.clone()).unwrap();
+    // Exceed pipe capacity to detect a launcher that blocks writing stdin before
+    // its child can read. Include every byte value, not just UTF-8 text.
+    let input: Vec<u8> = (0..=255).cycle().take(256 * 1024).collect();
+    let mut job = fixture.job(
+        "import os, sys\ntry:\n os.write(0, b'overwrite')\nexcept OSError:\n pass\nelse:\n raise RuntimeError('stdin is writable')\nsys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+    );
+    job.stdin = Some(input.clone());
+    let result = runtime.run(job).unwrap();
+    assert_eq!(result.reason, TerminationReason::Exited { code: 0 });
+    assert_eq!(result.stdout, input);
+    assert!(result.stderr.is_empty());
+    assert!(result.reaped);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn two_python_clones_run_concurrently_and_terminate_independently() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();

@@ -85,7 +85,7 @@ profile 继承、registry 信任与路径规则沿用 [Policy](policy.md)。IPC 
 | `job.list` | 无额外字段 | `job.list`: `jobs` 摘要数组 |
 | `job.forget` | `job_id` | `job.forgotten`: `job_id`，仅允许确认 Reaped 的任务 |
 
-输入 argv、cwd、env 使用 UTF-8 JSON 字符串；内嵌 NUL、无效可执行文件/工作目录或放宽策略限额由核心机制拒绝。原始非 UTF-8 argv 仅 CLI `run` 可用。任务输入默认 `/dev/null`；`stdin` 提供有限字节经临时文件写入 fd0（≤1MiB），仍不提供交互终端。
+输入 argv、cwd、env 使用 UTF-8 JSON 字符串；内嵌 NUL、无效可执行文件/工作目录或放宽策略限额由核心机制拒绝。原始非 UTF-8 argv 仅 CLI `run` 可用。任务输入默认 `/dev/null`；`stdin` 提供有限字节至 fd0（≤1MiB），Linux 命令和 Zygote 使用禁止写入、截断和扩容的密封 memfd，macOS 命令使用已删除路径的只读文件。各后端均保留 NUL 和非 UTF-8 字节，仍不提供交互终端。
 
 Python `code` 可以为空字符串；`path` 必须为绝对 UTF-8 路径。`call` 形如 `package.module:qualified_function`，各段限 ASCII Python 标识符，`args` 按关键字传给函数。服务不接 Python callable、pickle 或持久化解释器状态。代码编译、文件读取和用户模块导入只在 clone 安装 no-new-privileges、Landlock、seccomp 后执行；协议/安装失败退出125，不执行用户代码。函数返回值必须可编码为有限 JSON，编码到结果 stdout；导入/调用期间的 Python `print` 重定向到 stderr。用户异常或返回值不可 JSON 序列化按普通载荷失败返回 `job.done.result`，不是控制面错误。实际退出状态和回收由 Runtime/模板 wait 确认，不能用载荷 stdout 伪造。
 

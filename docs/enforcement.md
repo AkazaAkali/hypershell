@@ -36,7 +36,8 @@ ABI1 不请求 REFER，跨目录重命名/链接仍受该 ABI 的限制；ABI1/2
 - 设计附录 C 全列表，含 io_uring、ptrace、跨进程内存、handle 打开、keyring、模块、挂载等；补齐现代 mount API、kexec_file_load。
 - `clone` 的所有 namespace flags，包括低位 CLONE_NEWTIME。`clone3` 指针不能由 BPF 安全解析，返回 ENOSYS，允许 libc 回到受检查的 clone。
 - `setsid` 始终拒绝；非交互继续拒绝 `setpgid`。交互子进程安装 filter 前建立私有 session/控制终端，允许同 session 内 `setpgid` 供 shell job control；回收按整个 SID 判断。
-- 非交互 kill 的非正 pid（包括当前进程组）拒绝；交互允许组信号，但拒绝 `kill(-1)`、Runtime pid 和负 Runtime PGID。tkill 全部拒绝，tgkill 与 queued signals 保护 Runtime。pidfd 发信号/getfd 拒绝，避免以 fd 绕过 pid 检查；Runtime prlimit64 请求也拒绝，防止修改其限额。嵌入者在 Runtime 使用期间不得改变编译策略时的 Runtime PGID。
+- 非交互 kill 的非正 pid（包括当前进程组）拒绝；交互允许组信号，但拒绝 `kill(-1)`、Runtime pid 和负 Runtime PGID。tkill 全部拒绝，tgkill 与 queued signals 保护 Runtime。pidfd 发信号/getfd 拒绝，避免以 fd 绕过 pid 检查。嵌入者在 Runtime 使用期间不得改变编译策略时的 Runtime PGID。
+- `prlimit64`、`sched_setparam`、`sched_setscheduler`、`sched_setaffinity` 和 `sched_setattr` 仅允许目标 `pid=0`；`setpriority` / `ioprio_set` 仅允许 PROCESS 选择器与 `who=0`。显式 PID/TID（包括自身的数值 ID）及按进程组/UID 批量修改均返回 EPERM，防止通过 Runtime 或 Zygote 模板的非主线程 TID 修改限额、调度或 I/O 优先级。自身操作仍按内核权限执行；classic BPF 无法证明任意数值 TID 属于当前任务。
 - TIOCSTI/TIOCLINUX；异步 FD owner/signal 配置、O_ASYNC 启用和相关 ioctl，防止借内核异步通知向 Runtime 发信号。普通 NONBLOCK 配置仍允许。
 - Unix deny 时拒绝 `socket(AF_UNIX)`，socketpair 只保留 AF_UNIX STREAM/SEQPACKET。DGRAM pair 可改投外部服务，故拒绝；未经捕获替换的 AF_UNIX stdio 也拒绝。此规则不声称过滤 Unix connect 的用户指针路径，当前 Unix host 执行明确 Unsupported。
 - ABI1/2 拒绝 truncate/ftruncate、open/openat 的 O_TRUNC；openat2 的 open_how 指针不可安全检查，返回 ENOSYS。ABI3 可写文件正常截断，只读文件由 Landlock 拒绝。

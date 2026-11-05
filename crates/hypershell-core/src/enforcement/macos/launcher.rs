@@ -106,7 +106,10 @@ impl Launcher {
             .env("TMPDIR", plan.scratch.join("tmp"))
             .env("TMP", plan.scratch.join("tmp"))
             .env("TEMP", plan.scratch.join("tmp"))
-            .stdin(Stdio::null())
+            .stdin(match plan.spec.stdin.as_deref() {
+                Some(data) => Stdio::from(super::super::input::stdin_file(data)?),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let read_fd = ready.as_raw_fd();

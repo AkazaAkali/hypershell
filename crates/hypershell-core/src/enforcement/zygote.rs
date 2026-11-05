@@ -1,11 +1,12 @@
 //! Parent-owned policy and resource leases for one disposable Python clone.
 
-use super::{CgroupEvents, KernelEnforcementReport, LaunchError, LaunchPlan, LaunchSpec};
+use super::{
+    input::sealed_bytes, CgroupEvents, KernelEnforcementReport, LaunchError, LaunchPlan, LaunchSpec,
+};
 use crate::{capabilities::ProbeReport, policy::PolicySnapshot};
 use std::{
-    fs::{self, File},
-    io::{self, Seek, SeekFrom, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    fs, io,
+    os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::Arc,
 };
@@ -74,6 +75,9 @@ impl ClonePolicy {
     pub(crate) fn profile_hash(&self) -> &str {
         self.plan.profile_hash()
     }
+    pub(crate) fn stdin(&self) -> Option<&[u8]> {
+        self.plan.stdin.as_deref()
+    }
     pub(crate) fn configuration(
         &self,
         job: &impl serde::Serialize,
@@ -91,7 +95,7 @@ impl ClonePolicy {
         if data.len() > 65536 {
             return Err(invalid("clone JSON payload exceeds 65536 bytes"));
         }
-        sealed_bytes(&data)
+        Ok(sealed_bytes(&data)?)
     }
     pub(crate) fn kill(&self) -> io::Result<()> {
         self.plan
@@ -222,31 +226,7 @@ fn sealed_program(program: &[libc::sock_filter]) -> Result<OwnedFd, LaunchError>
         bytes.extend_from_slice(&[instruction.jt, instruction.jf]);
         bytes.extend_from_slice(&instruction.k.to_ne_bytes());
     }
-    sealed_bytes(&bytes)
-}
-
-fn sealed_bytes(bytes: &[u8]) -> Result<OwnedFd, LaunchError> {
-    // SAFETY: a static NUL-terminated name and supported Linux memfd flags.
-    let raw = unsafe {
-        libc::memfd_create(
-            c"hypershell-zygote-bpf".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: successful memfd_create returned a fresh owned descriptor.
-    let owned = super::internal_fd(unsafe { OwnedFd::from_raw_fd(raw) })?;
-    let mut file = File::from(owned);
-    file.write_all(bytes)?;
-    file.seek(SeekFrom::Start(0))?;
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: file owns a live sealable memfd, with no writable mappings.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(file.into())
+    Ok(sealed_bytes(&bytes)?)
 }
 
 fn invalid(message: &str) -> LaunchError {
@@ -256,7 +236,10 @@ fn invalid(message: &str) -> LaunchError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::{
+        fs::File,
+        io::{Read, Write},
+    };
 
     #[test]
     fn transferred_bpf_is_exact_and_immutable() {

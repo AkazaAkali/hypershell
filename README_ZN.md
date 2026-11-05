@@ -58,7 +58,7 @@ with Sandbox(network="none") as sandbox:
 
 `cleanup_completed` 只确认所报告范围内的清理。`reaped` 表示完整进程树回收，在 macOS 上保持 false。普通非零退出与超时返回 `Result`；控制、协议及清理失败抛出 `HypershellError`。SDK 参数只能收紧所选策略。交互 PTY 需要 Linux CLI。Linux 还提供已实现的 Executor API，支持一次性 Python clone 的 code/path/call、Future 和 async 提交，各任务独立编译策略并受真实限额约束。macOS 不提供 Executor 和进程池；两平台均可通过 Sandbox 执行命令。流式输出和 session 支持尚未实现。结果必须包含明确的 cleanup 证据，缺失该字段的旧响应会被拒绝。运行时打包读取原生 release 路径；`--source` 只能指定同一路径。
 
-`job.run` 还接受可选 base64 `stdin` 载荷（<= 1 MiB），写入子进程 fd 0 用于有限输入；否则 stdin 默认为 `/dev/null`。
+`job.run` 还接受可选 base64 `stdin` 载荷（<= 1 MiB），Linux 命令/Zygote 和 macOS 命令均逐字节传入子进程 fd 0。任务不能通过 fd 0 修改输入，内容写入和读取期间均无临时文件路径；否则 stdin 默认为 `/dev/null`。
 
 私有 proto=2 stdio 服务由调用它的 SDK 持有。独立 socket 服务与 ps/inspect/kill CLI 命令已移除；任务生命周期请求仍通过 stdio 提供。
 

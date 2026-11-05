@@ -6,7 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
-import select
+import selectors
 import struct
 import subprocess
 import sys
@@ -111,6 +111,7 @@ class Client:
         self._stderr_lock = threading.Lock()
         self._stderr_tail = bytearray()
         self._stderr_stop = threading.Event()
+        self._stderr_error: OSError | ValueError | None = None
         self.handshake: dict[str, Any] = {}
 
         path = bundled_runtime_path() if binary is None else Path(binary)
@@ -185,49 +186,55 @@ class Client:
     def _drain_stderr(self) -> None:
         assert self._process.stderr is not None
         try:
-            with self._lifecycle:
-                if self._stderr_stop.is_set():
-                    return
-                fd = self._process.stderr.fileno()
-                os.set_blocking(fd, False)
-            while not self._stderr_stop.is_set():
-                if not select.select([fd], [], [], 0.05)[0]:
-                    continue
-                try:
-                    with self._lifecycle:
-                        if self._stderr_stop.is_set():
-                            break
-                        chunk = os.read(fd, 16_384)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                if not chunk:
-                    break
-                with self._stderr_lock:
-                    self._stderr_tail.extend(chunk)
-                    del self._stderr_tail[:-STDERR_TAIL_BYTES]
-        except (OSError, ValueError):
+            with selectors.DefaultSelector() as selector:
+                with self._lifecycle:
+                    if self._stderr_stop.is_set():
+                        return
+                    fd = self._process.stderr.fileno()
+                    os.set_blocking(fd, False)
+                    selector.register(fd, selectors.EVENT_READ)
+                while not self._stderr_stop.is_set():
+                    if not selector.select(0.05):
+                        continue
+                    try:
+                        with self._lifecycle:
+                            if self._stderr_stop.is_set():
+                                break
+                            chunk = os.read(fd, 16_384)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    if not chunk:
+                        break
+                    with self._stderr_lock:
+                        self._stderr_tail.extend(chunk)
+                        del self._stderr_tail[:-STDERR_TAIL_BYTES]
+        except (OSError, ValueError) as exc:
             # close() may close this pipe after its bounded join.
-            pass
+            if not self._stderr_stop.is_set():
+                self._stderr_error = exc
 
     def _ensure_open(self) -> None:
         if self.closed:
             raise HypershellError("runtime client is closed", code="client_closed")
 
     def _ready(self, fd: int, *, writing: bool, deadline: float) -> None:
-        while True:
-            self._ensure_open()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProtocolError("runtime request timed out; request was not retried")
-            try:
-                readable, writable, _ = select.select(
-                    [] if writing else [fd], [fd] if writing else [], [],
-                    min(remaining, 0.05),
-                )
-            except InterruptedError:
-                continue
-            if (writable if writing else readable):
-                return
+        with selectors.DefaultSelector() as selector:
+            with self._lifecycle:
+                self._ensure_open()
+                selector.register(fd, selectors.EVENT_WRITE if writing else selectors.EVENT_READ)
+            while True:
+                self._ensure_open()
+                if self._stderr_error is not None:
+                    raise ProtocolError(f"runtime stderr drain failed: {self._stderr_error}",
+                                        details={"stderr_tail": self.stderr_tail})
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolError("runtime request timed out; request was not retried")
+                try:
+                    if selector.select(min(remaining, 0.05)):
+                        return
+                except InterruptedError:
+                    continue
 
     def _read_exact(self, length: int, deadline: float) -> bytes:
         result = bytearray()
@@ -422,6 +429,11 @@ class Client:
                     and self._close_error is None:
                 self._close_error = CleanupError(
                     f"runtime exited during shutdown with status {self._process.returncode}",
+                    details={"stderr_tail": self.stderr_tail},
+                )
+            if self._stderr_error is not None and self._close_error is None:
+                self._close_error = CleanupError(
+                    f"runtime stderr drain failed: {self._stderr_error}",
                     details={"stderr_tail": self.stderr_tail},
                 )
             self._close_done.set()

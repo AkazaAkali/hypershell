@@ -139,7 +139,8 @@ pub(super) fn compile(
 }
 
 /// Extend the same parent-compiled filter to protect the trusted template.
-/// The clone must not signal or lower limits on its unconfined parent.
+/// The clone must not signal its unconfined parent. Resource controls already
+/// allow only the calling task, covering every Runtime and template thread.
 pub(super) fn protect_process(
     program: &mut Vec<libc::sock_filter>,
     pid: u32,
@@ -163,7 +164,6 @@ pub(super) fn protect_process(
         libc::SYS_rt_sigqueueinfo,
         libc::SYS_tgkill,
         libc::SYS_rt_tgsigqueueinfo,
-        libc::SYS_prlimit64,
     ] {
         argument_rule(program, number, 0, EQUAL, pid);
     }
@@ -250,9 +250,30 @@ fn build_with_session(
             argument_rule(&mut program, number, argument, EQUAL, u32::MAX);
         }
     }
-    // Same-UID prlimit can lower Runtime's CPU hard limit and make the kernel
-    // terminate it, bypassing direct signal checks. PID 0 still means self.
-    argument_rule(&mut program, libc::SYS_prlimit64, 0, EQUAL, runtime_pid);
+    // These same-UID controls accept TIDs, including Runtime/template helper
+    // threads that are not known when the filter is compiled. Only target 0
+    // is provably the caller; enumerating protected PIDs cannot close this gap.
+    for number in [
+        libc::SYS_prlimit64,
+        libc::SYS_sched_setparam,
+        libc::SYS_sched_setscheduler,
+        libc::SYS_sched_setaffinity,
+        libc::SYS_sched_setattr,
+    ] {
+        argument_allowlist(&mut program, number, 0, &[0]);
+    }
+    // Linux UAPI PRIO_PROCESS is 0; libc exposes it as u32 on GNU and i32
+    // on musl. Keep a fixed u32 for the BPF argument encoding.
+    const PRIO_PROCESS: u32 = 0;
+    // who=0 also means the caller's group/UID under other selectors, so both
+    // arguments must be constrained. IOPRIO_WHO_PROCESS is stable Linux UAPI.
+    for (number, process) in [
+        (libc::SYS_setpriority, PRIO_PROCESS),
+        (libc::SYS_ioprio_set, 1u32),
+    ] {
+        argument_allowlist(&mut program, number, 0, &[process]);
+        argument_allowlist(&mut program, number, 1, &[0]);
+    }
     // Async FD ownership is another signal-sending interface: F_SETOWN can
     // aim a pipe's SIGIO at Runtime without using kill. F_SETOWN_EX and the
     // socket ioctl equivalents take pointers, so rejecting the operations is
@@ -562,6 +583,218 @@ mod tests {
     }
 
     #[test]
+    fn resource_controls_allow_only_self_with_native_integer_semantics() {
+        for interactive in [false, true] {
+            let program =
+                build_with_session(NetMode::Host, UnixMode::Deny, 3, 4242, 4243, interactive);
+            for high in [0, 1, u32::MAX] {
+                // All guessed TIDs, whether alive or not, receive the same
+                // denial. High-word aliases follow the kernel's int casts.
+                for target in (0..=8192).chain([i32::MAX as u32, u32::MAX]) {
+                    let target_arg = (u64::from(high) << 32) | u64::from(target);
+                    let expected = if target == 0 { ALLOW } else { DENY };
+                    for number in [
+                        libc::SYS_prlimit64,
+                        libc::SYS_sched_setparam,
+                        libc::SYS_sched_setscheduler,
+                        libc::SYS_sched_setaffinity,
+                        libc::SYS_sched_setattr,
+                    ] {
+                        assert_eq!(
+                            action(&program, number, [target_arg, 0, 0, 0, 0, 0]),
+                            expected
+                        );
+                    }
+                    for (number, process) in [(libc::SYS_setpriority, 0), (libc::SYS_ioprio_set, 1)]
+                    {
+                        for selector in [0, 1, 2, 3, u32::MAX] {
+                            let selector_arg = (u64::from(high) << 32) | u64::from(selector);
+                            assert_eq!(
+                                action(&program, number, [selector_arg, target_arg, 0, 0, 0, 0]),
+                                if selector == process { expected } else { DENY }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installed_filter_protects_nonleader_tid_and_rejects_tid_enumeration() {
+        // A distinct live thread models Runtime's launcher/collector. Keep it
+        // alive while its child tests actual kernel target lookup and filtering.
+        std::thread::spawn(process_control_fixture).join().unwrap();
+    }
+
+    fn process_control_fixture() {
+        let runtime_pid = unsafe { libc::getpid() };
+        let runtime_tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        assert_ne!(runtime_tid, libc::c_long::from(runtime_pid));
+        let mut limit = libc::rlimit64 {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // musl's sched_param carries deprecated sporadic-server fields. Zero
+        // the whole value; the Linux syscall writes its leading priority field.
+        let mut param = unsafe { std::mem::zeroed::<libc::sched_param>() };
+        let mut affinity = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        let mut attr = unsafe { std::mem::zeroed::<libc::sched_attr>() };
+        unsafe {
+            assert_eq!(
+                libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NOFILE, 0, &mut limit),
+                0
+            );
+            // musl deliberately leaves the POSIX process-scheduler wrappers
+            // as ENOSYS stubs; this test exercises Linux's per-thread syscalls.
+            assert_eq!(libc::syscall(libc::SYS_sched_getparam, 0, &mut param), 0);
+            assert_eq!(
+                libc::sched_getaffinity(0, std::mem::size_of_val(&affinity), &mut affinity),
+                0
+            );
+            assert_eq!(
+                libc::syscall(
+                    libc::SYS_sched_getattr,
+                    0,
+                    &mut attr,
+                    std::mem::size_of::<libc::sched_attr>(),
+                    0
+                ),
+                0
+            );
+        }
+        let policy = unsafe { libc::syscall(libc::SYS_sched_getscheduler, 0) };
+        let nice = unsafe { libc::syscall(libc::SYS_getpriority, 0, 0) };
+        let ioprio = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, 0) };
+        assert!(policy >= 0 && nice >= 1 && ioprio >= 0);
+        let calls: [(libc::c_long, usize, [u64; 6]); 7] = [
+            (
+                libc::SYS_prlimit64,
+                0,
+                [
+                    0,
+                    libc::RLIMIT_NOFILE as u64,
+                    &limit as *const _ as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            (
+                libc::SYS_sched_setparam,
+                0,
+                [0, &param as *const _ as u64, 0, 0, 0, 0],
+            ),
+            (
+                libc::SYS_sched_setscheduler,
+                0,
+                [0, policy as u64, &param as *const _ as u64, 0, 0, 0],
+            ),
+            (
+                libc::SYS_sched_setaffinity,
+                0,
+                [
+                    0,
+                    std::mem::size_of_val(&affinity) as u64,
+                    &affinity as *const _ as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            (
+                libc::SYS_sched_setattr,
+                0,
+                [0, &attr as *const _ as u64, 0, 0, 0, 0],
+            ),
+            (
+                libc::SYS_setpriority,
+                1,
+                [0, 0, (20 - nice) as u64, 0, 0, 0],
+            ),
+            (libc::SYS_ioprio_set, 1, [1, 0, ioprio as u64, 0, 0, 0]),
+        ];
+        let program = build(NetMode::Host, UnixMode::Deny, 3, runtime_pid as u32);
+        let fprog = libc::sock_fprog {
+            len: u16::try_from(program.len()).unwrap(),
+            filter: program.as_ptr().cast_mut(),
+        };
+        // All pointed-to storage is prepared before fork. Setters below
+        // write back the existing values, never lower the parent's limits
+        // or scheduling priority even if a future filter regression occurs.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                for (index, (number, target, args)) in calls.iter().enumerate() {
+                    let mut args = *args;
+                    args[*target] = runtime_tid as u64;
+                    if libc::syscall(
+                        *number, args[0], args[1], args[2], args[3], args[4], args[5],
+                    ) != 0
+                    {
+                        libc::_exit(10 + index as i32);
+                    }
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                    libc::_exit(20);
+                }
+                if libc::syscall(libc::SYS_seccomp, 1_u32, 0_u32, &fprog) < 0 {
+                    libc::_exit(21);
+                }
+                for (index, (number, target, args)) in calls.iter().enumerate() {
+                    for high in [0, 1, u32::MAX] {
+                        let mut denied_args = *args;
+                        denied_args[*target] = (u64::from(high) << 32) | runtime_tid as u64;
+                        if libc::syscall(
+                            *number,
+                            denied_args[0],
+                            denied_args[1],
+                            denied_args[2],
+                            denied_args[3],
+                            denied_args[4],
+                            denied_args[5],
+                        ) != -1
+                            || *libc::__errno_location() != libc::EPERM
+                        {
+                            libc::_exit(30 + index as i32);
+                        }
+                    }
+                    if libc::syscall(
+                        *number, args[0], args[1], args[2], args[3], args[4], args[5],
+                    ) != 0
+                    {
+                        libc::_exit(40 + index as i32);
+                    }
+                }
+                // No /proc access is necessary to guess targets; even dead
+                // or unknown TIDs must be rejected before kernel lookup.
+                for tid in runtime_tid.saturating_sub(1024).max(1)..=runtime_tid + 1024 {
+                    if libc::syscall(libc::SYS_prlimit64, tid, libc::RLIMIT_NOFILE, 0, 0) != -1
+                        || *libc::__errno_location() != libc::EPERM
+                    {
+                        libc::_exit(50);
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            let result = unsafe { libc::waitpid(child, &mut status, 0) };
+            if result == child {
+                break;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINTR)
+            );
+        }
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "control fixture wait status {status}: exits 10..16=unfiltered TID setters, 20..21=filter setup, 30..36=TID denial, 40..46=self setters, 50=TID enumeration");
+    }
+
+    #[test]
     #[cfg(target_arch = "x86_64")]
     fn all_x32_syscall_encodings_kill() {
         let program = build(NetMode::Host, UnixMode::Deny, 3, 4242);
@@ -697,7 +930,10 @@ mod tests {
             }
             for pid in [0_u64, 123] {
                 let args = [(u64::from(high) << 32) | pid, 0, 0, 0, 0, 0];
-                assert_eq!(action(&program, libc::SYS_prlimit64, args), ALLOW);
+                assert_eq!(
+                    action(&program, libc::SYS_prlimit64, args),
+                    if pid == 0 { ALLOW } else { DENY }
+                );
             }
         }
         assert_eq!(

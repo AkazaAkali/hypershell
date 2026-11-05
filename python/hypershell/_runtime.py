@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import platform
 import re
-import select
+import selectors
 import stat
 import struct
 import subprocess
@@ -146,18 +146,23 @@ def _version(fd: int, expected: str, path: Path) -> None:
     deadline = time.monotonic() + 3.0
     try:
         os.set_blocking(process.stdout.fileno(), False)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeValidationError("runtime --version timed out")
-            if not select.select([process.stdout], [], [], min(remaining, 0.05))[0]:
-                continue
-            chunk = os.read(process.stdout.fileno(), 257 - len(output))
-            if not chunk:
-                break
-            output.extend(chunk)
-            if len(output) > 256:
-                raise RuntimeValidationError("runtime --version output exceeds 256 bytes")
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeValidationError("runtime --version timed out")
+                if not selector.select(min(remaining, 0.05)):
+                    continue
+                try:
+                    chunk = os.read(process.stdout.fileno(), 257 - len(output))
+                except (BlockingIOError, InterruptedError):
+                    continue
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > 256:
+                    raise RuntimeValidationError("runtime --version output exceeds 256 bytes")
         process.wait(timeout=max(0.001, deadline - time.monotonic()))
         if process.returncode != 0 or bytes(output).strip() != f"hypershell {expected}".encode("ascii"):
             raise RuntimeValidationError(f"runtime version does not match SDK: expected {expected!r}")

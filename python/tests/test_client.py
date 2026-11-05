@@ -5,7 +5,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import select
+import resource
+import selectors
 import struct
 import subprocess
 import sys
@@ -291,6 +292,36 @@ receive()
         self.assertEqual(len(client.stderr_tail), STDERR_TAIL_BYTES)
         self.assertTrue(client.stderr_tail.endswith(b"end-of-diagnostic"))
 
+    def test_high_descriptors_support_handshake_requests_and_stderr(self) -> None:
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1100:
+            self.skipTest("requires at least 1100 file descriptors")
+        descriptors = []
+        try:
+            while not descriptors or descriptors[-1] < 1050:
+                descriptors.append(os.open(os.devnull, os.O_RDONLY))
+            runtime = self.runtime('''
+request = receive()
+assert len(request["blob"]) == 100000
+send({"id": request["id"], "type": "job.list", "jobs": []})
+receive()
+''', hello='''
+data = b"a" * 400000 + b"high-fd-diagnostic"
+while data:
+    data = data[os.write(2, data):]
+send(hello_response)
+''')
+            with Client(runtime, request_timeout=3, shutdown_timeout=1) as client:
+                self.assertGreater(client._input_fd, 1024)
+                self.assertGreater(client._output_fd, 1024)
+                self.assertGreater(client._process.stderr.fileno(), 1024)
+                self.assertEqual(client.request("job.list", blob="x" * 100000)["jobs"], [])
+            self.assertEqual(len(client.stderr_tail), STDERR_TAIL_BYTES)
+            self.assertTrue(client.stderr_tail.endswith(b"high-fd-diagnostic"))
+            self.assert_dead(client)
+        finally:
+            for fd in descriptors:
+                os.close(fd)
+
     def test_stalled_read_and_write_have_total_deadlines(self) -> None:
         for code, fields in (("receive()\ntime.sleep(60)", {}),
                              ("time.sleep(60)", {"blob": "x" * 1_000_000})):
@@ -386,23 +417,23 @@ receive()
         stderr_fd = client._process.stderr.fileno()
         polled = threading.Event()
         release = threading.Event()
-        original_select = select.select
+        original_select = selectors.DefaultSelector.select
         original_read = os.read
         invalid_reads: list[int] = []
 
-        def delayed_select(readers: list[int], *args: object) -> tuple:
-            if readers == [stderr_fd]:
+        def delayed_select(selector, timeout=None):
+            if stderr_fd in selector.get_map():
                 polled.set()
                 release.wait(2)
-                return readers, [], []
-            return original_select(readers, *args)
+                return [(selector.get_key(stderr_fd), selectors.EVENT_READ)]
+            return original_select(selector, timeout)
 
         def read(fd: int, length: int) -> bytes:
             if fd == stderr_fd and client._stderr_stop.is_set():
                 invalid_reads.append(fd)
             return original_read(fd, length)
 
-        with patch("hypershell.client.select.select", side_effect=delayed_select), \
+        with patch.object(selectors.DefaultSelector, "select", delayed_select), \
                 patch("hypershell.client.os.read", side_effect=read):
             self.assertTrue(polled.wait(1))
             client.close()
@@ -410,6 +441,25 @@ receive()
             client._stderr_thread.join(1)
             self.assertFalse(client._stderr_thread.is_alive())
             self.assertEqual(invalid_reads, [])
+
+    def test_stderr_poll_failure_is_reported_and_service_is_reaped(self) -> None:
+        client = self.client("receive()")
+        stderr_fd = client._process.stderr.fileno()
+        original_select = selectors.DefaultSelector.select
+
+        def failed_select(selector, timeout=None):
+            if stderr_fd in selector.get_map():
+                raise OSError("simulated stderr poll failure")
+            return original_select(selector, timeout)
+
+        with patch.object(selectors.DefaultSelector, "select", failed_select):
+            client._stderr_thread.join(1)
+            self.assertFalse(client._stderr_thread.is_alive())
+        with self.assertRaisesRegex(ProtocolError, "stderr drain failed"):
+            client.request("job.list")
+        self.assert_dead(client)
+        with self.assertRaisesRegex(CleanupError, "stderr drain failed"):
+            client.close()
 
     def test_interrupt_during_stderr_join_still_finishes_close(self) -> None:
         client = self.client("receive()")

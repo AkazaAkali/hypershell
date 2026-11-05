@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import resource
 import shutil
 import struct
 import subprocess
@@ -35,6 +36,26 @@ def runtime_copy(tmp_path):
 ])
 def test_sdk_and_rust_version_mapping(sdk, expected):
     assert expected_runtime_version(sdk) == expected
+
+
+def test_import_and_version_probe_support_high_descriptors():
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1100:
+        pytest.skip("requires at least 1100 file descriptors")
+    command = '''
+import os, sys
+descriptors = []
+while not descriptors or descriptors[-1] < 1050:
+    descriptors.append(os.open(os.devnull, os.O_RDONLY))
+sys.path.insert(0, sys.argv[1])
+import hypershell
+print(hypershell.__version__)
+'''
+    process = subprocess.run(
+        [sys.executable, "-I", "-c", command, str(bundled_runtime_path().parents[2])],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+    )
+    assert process.returncode == 0, process.stderr.decode(errors="replace")
+    assert process.stdout.strip() == VERSION.encode()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux executes a pinned /proc fd; macOS uses a validated private pathname")

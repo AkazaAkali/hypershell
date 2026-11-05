@@ -139,6 +139,23 @@ class Sandbox:
             _positive(max_output_bytes, "max_output_bytes")
             if max_output_bytes > MAX_OUTPUT_BYTES:
                 raise ValueError("IPC max_output_bytes cannot exceed 1048576")
+        fields = dict(argv=argv)
+        if cwd is not None:
+            fields["cwd"] = _text(os.fspath(cwd), "cwd")
+        if env is not None:
+            if not isinstance(env, dict):
+                raise TypeError("env must be a dict of strings")
+            checked = {}
+            for key, value in env.items():
+                name = _text(key, "env key")
+                if not name or "=" in name:
+                    raise ValueError("env keys must be non-empty and NUL/= free")
+                checked[name] = _text(value, "env value")
+            fields["env"] = checked
+        if timeout_ms is not None:
+            fields["timeout_ms"] = timeout_ms
+        if max_output_bytes is not None:
+            fields["max_output_bytes"] = max_output_bytes
         with self._run_lock:
             try:
                 registration = self._registration()
@@ -146,24 +163,7 @@ class Sandbox:
                 policy = client.request("policy.register", **registration)
                 generation = integer(policy.get("generation"), "generation", 1)
                 expected_hash = profile_hash(policy.get("profile_hash"))
-                fields = dict(generation=generation, argv=argv)
-                if cwd is not None:
-                    fields["cwd"] = _text(os.fspath(cwd), "cwd")
-                if env is not None:
-                    if not isinstance(env, dict):
-                        raise TypeError("env must be a dict of strings")
-                    checked = {}
-                    for key, value in env.items():
-                        name = _text(key, "env key")
-                        if not name or "=" in name:
-                            raise ValueError("env keys must be non-empty and NUL/= free")
-                        checked[name] = _text(value, "env value")
-                    fields["env"] = checked
-                if timeout_ms is not None:
-                    fields["timeout_ms"] = timeout_ms
-                if max_output_bytes is not None:
-                    fields["max_output_bytes"] = max_output_bytes
-                started = client.request("job.run", **fields)
+                started = client.request("job.run", generation=generation, **fields)
                 job_id = started.get("job_id")
                 if not isinstance(job_id, str) or not job_id:
                     raise ProtocolError("expected an opaque job_id")

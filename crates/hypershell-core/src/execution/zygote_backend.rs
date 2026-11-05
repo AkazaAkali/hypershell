@@ -148,7 +148,7 @@ impl PreparedClone {
     ) -> Result<LaunchOutcome, LaunchError> {
         let begin = Instant::now();
         let generation = self.policy.generation();
-        let mut output = OutputCapture::captured(limit)?;
+        let mut output = OutputCapture::captured(limit, self.policy.stdin())?;
         let (spare, mut tree) = {
             let mut state = lock(&self.pool.state);
             while state.busy >= state.workers && control.stop_reason().is_none() {

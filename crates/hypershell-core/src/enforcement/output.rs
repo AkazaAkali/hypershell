@@ -1,34 +1,10 @@
 //! Parent-only bounded binary output collection. Never waits for pipe EOF.
-use super::{internal_fd, launcher::pipe, terminal::TerminalLease, TerminalIo};
+use super::{input::stdin_file, internal_fd, launcher::pipe, terminal::TerminalLease, TerminalIo};
 use std::{
     fs::File,
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
 };
-
-static STDIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Materialize finite stdin bytes as a read-only fd for the child's fd 0. A
-/// temp file keeps the payload bounded and avoids pipe back-pressure.
-fn stdin_file(data: &[u8]) -> io::Result<OwnedFd> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "hypershell-stdin-{}-{}",
-        std::process::id(),
-        STDIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.write_all(data)?;
-    file.seek(SeekFrom::Start(0))?;
-    let fd: OwnedFd = file.into();
-    let _ = std::fs::remove_file(&path);
-    internal_fd(fd)
-}
 
 pub(crate) struct OutputCapture {
     input: Option<OwnedFd>,
@@ -87,8 +63,8 @@ impl OutputCapture {
         }
         Ok(capture)
     }
-    pub(crate) fn captured(limit: u64) -> io::Result<Self> {
-        Self::new(true, limit, None, None)
+    pub(crate) fn captured(limit: u64, stdin: Option<&[u8]>) -> io::Result<Self> {
+        Self::new(true, limit, None, stdin)
     }
     pub fn child_fds(&self) -> Option<[RawFd; 3]> {
         if self.terminal.is_some() {

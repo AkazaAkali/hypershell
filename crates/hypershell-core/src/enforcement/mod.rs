@@ -10,6 +10,7 @@ mod cgroup;
 mod child;
 mod command;
 mod control;
+mod input;
 pub use command::LaunchSpec;
 #[cfg(target_os = "linux")]
 mod landlock;
