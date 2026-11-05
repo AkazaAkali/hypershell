@@ -2,7 +2,7 @@ schema = 1
 name = "python-code"
 [fs]
 backend = "scratch"
-readonly = ["/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/opt/homebrew", "/private/etc"]
+readonly = ["/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/opt/homebrew", "/private/etc", "/private/var/select"]
 writable = ["{job_scratch}"]
 tmp = "private"
 [net]
