@@ -369,3 +369,19 @@ def test_run_rejects_non_string_env():
     with Sandbox() as sandbox:
         with pytest.raises(TypeError):
             sandbox.run(["/bin/true"], env={"X": 1})
+
+
+def test_ok_reflects_cleanup_completed_for_process_group():
+    # macOS reports a process_group scope with reaped=False; ok must still be
+    # true when cleanup completed, and false when cleanup did not complete.
+    done = Result.from_wire("1", wire_result(
+        reaped=False,
+        state_history=["accepted", "prepared", "running", "exited"],
+        cleanup={"scope": "process_group", "completed": True}))
+    assert done.cleanup_completed and not done.reaped
+    assert done.ok
+    failed = Result.from_wire("1", wire_result(
+        reaped=False,
+        state_history=["accepted", "prepared", "running", "exited"],
+        cleanup={"scope": "process_group", "completed": False}))
+    assert not failed.ok
