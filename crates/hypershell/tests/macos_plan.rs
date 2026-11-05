@@ -47,13 +47,46 @@ impl Drop for Fixture {
     }
 }
 fn probe() -> ProbeReport {
+    // Spawn the CLI: the macOS probe helper dispatches through current_exe, so it
+    // must run from the real hypershell binary, not the test process.
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_hypershell"))
         .args(["check", "--probe-only", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    serde_json::from_value(report["probe"].clone()).unwrap()
+    let issues: Vec<hypershell_core::capabilities::ProbeIssue> =
+        serde_json::from_value(report["probe"]["issues"].clone()).unwrap();
+    // macOS --probe-only now reports only backend-relevant fields; the remaining
+    // ProbeReport fields are Linux-only observations that are absent here.
+    ProbeReport {
+        abi: None,
+        landlock_ok: false,
+        nnp_ok: false,
+        seccomp_ok: false,
+        listener_ok: false,
+        listener_errno: None,
+        cgroup_writable: false,
+        cgroup_delegated_path: None,
+        wsl2: false,
+        ptrace_scope: None,
+        issues,
+    }
+}
+
+#[test]
+fn cli_probe_only_reports_backend_scoped_fields() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hypershell"))
+        .args(["check", "--probe-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["backend"], "macos-seatbelt");
+    assert!(report["probe"]["issues"].is_array());
+    // Linux-only observations must not leak into the macOS probe payload.
+    assert!(report["probe"].get("landlock_ok").is_none());
+    assert!(report["probe"].get("seccomp_ok").is_none());
 }
 const PROFILE: &str = include_str!("../../../profiles/macos/python-code.toml");
 #[test]
