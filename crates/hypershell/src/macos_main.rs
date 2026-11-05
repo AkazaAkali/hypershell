@@ -26,7 +26,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         return Ok(0);
     }
     if !["check", "run", "serve"].contains(&command) {
-        return Err("unsupported macOS command".into());
+        return Err(usage("unsupported macOS command"));
     }
     let mut options = profile::Options::default();
     let mut selected = None;
@@ -36,7 +36,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut payload = Vec::new();
     let mut index = 1;
     while index < args.len() {
-        let flag = args[index].to_str().ok_or("non-UTF8 option")?;
+        let flag = args[index]
+            .to_str()
+            .ok_or_else(|| usage("non-UTF8 option"))?;
         if flag == "--" {
             payload = args[index + 1..].to_vec();
             break;
@@ -47,7 +49,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             "--stdio" => stdio = true,
             "--profile" | "--workspace" | "--job-scratch" | "--project" | "--cwd" => {
                 index += 1;
-                let value = args.get(index).ok_or("missing option value")?.clone();
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| usage("missing option value"))?
+                    .clone();
                 match flag {
                     "--profile" => selected = Some(value),
                     "--workspace" => options.workspace = Some(value.into()),
@@ -56,7 +61,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     _ => cwd = Some(value.into()),
                 }
             }
-            _ => return Err(format!("unsupported macOS option: {flag}").into()),
+            _ => return Err(usage(format!("unsupported macOS option: {flag}"))),
         }
         index += 1;
     }
@@ -69,11 +74,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         return Ok(0);
     }
     if command == "serve" {
-        if !stdio || selected.is_some() || cwd.is_some() || !payload.is_empty() {
-            return Err(
-                "macOS serve requires --stdio and supports only workspace/project context options"
-                    .into(),
-            );
+        if !stdio {
+            return Err(usage("macOS serve requires --stdio"));
+        }
+        if selected.is_some() || cwd.is_some() || !payload.is_empty() {
+            return Err(usage(
+                "macOS serve does not accept --profile, --cwd or a command payload; only workspace/project context options are supported",
+            ));
         }
         let (compiler, context, project) = profile::setup(&options).map_err(profile_error)?;
         let control = Controller::new(Runtime::new(report.clone())?, compiler, context, project);
@@ -94,7 +101,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         Arc::new(snapshot),
         if command == "run" {
             if payload.is_empty() {
-                return Err("run requires -- COMMAND".into());
+                return Err(usage("run requires -- COMMAND"));
             }
             payload
         } else {
@@ -248,6 +255,10 @@ impl std::fmt::Display for CliFailure {
     }
 }
 impl std::error::Error for CliFailure {}
+fn usage(message: impl Into<String>) -> Box<dyn std::error::Error> {
+    // Argument/usage errors map to exit code 2, matching Linux and docs/cli.md.
+    Box::new(CliFailure(2, message.into()))
+}
 fn profile_error(e: profile::Error) -> Box<dyn std::error::Error> {
     Box::new(match e {
         profile::Error::Rejected(s) => CliFailure(126, s),

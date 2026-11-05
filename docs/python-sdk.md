@@ -16,7 +16,7 @@ python3 -m pip install -e python/
 from hypershell import Sandbox
 
 with Sandbox(network="none") as sandbox:
-    result = sandbox.run(["/bin/true"], timeout=2, max_output_bytes=65536)
+    result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
     assert result.execution_ok and result.cleanup_completed
     print(result.stdout)  # bytes
 ```
@@ -62,7 +62,7 @@ Sandbox.close -> None
 |---|---|
 | `exit_code` / `returncode` | 载荷退出码，包括false=1、timeout=124、output-limit=125、exec缺失=127、证明的OOM=137 |
 | `reason` | 保留Rust带kind的原因对象，不把任意信号猜成OOM或策略拒绝 |
-| `timed_out` / `ok` | 原因是否timeout；已回收且exit_code=0才ok |
+| `timed_out` / `ok` | 原因是否 timeout；`exit_code == 0` 且清理完成（`cleanup.completed`）即为 `ok`（macOS 的进程组清理同样成立；需要完整进程树回收请用 `reaped`） |
 | `job_id`、`id`、`pid` | IPC不透明任务标识、Runtime ID、可选载荷PID |
 | `generation`、`profile_hash` | 实际快照标识；核对与注册/启动响应一致 |
 | `elapsed`、`preparation_duration`、`queue_duration` | 秒，以Rust secs/nanos换算 |
@@ -102,7 +102,7 @@ with Executor(workers=2) as executor:
     result = executor.call("json:loads", {"s": '{"answer": 42}'})
     assert json.loads(result.stdout) == {"answer": 42}
     future = executor.submit(code="print(6 * 7)")
-    assert future.result.stdout == b"42\n"
+    assert future.result().stdout == b"42\n"
 ```
 
 构造只检查本地参数；进入上下文、首次 run/call 或 Future 实际执行时启动自有 Runtime，验证 handshake 的 zygote feature，并通过 `pool.ensure` 建立真实模板和 spares。`workers` 必须为1–32整数，默认2，限制该池运行与空闲 clone 的总槽位。每个 clone 只执行一个任务，退出后不回池，之后补充干净 spare。SDK 进程只启动独立 Rust 服务；模板经干净 exec 创建，任务不继承 SDK 的 Python 堆、线程、密钥或模块状态。

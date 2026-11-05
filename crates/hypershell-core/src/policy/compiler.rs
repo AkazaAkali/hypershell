@@ -249,7 +249,7 @@ fn apply(
         if desired_mode != NetMode::Restricted && !desired_ports.is_empty() {
             return Err(invalid("connect_tcp requires net.mode = restricted"));
         }
-        if strict
+        if (strict || !root)
             && (net_rank(desired_mode) > net_rank(snapshot.net.mode)
                 || (desired_mode == NetMode::Restricted
                     && snapshot.net.mode == NetMode::Restricted
@@ -257,7 +257,9 @@ fn apply(
                         .iter()
                         .all(|p| snapshot.net.connect_tcp.contains(p))))
         {
-            return Err(invalid("overlay broadens network permissions"));
+            // Inheritance must not silently clamp away an attempted widening:
+            // reject it just like an untrusted overlay would.
+            return Err(invalid("profile broadens network permissions"));
         }
         let mode = if root || net_rank(desired_mode) < net_rank(snapshot.net.mode) {
             desired_mode
@@ -284,8 +286,8 @@ fn apply(
     snapshot.requirements.net_mode = snapshot.net.mode;
     if let Some(unix) = doc.unix {
         if let Some(mode) = unix.mode {
-            if strict && snapshot.unix.mode == UnixMode::Deny && mode == UnixMode::Host {
-                return Err(invalid("overlay broadens unix permissions"));
+            if (strict || !root) && snapshot.unix.mode == UnixMode::Deny && mode == UnixMode::Host {
+                return Err(invalid("profile broadens unix permissions"));
             }
             if root || mode == UnixMode::Deny {
                 snapshot.unix.mode = mode;

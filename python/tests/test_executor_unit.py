@@ -350,3 +350,15 @@ def test_cleanup_failure_stays_visible_on_repeated_close():
     for _ in range(2):
         with pytest.raises(CleanupError, match="unconfirmed"):
             executor.close()
+
+
+def test_executor_rejects_macos_with_clear_error(monkeypatch):
+    # Simulate the real transport on macOS: the guard must fire only for the
+    # real Client (not the mocked one), yielding a clear platform error rather
+    # than an opaque handshake failure.
+    monkeypatch.setattr(executor_module.sys, "platform", "darwin")
+    monkeypatch.setattr(executor_module, "_RealClient", FakeClient)
+    executor = Executor()
+    with pytest.raises(HypershellError, match="not supported on macOS"):
+        executor.__enter__()
+    assert FakeClient.instances[0].closed

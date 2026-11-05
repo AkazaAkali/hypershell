@@ -49,8 +49,8 @@ python -m pip install -e 'python[test]'
 from hypershell import Sandbox
 
 with Sandbox(network="none") as sandbox:
-    result = sandbox.run(["/bin/true"], timeout=2, max_output_bytes=65536)
-    out = sandbox.run(["/bin/sh", "-c", "pwd"], cwd="/tmp", env={"LANG": "C"})
+    result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
+    out = sandbox.run(["/bin/sh", "-c", "pwd"], env={"LANG": "C"})
     assert result.execution_ok and result.cleanup_completed
     print(result.stdout)   # bytes
     print(result.cleanup)  # process_tree (Linux)、process_group (macOS)

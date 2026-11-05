@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -13,6 +14,10 @@ from .client import Client
 from .errors import CleanupError, HypershellError, ProtocolError
 from .result import STATES, Result, integer, profile_hash
 from .sandbox import _text, _timeout_ms
+
+# The real transport, captured so tests that monkeypatch ``Client`` (and thus
+# never spawn a runtime) are not mistaken for a real macOS client below.
+_RealClient = Client
 
 
 def _arguments(value):
@@ -119,6 +124,14 @@ class Executor:
                     self._ensure_open()
                 self._client = client
             try:
+                if sys.platform == "darwin" and isinstance(client, _RealClient):
+                    # Executor relies on the Linux zygote/pool runtime. Fail
+                    # clearly instead of surfacing a missing-feature handshake
+                    # error to macOS users who should use Sandbox.
+                    raise HypershellError(
+                        "Executor is not supported on macOS; use Sandbox instead",
+                        code="unsupported_platform",
+                    )
                 if "zygote" not in client.handshake.get("features", []):
                     raise ProtocolError("runtime handshake is missing the zygote feature")
                 ready = client.request("pool.ensure", profile=self._pool_key, workers=self.workers)

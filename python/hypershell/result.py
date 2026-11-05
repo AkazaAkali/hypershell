@@ -74,7 +74,10 @@ class Result:
 
     @property
     def ok(self) -> bool:
-        return self.exit_code == 0 and self.reaped
+        # Success requires exit 0 and confirmed cleanup for the reported scope.
+        # On macOS cleanup is a process group, so ``reaped`` (full tree) is
+        # always false; ``cleanup_completed`` is the correct evidence there.
+        return self.exit_code == 0 and self.cleanup_completed
 
     @classmethod
     def from_wire(cls, job_id: str, data: dict[str, Any]) -> "Result":

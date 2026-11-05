@@ -32,7 +32,7 @@ and SHA-256 for packaging integrity.
 from hypershell import Sandbox
 
 with Sandbox(network="none") as sandbox:
-    result = sandbox.run(["/bin/true"], timeout=2, max_output_bytes=65536)
+    result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
     assert result.execution_ok and result.cleanup_completed
     print(result.cleanup)  # process_tree (Linux), process_group (macOS)
     print(result.stdout)  # bytes
