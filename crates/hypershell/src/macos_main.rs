@@ -65,11 +65,32 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
         index += 1;
     }
+    if probe_only
+        && (selected.is_some()
+            || options.workspace.is_some()
+            || options.job_scratch.is_some()
+            || options.project.is_some())
+    {
+        // Match Linux: --probe-only is a pure probe and must not silently
+        // ignore a selected profile or compilation context. This is a usage
+        // error, so exit 2 like the other argument errors.
+        return Err(usage(
+            "--probe-only cannot select a profile or compilation context",
+        ));
+    }
     let report = capabilities::probe()?;
     if probe_only {
+        // Seatbelt has no Landlock/seccomp/cgroup/NNP observations. Only expose
+        // backend-relevant fields so always-false Linux flags are not mistaken
+        // for a failed probe.
         println!(
             "{}",
-            serde_json::json!({"backend":"macos-seatbelt", "probe":report, "cleanup_scope":"process_group", "hard_resource_limits":false})
+            serde_json::json!({
+                "backend": "macos-seatbelt",
+                "probe": { "issues": report.issues },
+                "cleanup_scope": "process_group",
+                "hard_resource_limits": false,
+            })
         );
         return Ok(0);
     }
