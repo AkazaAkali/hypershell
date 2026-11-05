@@ -236,4 +236,35 @@ class SeatbeltTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(errors)
 
+    def test_readme_quickstart_example_runs(self):
+        # Mirrors the README/python/README quick-start snippet: /usr/bin/true
+        # (not /bin/true) and no host cwd like /tmp.
+        from hypershell import Sandbox
+        with Sandbox(network="none") as sandbox:
+            result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
+            self.assertTrue(result.execution_ok and result.cleanup_completed)
+            self.assertTrue(result.ok)
+            out = sandbox.run(["/bin/sh", "-c", "pwd"], env={"LANG": "C"})
+            self.assertTrue(out.execution_ok)
+
+    def test_bin_sh_has_no_loader_noise(self):
+        # /bin/sh opens /private/var/select/sh; the default profile must allow
+        # it so success does not carry a stray "Operation not permitted" line.
+        p = self.run_cli(["/bin/sh", "-c", "exit 0"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(b"/private/var/select", p.stderr)
+
+    def test_cli_argument_errors_exit_2(self):
+        # Argument/usage errors must exit 2 (docs/cli.md), matching Linux,
+        # rather than the generic 125.
+        for argv, message in [
+            (["bogus"], b"unsupported macOS command"),
+            (["run", "--bogus", "--", "/usr/bin/true"], b"unsupported macOS option"),
+            (["run"], b"run requires -- COMMAND"),
+            (["serve"], b"macOS serve requires --stdio"),
+        ]:
+            p = subprocess.run([str(RUNTIME)] + argv, capture_output=True, timeout=10)
+            self.assertEqual(p.returncode, 2, (argv, p.stderr))
+            self.assertIn(message, p.stderr)
+
 if __name__ == '__main__': unittest.main()
