@@ -11,7 +11,7 @@ Build from source and review the security boundaries before relying on it for un
 | Platform | Enforcement | Requirements and limitations |
 |---|---|---|
 | Linux AArch64 (primary) / x86_64 (little-endian LP64) | Landlock, seccomp, cgroup v2; static musl runtime | Default profiles require Landlock ABI 3 and real systemd user cgroup delegation. Higher-ABI kernels run the same ABI-3 contract; ABI 4+ features are not required. |
-| macOS 26 arm64 | Native Seatbelt runtime | Process-group cleanup only; no PTY or hard memory/pids limits. Descendants that create another session may escape cancellation. Rebuild after kernel build changes. |
+| macOS 26 arm64 | Native Seatbelt runtime | Process-group cleanup only; no PTY or hard memory/pids limits. Descendants that create another session may escape cancellation. Rebuild after kernel build changes. Explicit file denials also apply to built-in device grants; sysctl reads use an exact-name allowlist. |
 
 Unsupported policy requirements fail closed. `network=none` is the offline default for Exec; `network=host` permits localhost, private networks and cloud metadata access. Restricted egress is not implemented. See [security boundaries](SECURITY.md).
 

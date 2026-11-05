@@ -11,7 +11,7 @@ Hypershell 是用于运行命令和 Agent 工作负载的 Linux/macOS 用户态�
 | 平台 | 强制机制 | 要求与限制 |
 |---|---|---|
 | Linux AArch64（主要）/ x86_64（小端 LP64） | Landlock、seccomp、cgroup v2；静态 musl Runtime | 默认 profile 需要 Landlock ABI 3 和真实的 systemd 用户 cgroup 委托。更高 ABI 的内核运行同一 ABI3 契约，不依赖 ABI4+ 功能。 |
-| macOS 26 arm64 | 原生 Seatbelt Runtime | 仅进程组清理；无 PTY，也无硬性内存/pids 限额。另建 session 的后代可能逃逸取消。内核构建变化后需重建。 |
+| macOS 26 arm64 | 原生 Seatbelt Runtime | 仅进程组清理；无 PTY，也无硬性内存/pids 限额。另建 session 的后代可能逃逸取消。内核构建变化后需重建。显式文件拒绝同样约束内置设备授权；sysctl 读取使用精确名称白名单。 |
 
 不支持的策略要求会失败关闭。Exec 默认 `network=none`，用于离线执行；`network=host` 允许访问 localhost、私网及云元数据。尚未实现受限出网。详见[安全边界](SECURITY.md)。
 

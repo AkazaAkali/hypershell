@@ -2,6 +2,7 @@
 mod compiled;
 mod launcher;
 pub(crate) mod probe;
+mod scratch;
 mod seatbelt;
 pub use launcher::Launcher;
 pub use seatbelt::{KernelEnforcementReport, LaunchPlan};

@@ -24,3 +24,9 @@ Landlock 对 scratch 内授权从 lease 固定的根 FD 相对打开，不按可
 
 这是 ABI3/rootless 的目录与 Landlock 隔离，不使用 mount/user namespace，不把硬编码 `/tmp` 重定向。宿主 `/tmp`、`/var/tmp`、`/dev/shm` 根及其祖先的 readonly/writable 宽授权被拒绝，包含 canonical symlink 别名；显式授权的 workspace 子树保持原有权限，即使位于 `/tmp` 下。未获授权的宿主临时文件访问被 Landlock 拒绝。private tmp 的对象 FD 与身份也会固定，路径置换不重新授权到替换目标。
 
+
+## macOS scratch 清理
+
+macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记录 dev/ino/uid。进程组停止后，清理通过固定父 FD 遍历和 unlinkat，使用堆栈处理深层目录；仅对同设备、同 owner 的已核验目录恢复必要的 owner 权限，恢复时不跟随符号链接，重新打开后再次校验身份。普通文件及链接只删除目录项，不修改其内容或权限。根或子目录身份变化、跨设备/owner 边界及系统调用失败继续报告清理错误。
+
+这只修复任务改变自有目录权限后的清理行为，不扩大 macOS 的进程组清理范围；另建 session 的后代、运行时异常死亡和恶意的外部同 UID 进程仍不在完整回收保证内。

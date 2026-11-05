@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     ffi::{c_char, c_int, CStr},
     fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -53,7 +53,7 @@ pub struct LaunchPlan {
     pub(super) executable: PathBuf,
     pub(super) profile: String,
     pub(super) scratch: PathBuf,
-    identity: Option<(u64, u64)>,
+    lease: Option<super::scratch::Scratch>,
     pub(super) active: bool,
     report: Option<KernelEnforcementReport>,
 }
@@ -94,7 +94,7 @@ impl LaunchPlan {
             executable,
             profile: String::new(),
             scratch,
-            identity: None,
+            lease: None,
             active: false,
             report: None,
         })
@@ -105,13 +105,40 @@ impl LaunchPlan {
             return Err(LaunchError::InvalidPlan(format!("{assessment:?}")));
         }
         fs::DirBuilder::new().mode(0o700).create(&self.scratch)?;
-        let metadata = fs::symlink_metadata(&self.scratch)?;
-        self.identity = Some((metadata.dev(), metadata.ino()));
+        self.lease = Some(super::scratch::Scratch::pin(&self.scratch)?);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(self.scratch.join("tmp"))?;
         let executable = fs::canonicalize(std::env::current_exe()?)?;
-        let mut profile = String::from("(version 1)\n(deny default)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n(allow sysctl-read)\n");
+        let mut profile = String::from("(version 1)\n(deny default)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
+        // In particular, do not grant kern.procargs[2]: those sysctls can
+        // expose another same-UID process's arguments and environment.
+        for name in [
+            "hw.activecpu",
+            "hw.availcpu",
+            "hw.ncpu",
+            "hw.logicalcpu",
+            "hw.logicalcpu_max",
+            "hw.physicalcpu",
+            "hw.physicalcpu_max",
+            "hw.memsize",
+            "hw.pagesize",
+            "hw.pagesize_compat",
+            "hw.cachelinesize",
+            "hw.cputype",
+            "hw.cpusubtype",
+            "hw.cpufamily",
+            "hw.machine",
+            "hw.model",
+            "hw.optional.arm64",
+            "kern.ostype",
+            "kern.osrelease",
+            "kern.osversion",
+            "kern.osproductversion",
+            "kern.argmax",
+        ] {
+            profile += &format!("(allow sysctl-read (sysctl-name {name:?}))\n");
+        }
         profile += "(allow file-read* (literal \"/\") (literal \"/dev/fd\"))\n";
         for service in ["com.apple.cfprefsd.daemon", "com.apple.system.logger"] {
             profile += &format!("(allow mach-lookup (global-name {service:?}))\n");
@@ -130,7 +157,16 @@ impl LaunchPlan {
             rule(&mut profile, "file-write*", p, true)?;
         }
         for p in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
-            rule(&mut profile, "file-read* file-write*", Path::new(p), false)?;
+            let path = Path::new(p);
+            if !self
+                .snapshot
+                .fs()
+                .deny()
+                .iter()
+                .any(|deny| path.starts_with(deny))
+            {
+                rule(&mut profile, "file-read* file-write*", path, false)?;
+            }
         }
         profile += "(allow file-read-metadata (literal \"/\") (literal \"/private\") (literal \"/tmp\") (literal \"/var\") (literal \"/etc\") (literal \"/private/var\") (literal \"/private/tmp\"))\n";
         if Path::new(&self.spec.argv[0]).is_absolute() {
@@ -149,6 +185,17 @@ impl LaunchPlan {
                     serde_json::to_string(name).unwrap()
                 );
             }
+        }
+        // Seatbelt's explicit denials also cover implicit device, helper and
+        // ancestor-metadata grants. Never let backend plumbing override deny.
+        for path in self.snapshot.fs().deny() {
+            let text = path
+                .to_str()
+                .ok_or_else(|| LaunchError::InvalidPlan("non-UTF8 Seatbelt deny".into()))?;
+            profile += &format!(
+                "(deny file-read* file-write* (subpath {}))\n",
+                serde_json::to_string(text).unwrap()
+            );
         }
         let mut seen = std::collections::HashSet::new();
         self.profile = profile
@@ -178,15 +225,9 @@ impl LaunchPlan {
         self.cleanup()
     }
     pub(super) fn cleanup(&mut self) -> Result<(), LaunchError> {
-        if let Some(identity) = self.identity {
-            let metadata = fs::symlink_metadata(&self.scratch)?;
-            if metadata.file_type().is_symlink() || (metadata.dev(), metadata.ino()) != identity {
-                return Err(LaunchError::InvalidPlan(
-                    "scratch identity changed; retained".into(),
-                ));
-            }
-            fs::remove_dir_all(&self.scratch)?;
-            self.identity = None;
+        if let Some(lease) = &self.lease {
+            lease.cleanup()?;
+            self.lease = None;
         }
         Ok(())
     }
@@ -226,4 +267,102 @@ fn rule(profile: &mut String, access: &str, path: &Path, subtree: bool) -> Resul
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{CompileContext, PolicyCompiler};
+    fn generated(denies: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "hypershell-mac-policy-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+        fs::create_dir(&root).unwrap();
+        let context = CompileContext {
+            workspace: root.clone(),
+            home: root.clone(),
+            job_scratch: root.join("scratch"),
+            uid: unsafe { libc::geteuid() },
+        };
+        let source = format!("schema=1\n[fs]\nbackend='scratch'\ntmp='private'\nreadonly=['/System','/usr','/bin']\nwritable=['{{job_scratch}}']\ndeny={denies}\n[process]\ncleanup_scope='process_group'\n");
+        let snapshot = PolicyCompiler::new(None)
+            .compile_source("test", &source, &context, None)
+            .unwrap();
+        // Only exercise generation and ownership here. A synthetic observation
+        // is not evidence of kernel confinement; native tests install Seatbelt.
+        let probe = ProbeReport {
+            abi: None,
+            landlock_ok: false,
+            nnp_ok: false,
+            seccomp_ok: false,
+            listener_ok: false,
+            listener_errno: None,
+            cgroup_writable: false,
+            cgroup_delegated_path: None,
+            wsl2: false,
+            ptrace_scope: None,
+            issues: vec![],
+        };
+        let plan = LaunchPlan::prepare(Arc::new(snapshot), LaunchSpec::new(["/usr/bin/true"]))
+            .unwrap()
+            .compile_enforcement(&probe)
+            .unwrap();
+        let profile = plan.profile.clone();
+        plan.discard_prepared().unwrap();
+        fs::remove_dir(&root).unwrap();
+        profile
+    }
+    fn compile_profile(profile: &str) {
+        #[link(name = "sandbox")]
+        unsafe extern "C" {
+            fn sandbox_compile_string(
+                source: *const c_char,
+                params: *mut std::ffi::c_void,
+                error: *mut *mut c_char,
+            ) -> *mut super::super::compiled::Profile;
+            fn sandbox_free_profile(profile: *mut super::super::compiled::Profile);
+        }
+        let source = std::ffi::CString::new(profile).unwrap();
+        let mut error = std::ptr::null_mut();
+        let compiled =
+            unsafe { sandbox_compile_string(source.as_ptr(), std::ptr::null_mut(), &mut error) };
+        let message = if error.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        unsafe {
+            sandbox_free_error(error);
+        }
+        assert!(!compiled.is_null(), "generated Seatbelt profile: {message}");
+        unsafe {
+            sandbox_free_profile(compiled);
+        }
+    }
+    #[test]
+    fn sysctl_reads_require_exact_allowlisted_names() {
+        let profile = generated("[]");
+        assert!(!profile.contains("(allow sysctl-read)"));
+        assert!(!profile.contains("sysctl-name-prefix"));
+        assert!(!profile.contains("kern.proc"));
+        assert!(profile.contains("(sysctl-name \"hw.ncpu\")"));
+        assert!(profile.contains("(sysctl-name \"kern.osversion\")"));
+        compile_profile(&profile);
+    }
+    #[test]
+    fn explicit_denials_override_implicit_device_and_metadata_grants() {
+        for denies in ["['/dev/null']", "['/dev']"] {
+            let profile = generated(denies);
+            assert!(!profile.contains("(allow file-read* file-write* (literal \"/dev/null\"))"));
+            assert!(profile.contains("(deny file-read* file-write* (subpath \"/dev"));
+            compile_profile(&profile);
+        }
+    }
 }
