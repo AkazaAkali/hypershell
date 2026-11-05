@@ -45,3 +45,9 @@ ABI1 不请求 REFER，跨目录重命名/链接仍受该 ABI 的限制；ABI1/2
 pid_t、int、ioctl request、fcntl command/flags 按内核取低 32 位，避免高位别名绕过。兄弟进程信号、host 网络的 IMDS/localhost/内网访问和无 Landlock audit 仍在 assessment 中列为残留；进程树与资源执行边界见相关文档。
 
 外层已有 listener 时，report 记录 EBUSY 观察；仍安装 flags=0 的普通 filter，不尝试第二根 listener。要求 supervisor 的 profile 明确拒绝，不能静默降级。
+
+## macOS Seatbelt 权限
+
+macOS 使用独立的 Seatbelt 后端。sysctl 读取只允许代码中列出的 CPU、内存页和操作系统版本等明确名称，不允许无条件 `sysctl-read` 或 `kern.procargs` / `kern.procargs2`。`clean_env` 仍负责清理载荷自身环境，不能替代宿主进程信息隔离。新增 sysctl 名称需单独审查并补充原生平台回归测试。
+
+有效 `fs.deny` 编译为显式 Seatbelt 文件拒绝规则，对内置设备、helper 读取和祖先元数据授权同样生效。设备路径落在 deny 根下时也不再添加其隐式读写规则。已有 stdio 描述符仍是显式传入的能力，路径 deny 不承诺撤销它们。

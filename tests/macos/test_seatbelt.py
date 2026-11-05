@@ -119,6 +119,68 @@ class SeatbeltTests(unittest.TestCase):
                 p = self.run_cli([PYTHON, '-c', code], profile=self.profile(read=self.root))
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(b'Operation not permitted', p.stderr)
+    def test_sysctl_cannot_read_host_process_arguments_or_environment(self):
+        # Use a test-owned host process. Never inspect unrelated processes.
+        sentinel = 'hypershell-test-only-environment-sentinel'
+        environment = dict(os.environ, HYPERSHELL_TEST_SENTINEL=sentinel)
+        code = r"""
+import ctypes, errno, json, sys
+libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+                       ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                       ctypes.c_void_p, ctypes.c_size_t]
+results = []
+for selector in (38, 49):  # KERN_PROCARGS and KERN_PROCARGS2
+    mib = (ctypes.c_int * 3)(1, selector, int(sys.argv[1]))
+    data = ctypes.create_string_buffer(1024 * 1024)
+    size = ctypes.c_size_t(len(data))
+    ctypes.set_errno(0)
+    result = libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0)
+    results.append([result, ctypes.get_errno(),
+                    b'hypershell-test-only-environment-sentinel' in data.raw[:size.value]])
+print(json.dumps(results))
+"""
+        with subprocess.Popen([PYTHON, '-I', '-S', '-c', 'import time; time.sleep(30)'],
+                              env=environment) as host:
+            try:
+                positive = subprocess.run([PYTHON, '-I', '-S', '-c', code, str(host.pid)],
+                                          capture_output=True, timeout=5)
+                self.assertEqual(positive.returncode, 0, positive.stderr)
+                self.assertEqual(json.loads(positive.stdout)[1][0], 0)
+                self.assertTrue(json.loads(positive.stdout)[1][2])
+                result = self.run_cli([PYTHON, '-I', '-S', '-c', code, str(host.pid)])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for returned, error, visible in json.loads(result.stdout):
+                    self.assertEqual(returned, -1)
+                    self.assertIn(error, (errno.EPERM, errno.EACCES))
+                    self.assertFalse(visible)
+            finally:
+                host.terminate()
+                host.wait(timeout=5)
+
+    def test_explicit_device_deny_is_enforced(self):
+        profile = self.profile()
+        profile.write_text(profile.read_text().replace('[fs]', '[fs]\ndeny = ["/dev/null"]'))
+        result = self.run_cli(['/bin/cat', '/dev/null'], profile=profile)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Operation not permitted', result.stderr)
+        self.assertFalse((self.root / 'scratch').exists())
+
+    def test_cleanup_recovers_payload_directory_permissions(self):
+        code = """
+import os, pathlib
+root = pathlib.Path.cwd()
+(root / 'a' / 'b').mkdir(parents=True)
+(root / 'a' / 'b' / 'file').write_text('test-only')
+for path in (root / 'a' / 'b', root / 'a', root):
+    os.chmod(path, 0)
+print('finished')
+"""
+        result = self.run_cli([PYTHON, '-c', code])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'finished\n')
+        self.assertFalse((self.root / 'scratch').exists())
+
     def test_sigterm_cancels_and_removes_scratch(self):
         marker = self.root / 'scratch/tmp/started'
         args = [str(RUNTIME), 'run', '--workspace', str(self.root), '--job-scratch', str(self.root / 'scratch'),
