@@ -260,3 +260,32 @@ fn same_workspace_with_different_read_permissions_has_different_hash() {
     assert_eq!(first.workspace_root(), second.workspace_root());
     assert_ne!(first.profile_hash(), second.profile_hash());
 }
+
+#[test]
+fn inherited_profile_cannot_silently_widen_network_or_unix() {
+    let fixture = Fixture::new();
+    let mut compiler = compiler(&fixture);
+    compiler.register_builtin("base", BASE).unwrap();
+    compiler
+        .register_builtin(
+            "wide_net",
+            "schema = 1\nextends = \"base\"\n[net]\nmode = \"host\"",
+        )
+        .unwrap();
+    let err = compiler
+        .compile("wide_net", &fixture.context, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("broadens"), "{err}");
+    compiler
+        .register_builtin(
+            "wide_unix",
+            "schema = 1\nextends = \"base\"\n[unix]\nmode = \"host\"",
+        )
+        .unwrap();
+    let err = compiler
+        .compile("wide_unix", &fixture.context, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("broadens"), "{err}");
+}
