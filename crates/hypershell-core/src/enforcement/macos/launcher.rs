@@ -51,7 +51,15 @@ impl Launcher {
             return Err(LaunchError::Unsupported("Seatbelt plan was not compiled"));
         }
         let result = self.run(&mut plan, &control, queue_duration);
-        // A cleanup error retains scratch rather than deleting under an active process.
+        // Group emptiness cannot prove descendant termination: forked children
+        // can leave both the original PGID and SID before observation. Until
+        // stronger containment exists, every spawned task is unconfirmed.
+        if result.is_ok() && plan.active {
+            return Err(io::Error::other(
+                "descendant cleanup unconfirmed on macOS; process group checked but escaped descendants cannot be excluded; scratch retained",
+            ).into());
+        }
+        // Unspawned tasks can still discard their prepared scratch safely.
         if result.is_ok() {
             plan.active = false;
             plan.cleanup()?;
@@ -262,7 +270,20 @@ impl Launcher {
         let status = child.child.wait()?;
         child.reaped = true;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while unsafe { libc::kill(-(pid as i32), 0) } == 0 {
+        loop {
+            if unsafe { libc::kill(-(pid as i32), 0) } != 0 {
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ESRCH) => break,
+                    Some(libc::EINTR) => continue,
+                    _ => {
+                        return Err(io::Error::other(format!(
+                            "process group cleanup unconfirmed; scratch retained: {error}"
+                        ))
+                        .into())
+                    }
+                }
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
                     "process group cleanup unconfirmed; scratch retained",

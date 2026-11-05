@@ -64,6 +64,16 @@ class SeatbeltTests(unittest.TestCase):
             self.assertIn(b'Operation not permitted', result.stderr)
             self.assertTrue(result.cleanup_completed)
 
+    def test_unconfirmed_descendants_retain_scratch_and_report_failure(self):
+        p = self.run_cli(['/usr/bin/true'])
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertTrue((self.root / 'scratch').is_dir())
+        events = [json.loads(line) for line in p.stderr.splitlines()
+                  if line.startswith(b'{')]
+        self.assertEqual(events[-1]['cleanup'],
+                         {'scope': 'process_group', 'completed': False})
+        self.assertFalse(events[-1]['reaped'])
+
     def test_capture_exit_and_cleanup(self):
         p = self.run_cli(['/bin/sh', '-c', 'printf out; printf err >&2; exit 7'])
         self.assertEqual(p.returncode, 7, p.stderr)
