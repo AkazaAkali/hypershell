@@ -2,9 +2,28 @@
 
 [English](README.md) | 简体中文
 
-Hypershell 是用于运行命令和 Agent 工作负载的 Linux/macOS 用户态沙箱。**Agent Guard** 提供 `hypershell run` CLI；**Exec Sandbox** 提供 Python SDK，通过私有 stdio IPC 调用独立 Rust Runtime。项目主要面向 ARM64 Linux，此外也支持 x86_64 Linux 与 macOS arm64。
+**面向 AI Agent 的轻量级、多后端隔离基础设施。**
 
-请从源码构建，并在用于不可信负载前审阅安全边界。
+Hypershell 是一个面向 AI Agent 及其执行工作负载设计的可扩展沙箱框架，旨在提供轻量、高效、安全且硬件亲和的隔离能力。
+
+项目提供两种统一的对外接口：
+
+- **CLI：** 一键启动并隔离整个 AI Agent，包括 JiuwenSwarm、Hermes、OpenClaw 等 Agent 应用及其受控的子进程。
+- **Python SDK：** 为工具调用、AI 生成代码执行等高风险操作提供独立的隔离执行环境。
+
+Hypershell 基于统一的 Rust Core 和可插拔后端架构，探索跨平台的多种隔离技术：
+
+- **Linux：** 基于 Landlock、seccomp、namespaces 和 cgroups 实现轻量级进程隔离。
+- **macOS：** 基于 Seatbelt 实现原生进程沙箱隔离。
+- **MicroVM：** 基于 firecracker 及支持快照能力的实现，提供更强的虚拟机级隔离。
+
+同时，Hypershell 探索通过进程级 Copy-on-Write（COW）、预初始化 Worker Pool、虚拟机快照与恢复等技术，降低沙箱创建和任务执行开销。
+
+**我们的目标是让安全隔离成为 AI Agent 生态中轻量化、可组合、可扩展的基础设施。**
+
+---
+
+**Secure Isolation as the Foundation of AI Agents.**
 
 ## 平台支持
 
