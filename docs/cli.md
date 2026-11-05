@@ -12,7 +12,7 @@ hypershell run --profile ./custom.toml --workspace /path/to/project \
   --job-scratch /existing/parent/new-job --cwd /allowed/path -- /bin/pwd
 ```
 
-`--` 必需且后面至少有一个非空可执行名；之后的参数按原始 `OsString` 保留，包括非 UTF-8 字节和看起来像 CLI 选项的参数。CLI 不经 shell 拼接命令。`--profile`、`--cwd`、`--workspace`、`--job-scratch`、`--project`、`--audit-log` 均放在分隔符前，未知/重复/缺值参数返回 2。可执行文件仍遵循核心 LaunchPlan 的路径解析规则。
+`--` 必需且后面至少有一个非空可执行名；之后的参数按原始 `OsString` 保留，包括非 UTF-8 字节和看起来像 CLI 选项的参数。CLI 不经 shell 拼接命令。`--profile`、`--cwd`、`--workspace`、`--job-scratch`、`--project`、`--audit-log` 均放在分隔符前，未知/重复/缺值参数返回 2。可执行文件仍遵循核心 LaunchPlan 的路径解析规则。（`--audit-log` 仅 Linux 提供；macOS 未实现，传入会报 `unsupported macOS option`。）
 
 `--workspace` 影响 `{workspace}` 展开，默认当前目录；`--cwd` 只选择载荷工作目录，不改变项目发现位置或授予文件权限。默认项目 overlay 为 CLI 当前目录的 `hypershell.toml`，显式 `--project` 必须可读。scratch 后端默认 cwd 为任务根，plain 后端沿用既有工作目录规则。
 
@@ -40,13 +40,15 @@ OOM 等核心退出码与原因以 [Lifecycle](lifecycle.md) 为准。CLI 自身
 
 ## check 与 profile
 
+> **平台差异**：`profile list/show/validate` 子命令和 `--audit-log` 选项**仅 Linux 提供**。macOS 仅支持 `check`/`run`/`serve`（Seatbelt 后端），不接受 `--audit-log`，也不提供 `profile` 子命令。
+
 ```bash
 hypershell check --probe-only --json
 hypershell check --profile python-code --json
 hypershell check --profile ./custom.toml --job-scratch /existing/parent/new-check
-hypershell profile list --json
-hypershell profile show python-code
-hypershell profile validate python-code --json
+hypershell profile list --json        # 仅 Linux
+hypershell profile show python-code   # 仅 Linux
+hypershell profile validate python-code --json   # 仅 Linux
 ```
 
 `--probe-only` 保留纯探测语义：完成即 0，不判断策略可执行性。`profile validate` 只编译逻辑快照，不要求 Landlock/cgroup，不创建执行资源。
