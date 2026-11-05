@@ -108,11 +108,23 @@ def _build_meta():
     return build_meta
 
 
+def _stage_notices():
+    """Generate license notices before metadata is built.
+
+    ``license-files`` in pyproject.toml references files produced by
+    ``stage_notices``; metadata hooks run before ``build_*``, so without this
+    setuptools warns that the patterns match nothing on a clean checkout.
+    """
+    runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
+
+
 def get_requires_for_build_wheel(config_settings=None):
+    _stage_notices()
     return _build_meta().get_requires_for_build_wheel(config_settings)
 
 
 def get_requires_for_build_editable(config_settings=None):
+    _stage_notices()
     return _build_meta().get_requires_for_build_editable(config_settings)
 
 
@@ -121,8 +133,10 @@ def get_requires_for_build_sdist(config_settings=None):
 
 
 def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    _stage_notices()
     return _build_meta().prepare_metadata_for_build_wheel(metadata_directory, config_settings)
 
 
 def prepare_metadata_for_build_editable(metadata_directory, config_settings=None):
+    _stage_notices()
     return _build_meta().prepare_metadata_for_build_editable(metadata_directory, config_settings)
