@@ -1,10 +1,8 @@
-# Hypershell
+# Hypershell: Lightweight, Hardware-Aware, Multi-Backend Isolation for AI Agents
 
 English | [简体中文](README.zh-CN.md)
 
-**Lightweight, Multi-Backend Isolation Infrastructure for AI Agents.**
-
-Hypershell is an extensible sandboxing framework that provides lightweight, secure and efficient isolation for AI agents and their execution workloads. It exposes two interfaces:
+Hypershell is an extensible sandboxing framework designed for AI agents and their execution workloads, aiming to provide lightweight, efficient, secure and hardware-aware isolation. It exposes two interfaces:
 
 - **CLI** — launch and isolate whole agent applications (JiuwenSwarm, Hermes, OpenClaw and others).
 - **Python SDK** — run high-risk tool calls and AI-generated code in isolated environments.
@@ -22,12 +20,7 @@ Unsupported policy requirements fail closed. See [security boundaries](SECURITY.
 
 ## Quick start
 
-Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK. On Debian/Ubuntu:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y build-essential git python3 python3-venv
-```
+Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK. 
 
 Build and run the CLI (ARM64 Linux example):
 

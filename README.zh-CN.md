@@ -1,10 +1,8 @@
-# Hypershell
+# Hypershell: 面向AI Agent的轻量级、硬件亲和、多后端隔离框架
 
 [English](README.md) | 简体中文
 
-**面向 AI Agent 的轻量级、多后端隔离基础设施。**
-
-Hypershell 是一个可扩展的沙箱框架，为 AI Agent 及其执行工作负载提供轻量、安全、高效的隔离能力。它提供两种接口：
+Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙箱框架，旨在提供轻量、高效、安全且硬件亲和的隔离能力。它提供两种接口：
 
 - **CLI：** 启动并隔离整个 Agent 应用（JiuwenSwarm、Hermes、OpenClaw 等）。
 - **Python SDK：** 在隔离环境中执行工具调用、AI 生成代码等高风险操作。
@@ -22,12 +20,7 @@ Hypershell 是一个可扩展的沙箱框架，为 AI Agent 及其执行工作�
 
 ## 快速开始
 
-前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。Debian/Ubuntu：
-
-```bash
-sudo apt-get update
-sudo apt-get install -y build-essential git python3 python3-venv
-```
+前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。
 
 构建并运行 CLI（以 ARM64 Linux 为例）：
 
