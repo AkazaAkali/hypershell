@@ -483,52 +483,57 @@ def parse_args(arguments):
     return result
 
 
+def collect_draft(args, reserved, stopped):
+    executable = shutil.which(args.command[0])
+    if executable is None:
+        exists = os.path.exists(args.command[0]) if "/" in args.command[0] else False
+        print("hypershell learn: command is not executable" if exists else "hypershell learn: command not found", file=sys.stderr)
+        return 126 if exists else 127
+    result, trace, captured = collect([executable, *args.command[1:]], args.timeout, stopped)
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name).buffer
+        stream.write(captured[name])
+        stream.flush()
+    if any(line.startswith((b"strace:", b"/usr/bin/strace:"))
+           for line in captured["stderr"].splitlines()):
+        raise LearnError("tracer reported an infrastructure failure")
+    if result != 0:
+        print("hypershell learn: command failed; no draft written", file=sys.stderr)
+        return result if 0 < result <= 255 else 128 - result
+    observations = parse_trace(trace)
+    reserved.publish(render_draft(observations), stopped)
+    if stopped[0]:
+        reserved.published = False
+        raise InterruptedError(stopped[0])
+    print("hypershell learn: inactive draft written; manual review required", file=sys.stderr)
+    return 0
+
+
 def main(arguments=None):
     args = parse_args(sys.argv[1:] if arguments is None else arguments)
     print(WARNING, file=sys.stderr, flush=True)
     reserved = None
     stopped = [0]
     previous = {}
+    status = 125
     try:
         # This must happen before checking/running the command: an existing
         # destination never executes even a command with side effects.
         reserved = ReservedOutput(args.output)
-        executable = shutil.which(args.command[0])
-        if executable is None:
-            exists = os.path.exists(args.command[0]) if "/" in args.command[0] else False
-            print("hypershell learn: command is not executable" if exists else "hypershell learn: command not found", file=sys.stderr)
-            return 126 if exists else 127
         for number in (signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, lambda value, _frame: stopped.__setitem__(0, value))
-        result, trace, captured = collect([executable, *args.command[1:]], args.timeout, stopped)
-        for name in ("stdout", "stderr"):
-            stream = getattr(sys, name).buffer
-            stream.write(captured[name])
-            stream.flush()
-        if any(line.startswith((b"strace:", b"/usr/bin/strace:"))
-               for line in captured["stderr"].splitlines()):
-            raise LearnError("tracer reported an infrastructure failure")
-        if result != 0:
-            print("hypershell learn: command failed; no draft written", file=sys.stderr)
-            return result if 0 < result <= 255 else 128 - result
-        observations = parse_trace(trace)
-        reserved.publish(render_draft(observations), stopped)
-        if stopped[0]:
-            reserved.published = False
-            raise InterruptedError(stopped[0])
-        print("hypershell learn: inactive draft written; manual review required", file=sys.stderr)
-        return 0
+        status = collect_draft(args, reserved, stopped)
     except InterruptedError:
         print("hypershell learn: interrupted; no draft written", file=sys.stderr)
-        return 128 + (stopped[0] or signal.SIGINT)
+        status = 128 + (stopped[0] or signal.SIGINT)
     except TimeoutError:
         print("hypershell learn: timed out; no draft written", file=sys.stderr)
-        return 124
+        status = 124
     except (LearnError, OSError, UnicodeError, subprocess.SubprocessError) as error:
         # The message never prints argv, environment values or trace contents.
         reason = str(error) if isinstance(error, LearnError) else type(error).__name__
         print("hypershell learn: collection failed ({}); no draft written".format(reason), file=sys.stderr)
-        return 125
+        status = 125
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -537,7 +542,8 @@ def main(arguments=None):
                 reserved.close()
             except OSError:
                 print("hypershell learn: output cleanup failed; reservation may remain", file=sys.stderr)
-                return 125
+                status = 125
+    return status
 
 
 if __name__ == "__main__":

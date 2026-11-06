@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Python Zygote e
 from test_zygote_confinement import (
     _bpf, _command, _failed_child, _packet, _spare, spare_template,
 )
-from test_zygote_template import run_helper
+from test_zygote_template import RUNTIME_FD_SOURCE, SOURCE, run_helper
 
 
 def _ruleset():
@@ -106,7 +106,9 @@ def _finish(job, expected_exit=0):
     return _output(streams)
 
 
+@pytest.mark.parametrize("spare_template", [SOURCE, RUNTIME_FD_SOURCE], indirect=True)
 def test_code_gets_binary_stdio_and_no_private_descriptors(spare_template):
+    runtime_fds = {int(fd) for fd in os.listdir(f"/proc/{spare_template[0].pid}/fd") if int(fd) > 2}
     code = (
         "import os, sys\n"
         "assert os.getpgrp() == os.getpid()\n"
@@ -114,7 +116,13 @@ def test_code_gets_binary_stdio_and_no_private_descriptors(spare_template):
         "for name in os.listdir('/proc/self/fd'):\n"
         "    try: os.fstat(int(name)); fds.append(int(name))\n"
         "    except OSError: pass\n"
-        "assert sorted(fds) == [0, 1, 2], fds\n"
+        f"assert set(fds) == {{0, 1, 2}} | {runtime_fds!r}, fds\n"
+        # Allocate enough callbacks to require new libffi trampoline tables;
+        # its import-owned backing FD must remain valid in the disposable child.
+        "import ctypes\n"
+        "callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)\n"
+        "callbacks = [callback(lambda value: value + 1) for _ in range(2048)]\n"
+        "assert all(function(41) == 42 for function in callbacks)\n"
         "sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])\n"
         "sys.stderr.buffer.write(b'err\\x00\\xff')\n"
     )

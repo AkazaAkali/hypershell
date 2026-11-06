@@ -23,6 +23,8 @@ use std::{
 
 use hypershell_core::capabilities::{self, ProbeReport};
 
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
+
 fn kernel() -> Option<&'static ProbeReport> {
     static PROBE: OnceLock<Option<ProbeReport>> = OnceLock::new();
     PROBE
@@ -604,7 +606,7 @@ fn assert_no_job_cgroup(probe: &ProbeReport, cli_pid: u32) {
 
 fn interrupted_exit(child: &mut ManagedChild, signal: i32) {
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, signal) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + test_timeout(2);
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
             break status;
@@ -614,7 +616,7 @@ fn interrupted_exit(child: &mut ManagedChild, signal: i32) {
             // Always reap the CLI before failing this regression assertion.
             child.0.kill().unwrap();
             child.0.wait().unwrap();
-            panic!("CLI did not interrupt its blocked output within two seconds");
+            panic!("CLI did not interrupt its blocked output within {:?}", test_timeout(2));
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -626,7 +628,7 @@ fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
     let Some(probe) = kernel() else { return };
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let fixture = Fixture::new();
-        fixture.write_profile(2 * 1024 * 1024, 5000);
+        fixture.write_profile(2 * 1024 * 1024, test_timeout(5).as_millis() as u64);
         let scratch = fixture.root.join("blocked-output-job");
         let mut command = fixture.run_command();
         // Exactly one MiB of ordinary bytes, below the policy budget. Runtime
@@ -646,7 +648,7 @@ fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
         let fd = child.0.stdout.as_ref().unwrap().as_raw_fd();
         let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
         assert!(capacity > 0 && capacity < 1024 * 1024);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + test_timeout(5);
         loop {
             assert!(
                 child.0.try_wait().unwrap().is_none(),

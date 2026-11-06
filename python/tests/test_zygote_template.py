@@ -15,6 +15,12 @@ pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Python Zygote e
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "_zygote" / "template.py"
 SOURCE = TEMPLATE.read_text(encoding="utf-8")
+# Exercise import-owned mapped FDs even on libffi builds without static trampolines.
+RUNTIME_FD_SOURCE = SOURCE.replace(
+    "import ctypes\n_CTYPES_FDS =",
+    "import ctypes\n_runtime_test_fd = os.open(sys.executable, os.O_RDONLY)\n_CTYPES_FDS =",
+)
+assert RUNTIME_FD_SOURCE != SOURCE
 ENVIRONMENT = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 
 
@@ -37,6 +43,23 @@ def send(process, operation):
     process.stdin.write(json.dumps({"schema": 1, "op": operation}).encode() + b"\n")
     process.stdin.flush()
     return read_message(process)
+
+
+def assert_startup_fds(pid, fds):
+    assert fds[:3] == [0, 1, 2]
+    assert fds == sorted(set(fds)) and 3 <= len(fds) <= 8
+    live = sorted(int(name) for name in os.listdir(f"/proc/{pid}/fd"))
+    assert live == fds
+    maps = Path(f"/proc/{pid}/maps").read_text(encoding="ascii")
+    for fd in fds[3:]:
+        target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        flags = int(
+            Path(f"/proc/{pid}/fdinfo/{fd}").read_text(encoding="ascii").split("flags:\t", 1)[1].split()[0],
+            8,
+        )
+        assert os.path.isfile(f"/proc/{pid}/fd/{fd}")
+        assert os.path.isabs(target) and target in maps
+        assert flags & os.O_ACCMODE == os.O_RDONLY
 
 
 def finish(process):
@@ -81,7 +104,7 @@ def test_ready_is_clean_and_frozen(template):
     assert ready["frozen_objects"] > 0
     assert ready["cwd"] == "/"
     assert ready["environment_keys"] == ["LANG", "LC_ALL", "PATH"]
-    assert ready["open_fds"] == [0, 1, 2]
+    assert_startup_fds(ready["pid"], ready["open_fds"])
     assert all(path.startswith("/") and path != "/" for path in ready["sys_path"])
     assert str(TEMPLATE.parents[2]) not in ready["sys_path"]
     finish(process)
@@ -179,6 +202,54 @@ def test_inherited_extra_descriptor_is_rejected_before_ready():
     stdout, stderr = process.communicate(timeout=10)
     assert process.returncode == 125 and stderr == b""
     assert json.loads(stdout)["code"] == "unexpected_descriptors"
+
+
+def test_inherited_mapped_readonly_file_is_not_an_import_owned_fd():
+    process = launch("import os, sys\nheld = os.open(sys.executable, os.O_RDONLY)\n" + SOURCE)
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 125 and stderr == b""
+    assert json.loads(stdout)["code"] == "unexpected_descriptors"
+
+
+def test_import_owned_mapped_fd_survives_startup_and_fork_probe():
+    process = launch(RUNTIME_FD_SOURCE)
+    try:
+        ready = read_message(process)
+        assert ready["type"] == "ready", ready
+        assert len(ready["open_fds"]) > 3
+        assert_startup_fds(process.pid, ready["open_fds"])
+        assert send(process, "fork_probe")["exit_code"] == 0
+        finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate(timeout=10)
+
+
+def test_reused_import_fd_is_rejected_before_ready():
+    source = RUNTIME_FD_SOURCE.replace(
+        "    sys.exit(main())",
+        "    os.close(_runtime_test_fd)\n"
+        "    replacement = os.open('/dev/null', os.O_RDONLY)\n"
+        "    assert replacement == _runtime_test_fd\n"
+        "    sys.exit(main())",
+    )
+    process = launch(source)
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 125 and stderr == b""
+    assert json.loads(stdout)["code"] == "unexpected_descriptors"
+
+
+def test_stdio_hygiene_ignores_mapped_readonly_runtime_libraries():
+    stdout, stderr = run_helper(
+        "import os\n"
+        "assert t['_unexpected_fds']({0, 1, 2}) == []\n"
+        "held = os.open('/dev/null', os.O_RDONLY)\n"
+        "assert t['_unexpected_fds']({0, 1, 2}) == [held]\n"
+        "os.close(held)\n"
+        "t['validate_startup']()\n"
+    )
+    assert stdout == stderr == b""
 
 
 def test_startup_rejects_existing_native_threads():

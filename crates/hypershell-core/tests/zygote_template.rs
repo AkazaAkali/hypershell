@@ -84,6 +84,33 @@ fn actual_fds(pid: u32) -> BTreeSet<i32> {
         .collect()
 }
 
+fn assert_startup_fds(pid: u32, reported: &[i32]) {
+    assert!(reported.len() >= 3 && reported.len() <= 8);
+    assert_eq!(&reported[..3], &[0, 1, 2]);
+    assert!(reported.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        actual_fds(pid),
+        reported.iter().copied().collect::<BTreeSet<_>>()
+    );
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    for fd in reported.iter().copied().skip(3) {
+        let target = fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+        let path = target.to_str().unwrap();
+        assert!(target.is_absolute(), "{path}");
+        assert!(
+            maps.lines().any(|line| line.contains(path)),
+            "fd {fd} -> {path} is not a mapped runtime file"
+        );
+        let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap();
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:\t"))
+            .unwrap();
+        let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+        assert_eq!(flags & 0o3, 0, "extra fd {fd} must be O_RDONLY");
+    }
+}
+
 fn assert_clean_ready(info: &TemplateInfo, runtime_pid: u32) {
     assert_eq!(info.schema, 1);
     assert_eq!(info.kind, "ready");
@@ -97,7 +124,7 @@ fn assert_clean_ready(info: &TemplateInfo, runtime_pid: u32) {
     assert_eq!(info.cwd, "/");
     let keys: BTreeSet<_> = info.environment_keys.iter().map(String::as_str).collect();
     assert_eq!(keys, BTreeSet::from(["LANG", "LC_ALL", "PATH"]));
-    assert_eq!(info.open_fds, [0, 1, 2]);
+    assert_startup_fds(info.pid, &info.open_fds);
     assert!(!info.sys_path.is_empty());
     assert!(info
         .sys_path
@@ -108,7 +135,6 @@ fn assert_clean_ready(info: &TemplateInfo, runtime_pid: u32) {
         fs::read_link(format!("/proc/{}/cwd", info.pid)).unwrap(),
         Path::new("/")
     );
-    assert_eq!(actual_fds(info.pid), BTreeSet::from([0, 1, 2]));
     assert_eq!(
         fs::read_dir(format!("/proc/{}/task", info.pid))
             .unwrap()

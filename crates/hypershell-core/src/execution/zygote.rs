@@ -48,6 +48,15 @@ pub struct TemplateInfo {
     pub open_fds: Vec<i32>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateFailure {
+    schema: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    code: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForkProbe {
@@ -431,7 +440,7 @@ impl TemplateProcess {
             || info.frozen_objects == 0
             || info.cwd != "/"
             || keys != ["LANG", "LC_ALL", "PATH"]
-            || info.open_fds != [0, 1, 2]
+            || !valid_startup_fds(&info.open_fds)
             || info.sys_path.is_empty()
             || info
                 .sys_path
@@ -733,8 +742,25 @@ impl TemplateProcess {
             match self.output.read(&mut byte) {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "template EOF")),
                 Ok(_) if byte[0] == b'\n' => {
+                    // Decode bounded semantic failures before the expected type,
+                    // including callers that ask for an untyped JSON value.
+                    if let Ok(failure) = serde_json::from_slice::<TemplateFailure>(&frame) {
+                        if failure.schema == 1
+                            && failure.kind == "error"
+                            && (1..=64).contains(&failure.code.len())
+                            && failure
+                                .code
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("template error: {}", failure.code),
+                            ));
+                        }
+                    }
                     return serde_json::from_slice(&frame)
-                        .map_err(|_| invalid("invalid template JSON or schema"))
+                        .map_err(|_| invalid("invalid template JSON or schema"));
                 }
                 Ok(_) => frame.push(byte[0]),
                 Err(error)
@@ -833,6 +859,17 @@ fn wait_exited(pid: u32, deadline: Instant) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn valid_startup_fds(fds: &[i32]) -> bool {
+    // CPython 3.14 may keep a read-only libffi trampoline FD after import
+    // ctypes. Stdio must still be 0/1/2; extras are bounded and strictly
+    // increasing. The trusted bootstrap admits only import-created, identity-
+    // checked, read-only descriptors to executable file mappings.
+    fds.len() >= 3
+        && fds.len() <= 8
+        && fds[..3] == [0, 1, 2]
+        && fds.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 pub(super) fn invalid(message: &'static str) -> io::Error {
@@ -974,8 +1011,10 @@ mod tests {
     }
 
     fn patch(before: &str, after: &str) -> String {
-        assert_eq!(SOURCE.matches(before).count(), 1);
-        SOURCE.replace(before, after)
+        let source = SOURCE.replace("\r\n", "\n");
+        let before = before.replace("\r\n", "\n");
+        assert_eq!(source.matches(&before).count(), 1);
+        source.replace(&before, after)
     }
 
     fn sealed_job_configuration(data: &[u8]) -> OwnedFd {
@@ -1208,6 +1247,19 @@ max_processes=4
     }
 
     #[test]
+    fn inherited_device_descriptor_is_reported_as_a_template_error() {
+        let source = format!("import os\nheld = os.open('/dev/null', os.O_RDONLY)\n{SOURCE}");
+        let error = Template::spawn_source(source)
+            .err()
+            .expect("inherited device fd must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("unexpected_descriptors"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn startup_json_eof_and_frame_limits_kill_and_reap_the_template() {
         for response in [
             "print('not-json', flush=True); import time; time.sleep(30)",
@@ -1295,11 +1347,8 @@ max_processes=4
         process
             .write(b"{\"schema\":1,\"op\":\"fork_probe\"}\n", deadline)
             .unwrap();
-        let reply: serde_json::Value = process.read(deadline).unwrap();
-        assert_eq!(
-            reply,
-            serde_json::json!({"schema":1,"type":"error","code":"template_multithreaded"})
-        );
+        let error = process.read::<serde_json::Value>(deadline).unwrap_err();
+        assert_eq!(error.to_string(), "template error: template_multithreaded");
         process.cleanup().unwrap();
         fixture.check_reaped();
     }

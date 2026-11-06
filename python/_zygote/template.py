@@ -8,7 +8,6 @@ separate go signal, with the private control channel already closed.
 
 import array
 import contextlib
-import ctypes
 import errno
 import fcntl
 import gc
@@ -20,10 +19,31 @@ import random
 import runpy
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import traceback
 import warnings
+
+
+def _open_fds():
+    result = []
+    for name in os.listdir("/proc/self/fd"):
+        descriptor = int(name)
+        try:
+            os.fstat(descriptor)
+        except OSError:
+            continue  # The directory FD used by listdir has already closed.
+        result.append(descriptor)
+    return sorted(result)
+
+
+# Only descriptors created by this trusted import can qualify for the libffi
+# exception. An inherited file must not become trusted merely by being mapped.
+_FDS_BEFORE_CTYPES = set(_open_fds())
+import ctypes
+_CTYPES_FDS = {fd: os.fstat(fd) for fd in _open_fds() if fd not in _FDS_BEFORE_CTYPES}
+del _FDS_BEFORE_CTYPES
 
 
 SCHEMA = 1
@@ -115,16 +135,39 @@ def thread_count():
     raise TemplateError("thread_count_unavailable")
 
 
-def _open_fds():
-    result = []
-    for name in os.listdir("/proc/self/fd"):
-        descriptor = int(name)
-        try:
-            os.fstat(descriptor)
-        except OSError:
-            continue  # The directory FD used by listdir has already closed.
-        result.append(descriptor)
-    return sorted(result)
+def _mapped_files():
+    # libffi static trampolines keep a read-only FD to an already-mapped
+    # library (CPython 3.14 initializes this during import ctypes).
+    identities = set()
+    with open("/proc/self/maps", encoding="utf-8", errors="surrogateescape") as maps:
+        for line in maps:
+            fields = line.split(None, 5)
+            if len(fields) == 6 and "x" in fields[1] and int(fields[4]):
+                major, minor = (int(part, 16) for part in fields[3].split(":"))
+                identities.add((os.makedev(major, minor), int(fields[4])))
+    return identities
+
+
+def _runtime_library_fd(descriptor, mapped):
+    try:
+        info = os.fstat(descriptor)
+        flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+    except OSError:
+        return False
+    original = _CTYPES_FDS.get(descriptor)
+    identity = (info.st_dev, info.st_ino)
+    return (original is not None
+            and identity == (original.st_dev, original.st_ino)
+            and stat.S_ISREG(info.st_mode)
+            and (flags & os.O_ACCMODE) == os.O_RDONLY
+            and identity in mapped)
+
+
+def _unexpected_fds(allowed):
+    mapped = _mapped_files()
+    return [descriptor for descriptor in _open_fds()
+            if descriptor not in allowed
+            and not _runtime_library_fd(descriptor, mapped)]
 
 
 def validate_startup():
@@ -138,7 +181,8 @@ def validate_startup():
     if not sys.path or any(not path or not os.path.isabs(path) or path == "/"
                            for path in sys.path):
         raise TemplateError("unsafe_import_path")
-    if _open_fds() != [0, 1, 2]:
+    if (not {0, 1, 2}.issubset(_open_fds()) or len(_open_fds()) > 8
+            or _unexpected_fds({0, 1, 2})):
         raise TemplateError("unexpected_descriptors")
     if thread_count() != 1:
         raise TemplateError("template_multithreaded")
@@ -218,7 +262,7 @@ def _child_probe(write_fd, expected_parent, parent_random_state):
         }
         if (data["threads"] != 1 or data["frozen_objects"] <= 0
                 or not data["at_fork_before"] or not data["at_fork_child"]
-                or not data["random_reseeded"] or _open_fds() != [write_fd]):
+                or not data["random_reseeded"] or _unexpected_fds({write_fd})):
             raise TemplateError("child_hygiene_failed")
         encoded = json.dumps(data, separators=(",", ":")).encode("ascii") + b"\n"
         if len(encoded) > MAX_LINE:
@@ -506,11 +550,13 @@ def _child_spare(channel, expected_parent):
     descriptors = []
     try:
         _set_parent_death_signal(expected_parent)
+        mapped = _mapped_files()
         for descriptor in _open_fds():
-            if descriptor != channel.fileno():
+            if (descriptor != channel.fileno()
+                    and not _runtime_library_fd(descriptor, mapped)):
                 os.close(descriptor)
         if (thread_count() != 1 or gc.isenabled() or gc.get_freeze_count() <= 0
-                or _open_fds() != [channel.fileno()]):
+                or _unexpected_fds({channel.fileno()})):
             raise TemplateError("child_hygiene_failed")
         child_pid = os.getpid()
         if channel.send(b"R") != 1:

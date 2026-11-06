@@ -1,4 +1,4 @@
-﻿# Security policy
+# Security policy
 
 There is no guaranteed security-response SLA. Reports should identify the exact commit, OS/kernel, architecture, profile and capability probe results.
 

@@ -77,7 +77,19 @@ def stage_release(source=None):
             finally:
                 Path(temporary).unlink(missing_ok=True)
     except (OSError, validator["RuntimeValidationError"]) as exc:
-        raise RuntimeError(f"cannot bundle native release: {exc}; build cargo --release --target {target} first") from exc
+        hint = ""
+        cause = exc
+        while isinstance(cause, validator["RuntimeValidationError"]) and cause.__cause__ is not None:
+            cause = cause.__cause__
+        if cargo.is_file() and isinstance(exc, validator["RuntimeValidationError"]) \
+                and isinstance(cause, FileNotFoundError):
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                hint = f"; run cargo build --release --target {target} first"
+            except OSError:
+                pass  # An inaccessible path is not evidence of a missing build.
+        raise RuntimeError(f"cannot bundle native release {source}: {exc}{hint}") from exc
     manifest_path.write_text(json.dumps({"target": target, "profile": "release",
                                         "runtime_version": expected,
                                         "sha256": digest.hexdigest()}, sort_keys=True) + "\n")

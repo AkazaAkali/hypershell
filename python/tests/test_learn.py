@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import warnings
 
 import pytest
 
@@ -267,6 +268,35 @@ def test_close_failure_is_reported_without_traceback_and_closes_fds(tmp_path, mo
             os.fstat(descriptor)
 
 
+def test_collector_compiles_without_syntax_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        compile(SOURCE, str(COLLECTOR), "exec")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("unexpected"), KeyboardInterrupt(), SystemExit(7)])
+def test_cleanup_failure_does_not_suppress_unhandled_exception(tmp_path, monkeypatch, capfd, failure):
+    output = tmp_path / "draft.toml"
+    close = learn.ReservedOutput.close
+    handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+
+    def fail_collect(*_args):
+        raise failure
+
+    def fail_close(reserved):
+        close(reserved)
+        raise OSError("cleanup failure after closing resources")
+
+    monkeypatch.setattr(learn, "collect", fail_collect)
+    monkeypatch.setattr(learn.ReservedOutput, "close", fail_close)
+    with pytest.raises(type(failure)) as result:
+        learn.main(["--output", str(output), "--", "/usr/bin/true"])
+    assert result.value is failure
+    assert "cleanup failed; reservation may remain" in capfd.readouterr().err
+    assert not output.exists()
+    assert all(signal.getsignal(number) == handler for number, handler in handlers.items())
+
+
 def test_existing_output_prevents_command_execution(tmp_path, monkeypatch):
     output = tmp_path / "draft.toml"
     output.write_text("existing")
@@ -354,12 +384,33 @@ def real_strace():
         pytest.skip("real Linux strace collector unavailable")
 
 
+def scaled_timeout(seconds):
+    scale = int(os.environ.get("HYPERSHELL_TEST_TIMEOUT_SCALE", "1"))
+    assert 1 <= scale <= 10, "HYPERSHELL_TEST_TIMEOUT_SCALE must be an integer from 1 to 10"
+    return seconds * scale
+
+
+def collector_arguments(output, code, timeout, source=SOURCE):
+    return [sys.executable, "-I", "-S", "-u", "-c", source, "--output", str(output),
+            "--timeout", str(timeout), "--", sys.executable, "-I", "-S", "-c", code]
+
+
 def run_collector(output, code, timeout=10, *, wait=20, source=SOURCE):
-    return subprocess.run(
-        [sys.executable, "-I", "-S", "-u", "-c", source, "--output", str(output),
-         "--timeout", str(timeout), "--", sys.executable, "-I", "-S", "-c", code],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=wait,
-    )
+    return subprocess.run(collector_arguments(output, code, timeout, source),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled_timeout(wait))
+
+
+def wait_for_pid(process, path, seconds=5):
+    deadline = time.monotonic() + scaled_timeout(seconds)
+    while process.poll() is None and time.monotonic() < deadline:
+        marker = path.read_text() if path.exists() else ""
+        # File creation precedes the buffered write; wait for its complete record.
+        if marker.endswith("\n") and marker.strip().isdigit() and int(marker) > 0:
+            return int(marker)
+        time.sleep(0.02)
+    diagnostic = process.communicate(timeout=scaled_timeout(5)) if process.poll() is not None else "still starting"
+    pytest.fail("collector did not publish a complete tracee PID within {} seconds: {!r}".format(
+        scaled_timeout(seconds), diagnostic))
 
 
 def test_real_trace_resolves_relative_unicode_symlink_and_writes_inactive_draft(tmp_path, real_strace):
@@ -399,7 +450,7 @@ def test_real_nonzero_and_timeout_produce_no_drafts(tmp_path, real_strace):
 
 
 def assert_dead(pid):
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + scaled_timeout(3)
     while time.monotonic() < deadline:
         if not Path("/proc/{}".format(pid)).exists():
             return
@@ -411,12 +462,23 @@ def test_real_timeout_reaps_setsid_descendant(tmp_path, real_strace):
     output, pidfile = tmp_path / "draft.toml", tmp_path / "child.pid"
     code = ("import os,time; pid=os.fork(); "
             "\nif pid == 0:\n os.setsid(); open(" + repr(str(pidfile))
-            + ",'w').write(str(os.getpid())); time.sleep(30)"
-            "\nelse:\n time.sleep(30)")
-    result = run_collector(output, code, timeout=2)
-    assert result.returncode == 124, result.stderr
-    assert not output.exists()
-    assert_dead(int(pidfile.read_text()))
+            + ",'w').write(str(os.getpid())+'\\n')"
+            "\nwhile True: time.sleep(10)")
+    # Include interpreter/strace startup in the test's requested deadline and
+    # require a live detached descendant before asserting timeout cleanup.
+    timeout = scaled_timeout(8) + 1
+    process = subprocess.Popen(collector_arguments(output, code, timeout),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        pid = wait_for_pid(process, pidfile, seconds=8)
+        _, stderr = process.communicate(timeout=timeout + scaled_timeout(5))
+        assert process.returncode == 124, stderr
+        assert not output.exists()
+        assert_dead(pid)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=scaled_timeout(10))
 
 
 def test_real_output_flood_is_bounded_and_reaped(tmp_path, real_strace):
@@ -450,29 +512,19 @@ def test_real_fifo_trace_flood_is_bounded_and_reaped(tmp_path, real_strace):
 def test_real_sigterm_reaps_owned_processes(tmp_path, real_strace):
     output, pidfile = tmp_path / "draft.toml", tmp_path / "child.pid"
     code = ("import os,time; open(" + repr(str(pidfile))
-            + ",'w').write(str(os.getpid())+'\\n'); time.sleep(30)")
+            + ",'w').write(str(os.getpid())+'\\n')\nwhile True: time.sleep(10)")
     process = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-u", "-c", SOURCE, "--output", str(output),
-         "--timeout", "10", "--", sys.executable, "-I", "-S", "-c", code],
+        collector_arguments(output, code, scaled_timeout(10)),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
-        deadline = time.monotonic() + 5
-        pid = None
-        while process.poll() is None and time.monotonic() < deadline:
-            marker = pidfile.read_text() if pidfile.exists() else ""
-            # File creation precedes the tracee's buffered PID write.
-            if marker.endswith("\n") and marker.strip().isdigit():
-                pid = int(marker)
-                break
-            time.sleep(0.02)
-        assert pid is not None and pid > 0, process.communicate(timeout=5)
+        pid = wait_for_pid(process, pidfile)
         process.send_signal(signal.SIGTERM)
-        _, stderr = process.communicate(timeout=10)
+        _, stderr = process.communicate(timeout=scaled_timeout(10))
         assert process.returncode == 143, stderr
         assert not output.exists()
         assert_dead(pid)
     finally:
         if process.poll() is None:
             process.kill()
-            process.communicate(timeout=10)
+            process.communicate(timeout=scaled_timeout(10))

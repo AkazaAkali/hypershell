@@ -1114,6 +1114,7 @@ fn read_ready(fd: RawFd) -> io::Result<ReadyRead> {
 
 #[cfg(test)]
 mod tests {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
     use super::*;
     use std::{
         alloc::{GlobalAlloc, Layout, System},
@@ -1481,7 +1482,7 @@ allow=["no_cgroup"]
         (
             receiver,
             cancelled,
-            spawned.recv_timeout(Duration::from_secs(3)).unwrap(),
+            spawned.recv_timeout(test_timeout(3)).unwrap(),
         )
     }
 
@@ -1511,7 +1512,7 @@ allow=["no_cgroup"]
                 .exit_code,
             0
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < test_timeout(2));
         assert_reaped(pid);
     }
 

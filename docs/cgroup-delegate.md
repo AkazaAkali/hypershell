@@ -2,6 +2,44 @@
 
 在当前用户的 `user@<uid>.service/` 委托树下创建每次执行独占的叶子。Runtime 留在原 cgroup，只有载荷进入受限叶子。默认拿不到合法委托就拒绝启动；不会为了通过本地测试修改系统配置或把 Runtime 手工搬进另一棵树。
 
+## 先检查实际启动上下文
+
+先构建原生 Runtime，再在准备启动 CLI 或 SDK 的同一个 shell 中检查。下例为 AArch64，x86_64 替换产物目录即可：
+
+```bash
+HYPERSHELL_BIN="$PWD/target/aarch64-unknown-linux-musl/release/hypershell"
+cat /proc/self/cgroup
+"$HYPERSHELL_BIN" check --profile python-code --json
+```
+
+默认 profile 应达到 `assessment.status = "Ready"`，且 `execution_enforcement.resource_limits_enforced = true`。查看 `probe.cgroup_writable`、`probe.cgroup_error` 和 `preparation_error` 可区分委托探测与实际资源准备失败。`check` 会创建并释放诊断/计划资源，不运行载荷。仅运行 `check --probe-only` 返回零，或只看到 `cgroup.controllers` 中的控制器名称，都不足以证明该 profile 可执行。
+
+当前实现要求 `/proc/self/cgroup` 的 `0::` 路径包含本用户的精确 `user@<uid>.service` 祖先。有些 SSH/CI shell 位于 `session-*.scope`，即使用户服务树的委托已配置正确，也不满足此条件；已在合法树内且检查成功的进程无需额外包裹。若 shell 不在该树内，可通过已有用户管理器启动：
+
+```bash
+systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 -- \
+  "$HYPERSHELL_BIN" check --profile python-code --json
+# 仅在上述 profile 检查成功后，使用相同上下文执行。
+systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 -- \
+  "$HYPERSHELL_BIN" run -- /bin/echo hello
+```
+
+`systemd-run --user ... /bin/true` 只验证用户管理器能启动进程，不验证可用控制器、写入权限或 Hypershell 的资源准备。`--same-dir` 保留项目策略发现所用的工作目录；绝对路径避免依赖服务管理器的 PATH。参数语义见 [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)。
+
+SDK 应包裹实际 Python 应用；仅在一个临时服务中运行检查，不会改变原 shell 或后续直接启动的应用。例如，在已安装 SDK 的 virtualenv 中运行测试，并显式保留构建工具 PATH：
+
+```bash
+systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 \
+  --setenv=PATH="$PATH" -- "$PWD/.venv/bin/python" -m pytest -q python/tests
+```
+
+| 结果 | 后续处理 |
+|---|---|
+| 直接检查失败，用户服务内检查成功 | 在该服务上下文启动应用/测试，无需因此修改委托 drop-in |
+| `systemd-run --user` 无法连接用户管理器 | 检查登录会话和用户管理器；在容器/CI 中确认宿主确实提供受支持的 systemd 用户委托 |
+| 已在 `user@<uid>.service` 下，创建叶子或控制文件读写失败 | 保留具体错误，检查委托/控制器设置，再考虑下面的管理员步骤 |
+| `cgroup_writable=true`，profile 仍 `FailClosed` | 检查其它 blocker 或 `preparation_error`，不要将所有失败归因于 cgroup |
+
 ## 委托缺失时的管理员配置
 
 以下是供用户或管理员自行选择的配置步骤，Hypershell 不执行这些系统变更。

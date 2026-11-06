@@ -1,4 +1,4 @@
-﻿# Isolation collection
+# Isolation collection
 
 `manifest.json` maps the escape checks (E01-E14) and the four fault classes
 (F01-F04) to executable checks and the existing native regression collection.

@@ -8,6 +8,8 @@ supervisor_required = false
 
 [fs]
 backend = "plain"
+# Built-in loading omits /lib64 on AArch64; `profile show agent-base` shows that
+# native source. Explicit/copied profiles are not rewritten: review their paths.
 readonly = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache"]
 writable = ["{workspace}", "{job_scratch}", "/dev/tty", "/dev/null"]
 deny = ["/var/run/docker.sock", "/run/docker.sock", "/run/user/{uid}/bus"]

@@ -36,14 +36,39 @@ def expected_runtime_version(sdk_version: str) -> str:
 
 
 def _trusted_mode(info: os.stat_result, label: str, *, directory: bool = False) -> None:
+    label = _mode_label(info, label)
     if info.st_uid not in (0, os.geteuid()):
-        raise RuntimeValidationError(f"{label} must be owned by root or the current uid")
+        raise RuntimeValidationError(f"{label} must be owned by root or the current uid {os.geteuid()}")
     # Root-owned sticky directories such as /tmp cannot be used by another uid
     # to replace an existing child owned by this uid. Other writable ancestors
     # would allow pathname substitution and are rejected.
     sticky_root = directory and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
     if info.st_mode & 0o022 and not sticky_root:
-        raise RuntimeValidationError(f"{label} must not be group/world-writable")
+        raise RuntimeValidationError(f"{label} must not be group/other-writable (mode & 0022 must be zero)")
+
+
+def _mode_label(info: os.stat_result, label: str) -> str:
+    return f"{label} (mode={stat.S_IMODE(info.st_mode):04o}, uid={info.st_uid})"
+
+
+def _open_component(path: Path, flags: int, *, directory: int | None = None) -> int:
+    name = path.name if directory is not None else str(path)
+    try:
+        return os.open(name, flags, dir_fd=directory)
+    except OSError as exc:
+        label = f"runtime path component {path}"
+        reason = str(exc)
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            pass  # Metadata is unavailable; retain the path and original errno.
+        else:
+            label = _mode_label(info, label)
+            if stat.S_ISLNK(info.st_mode):
+                reason = f"symbolic links are not allowed; {exc}"
+            elif flags & os.O_DIRECTORY and not stat.S_ISDIR(info.st_mode):
+                reason = f"must be a directory; {exc}"
+        raise RuntimeValidationError(f"{label}: {reason}") from exc
 
 
 def _native_elf_machine() -> int:
@@ -67,24 +92,27 @@ def _open_runtime(path: Path) -> int:
         raise RuntimeValidationError("runtime requires native little-endian LP64 Linux x86_64/AArch64 or macOS arm64")
     if not path.is_absolute() or ".." in path.parts:
         raise RuntimeValidationError("runtime path must be absolute; PATH lookup is disabled")
-    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    ancestor = Path("/")
+    directory = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        _trusted_mode(os.fstat(directory), "runtime ancestor", directory=True)
+        _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}", directory=True)
         for part in path.parts[1:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                            dir_fd=directory)
+            ancestor /= part
+            child = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                    directory=directory)
             os.close(directory)
             directory = child
-            _trusted_mode(os.fstat(directory), "runtime ancestor", directory=True)
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
-                     dir_fd=directory)
+            _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}", directory=True)
+        fd = _open_component(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
+                             directory=directory)
         try:
             info = os.fstat(fd)
+            label = _mode_label(info, f"runtime {path}")
             if not stat.S_ISREG(info.st_mode):
-                raise RuntimeValidationError("runtime must be a regular file, not a symlink/device/pipe")
-            _trusted_mode(info, "runtime")
+                raise RuntimeValidationError(f"{label} must be a regular file, not a symlink/device/pipe")
+            _trusted_mode(info, f"runtime {path}")
             if not info.st_mode & 0o111 or not os.access(path if sys.platform == "darwin" else f"/proc/self/fd/{fd}", os.X_OK):
-                raise RuntimeValidationError("runtime is not executable")
+                raise RuntimeValidationError(f"{label} is not executable")
             return fd
         except BaseException:
             os.close(fd)

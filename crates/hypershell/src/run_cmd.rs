@@ -719,7 +719,6 @@ struct ForwardingGuard {
     active: bool,
 }
 
-
 impl ForwardingGuard {
     fn new() -> Self {
         FORWARDING.store(true, Ordering::SeqCst);
@@ -792,18 +791,33 @@ pub(crate) fn automatic_scratch() -> io::Result<PathBuf> {
 fn unique_scratch_under(parent: &Path) -> io::Result<PathBuf> {
     // Use the resolved existing parent, so later no-symlink traversal sees
     // exactly the directory whose ownership and write permissions we checked.
-    let parent = fs::canonicalize(parent)?;
+    let parent = fs::canonicalize(parent).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot resolve automatic scratch parent {}: {error}",
+                parent.display()
+            ),
+        )
+    })?;
     // SAFETY: geteuid has no arguments and does not mutate process state.
     let uid = unsafe { libc::geteuid() };
     for ancestor in parent.ancestors() {
         let metadata = fs::symlink_metadata(ancestor)?;
-        if !metadata.is_dir()
-            || (metadata.uid() != 0 && metadata.uid() != uid)
-            || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
-        {
+        let reason = if !metadata.is_dir() {
+            Some("must be a directory")
+        } else if metadata.uid() != 0 && metadata.uid() != uid {
+            Some("must be owned by root or the current effective uid")
+        } else if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+            Some("group/other write bits must be clear (mode & 0022 == 0) unless the sticky bit is set")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("untrusted automatic scratch parent: {}", ancestor.display()),
+                format!("untrusted automatic scratch parent {} (mode={:04o}, uid={}, euid={uid}): {reason}",
+                        ancestor.display(), metadata.mode() & 0o7777, metadata.uid()),
             ));
         }
     }
@@ -882,5 +896,29 @@ mod tests {
         fs::remove_dir(&private).unwrap();
         fs::remove_dir(&fixture).unwrap();
         assert_eq!(rejected.kind(), io::ErrorKind::PermissionDenied);
+        let message = rejected.to_string();
+        assert!(message.contains(&format!("parent {} (mode=0777, uid=", fixture.display())));
+        assert!(message.contains(&format!("uid={}", unsafe { libc::geteuid() })));
+        assert!(message.contains("group/other write bits must be clear"));
+    }
+
+    #[test]
+    fn automatic_scratch_reports_non_directory_parent_and_resolution_failure() {
+        let fixture = automatic_scratch().unwrap();
+        fs::write(&fixture, b"not a directory").unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o600)).unwrap();
+        let rejected = unique_scratch_under(&fixture).unwrap_err();
+        fs::remove_file(&fixture).unwrap();
+        assert_eq!(rejected.kind(), io::ErrorKind::PermissionDenied);
+        assert!(rejected
+            .to_string()
+            .contains(&format!("parent {} (mode=0600, uid=", fixture.display())));
+        assert!(rejected.to_string().contains("must be a directory"));
+        let missing = unique_scratch_under(&fixture).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains(&format!(
+            "cannot resolve automatic scratch parent {}:",
+            fixture.display()
+        )));
     }
 }

@@ -37,11 +37,11 @@ def _command(process, channel, operation, **fields):
 
 
 @pytest.fixture
-def spare_template():
+def spare_template(request):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     parent.settimeout(10)
     process = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-u", "-c", SOURCE],
+        [sys.executable, "-I", "-S", "-u", "-c", getattr(request, "param", SOURCE)],
         stdin=subprocess.PIPE, stdout=child, stderr=subprocess.PIPE,
         cwd="/", env=ENVIRONMENT, start_new_session=True,
     )
@@ -104,15 +104,17 @@ def _failed_child(process, channel, pid, job):
 
 def test_spares_are_distinct_one_use_and_reaped(spare_template):
     process, channel = spare_template
+    runtime_fds = {int(name) for name in os.listdir(f"/proc/{process.pid}/fd") if int(name) > 2}
     pids = []
     for _ in range(2):
         pid, job = _spare(process, channel)
         assert pid != process.pid and pid not in pids
         deadline = time.monotonic() + 5
-        while len(list(Path(f"/proc/{pid}/fd").iterdir())) != 1 and time.monotonic() < deadline:
+        while len(list(Path(f"/proc/{pid}/fd").iterdir())) != 1 + len(runtime_fds) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert Path(f"/proc/{pid}/status").read_text().split("Threads:")[1].splitlines()[0].strip() == "1"
-        assert len(list(Path(f"/proc/{pid}/fd").iterdir())) == 1
+        live = {int(name) for name in os.listdir(f"/proc/{pid}/fd")}
+        assert runtime_fds.issubset(live) and len(live - runtime_fds) == 1
         job.close()
         assert _command(process, channel, "reap", pid=pid)["exit_code"] == 125
         assert not Path(f"/proc/{pid}").exists()

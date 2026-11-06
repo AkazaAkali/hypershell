@@ -4,12 +4,15 @@
 
 ## 本地安装与最小调用
 
-需要 Python ≥3.11，SDK 运行时只依赖标准库。以下构建示例为 ARM64 Linux；原生 x86_64 替换为 x86_64-unknown-linux-musl，Mac 替换为 aarch64-apple-darwin，完整步骤见[README](../README_ZN.md)。先构建和暂存二进制，再 editable 安装：
+需要 Python ≥3.11，SDK 运行时只依赖标准库。以下构建示例为 ARM64 Linux；原生 x86_64 替换为 x86_64-unknown-linux-musl，Mac 替换为 aarch64-apple-darwin。先按 [README](../README.zh-CN.md) 安装系统依赖并设置 Linux linker PATH；在安全的源码路径中构建和暂存二进制，再创建 virtualenv 安装：
 
 ```bash
+umask 0022
 cargo build --release --target aarch64-unknown-linux-musl
 python3 python/tools/stage_runtime.py
-python3 -m pip install -e python/
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e python/
 ```
 
 ```python
@@ -21,7 +24,9 @@ with Sandbox(network="none") as sandbox:
     print(result.stdout)  # bytes
 ```
 
-`stage_runtime.py` 明确复制仓库 musl release 产物到 `python/hypershell/bin/hypershell`，用临时文件原子替换并设为可执行。可用 `--build` 先构建；打包只读取仓库固定的原生 release 路径，不提供 `--source` 覆盖选项。生成的架构相关二进制与来源记录不进入 Git。SDK 自身只找包内固定位置；缺失、不可执行、owner/mode 不安全、动态 ELF 或版本不匹配均抛 `RuntimeUnavailable`，不会搜 PATH、捆绑开发目录回退或自动下载。低层 Client 的显式绝对路径参数仍须通过同一校验，仅供受信调用，不改变 Sandbox 的包内发现规则。
+`stage_runtime.py` 明确复制仓库原生 release 产物（Linux musl、macOS Mach-O）到 `python/hypershell/bin/hypershell`，用临时文件原子替换并设为可执行。可用 `--build` 先构建；存在 `--source` 参数，但它只能指向仓库固定的 `target/<native-target>/release/hypershell`，不能覆盖为任意来源路径。生成的架构相关二进制与来源记录不进入 Git。SDK 自身只找包内固定位置；缺失、不可执行、owner/mode 不安全、动态 ELF 或版本不匹配均抛 `RuntimeUnavailable`，不会搜 PATH、捆绑开发目录回退或自动下载。低层 Client 的显式绝对路径参数仍须通过同一校验，仅供受信调用，不改变 Sandbox 的包内发现规则。
+
+`umask 0022` 只影响新建路径，不会修复已有组/其他用户可写目录。遇到权限拒绝时检查具体文件和每层祖先的属主、模式与链接，不要通过关闭校验解决；见[部署权限排查](deployment.md#trusted-build-and-installation-paths)。默认 Linux profile 还要求应用实际运行在受委托上下文中；SSH/CI 场景请先做 [cgroup 检查](cgroup-delegate.md#先检查实际启动上下文)，再用同一上下文启动 Python 应用。
 
 导入包会校验包内文件并执行有界的 `--version` 子进程（3 秒、256 字节上限），不启动服务。`Sandbox` 构造也不启动服务，进入上下文或首次 run 才启动 `serve --stdio`，每次经已固定 FD 重新校验文件并执行，服务版本由握手校验，不再额外启动 `--version` 进程；创建后复检失败也会关闭管道、kill/wait 自有服务，清理失败报告 `CleanupError`。握手验证 proto=2、Rust 版本和所需功能集，并与 Python SDK 版本对应。默认策略需要真实 cgroup 委托和必需内核能力；缺少时拒绝，不由 SDK 自动授权 `no_cgroup`。
 
@@ -82,6 +87,8 @@ Sandbox.close -> None
 客户端每请求有10秒传输期限，job.wait单次服务等待最长1秒并循环，不影响策略执行期限。stderr由后台线程持续排空，只保留最后64 KiB诊断，避免日志堵住服务；与载荷结果stderr分开。关闭和原始FD读写受短生命周期锁保护，避免跨线程关闭后操作已复用的描述符。帧上限8 MiB，拒绝截断、非法长度/UTF-8/JSON、错误关联id/握手/响应类型；协议错误不触发宽松回退。
 
 ## Executor 与一次性 clone
+
+SDK 的 Python ≥3.11 声明不代表客户端 virtualenv 决定模板版本：Executor 固定使用系统 `/usr/bin/python3 -I -S`，需要 CPython 的 `os.fork`、`os.register_at_fork` 和 `gc.freeze` 行为。部署时记录 `/usr/bin/python3 --version`，并对实际发行版构建运行模板/Executor 集成测试。`ctypes`/libffi 的资源行为取决于解释器构建，不能把某个构建的额外 FD 问题泛化为所有 Python 3.14 都不可用，也不能仅凭版本号宣称已验收。
 
 ```python
 Executor(*, profile="python-code", workers=2)

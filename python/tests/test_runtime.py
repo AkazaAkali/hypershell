@@ -75,39 +75,72 @@ def test_valid_runtime_and_atomic_path_replacement_keep_pinned_inode(runtime_cop
 @pytest.mark.parametrize("mode", [0o644, 0o666, 0o775, 0o777])
 def test_unsafe_runtime_permissions_are_rejected(runtime_copy, mode):
     runtime_copy.chmod(mode)
-    with pytest.raises(RuntimeValidationError, match="executable|writable"):
+    with pytest.raises(RuntimeValidationError, match="executable|writable") as caught:
         with verified_runtime(runtime_copy, VERSION):
             pytest.fail("unsafe runtime was accepted")
+    assert str(runtime_copy) in str(caught.value)
+    assert f"mode={mode:04o}" in str(caught.value)
+    assert f"uid={runtime_copy.stat().st_uid}" in str(caught.value)
 
 
 def test_runtime_and_ancestor_symlinks_are_rejected(runtime_copy):
     link = runtime_copy.with_name("runtime-link")
     link.symlink_to(runtime_copy)
-    with pytest.raises(RuntimeValidationError):
+    with pytest.raises(RuntimeValidationError, match="symbolic links are not allowed") as caught:
         with verified_runtime(link, VERSION):
             pass
+    assert str(link) in str(caught.value)
+    assert "mode=0777" in str(caught.value)
+    assert f"uid={link.lstat().st_uid}" in str(caught.value)
     directory = runtime_copy.parent / "directory-link"
     directory.symlink_to(runtime_copy.parent, target_is_directory=True)
-    with pytest.raises(RuntimeValidationError):
+    with pytest.raises(RuntimeValidationError, match="symbolic links are not allowed") as caught:
         with verified_runtime(directory / runtime_copy.name, VERSION):
             pass
+    assert f"component {directory} (mode=" in str(caught.value)
+    assert f"uid={directory.lstat().st_uid}" in str(caught.value)
 
 
-def test_unsafe_parent_directory_is_rejected(runtime_copy):
+@pytest.mark.parametrize("mode", [0o775, 0o757])
+def test_unsafe_parent_directory_is_rejected(runtime_copy, mode):
     original = runtime_copy.parent.stat().st_mode & 0o7777
-    runtime_copy.parent.chmod(0o775)
+    runtime_copy.parent.chmod(mode)
     try:
-        with pytest.raises(RuntimeValidationError, match="ancestor.*writable"):
+        with pytest.raises(RuntimeValidationError, match="ancestor.*writable") as caught:
             with verified_runtime(runtime_copy, VERSION):
                 pass
+        assert f"ancestor {runtime_copy.parent} (mode={mode:04o}, uid=" in str(caught.value)
+        assert f"uid={runtime_copy.parent.stat().st_uid}" in str(caught.value)
+        assert "mode & 0022 must be zero" in str(caught.value)
     finally:
         runtime_copy.parent.chmod(original)
 
 
 def test_untrusted_owner_is_rejected():
     other_uid = next(uid for uid in (1, 2, 65534) if uid != os.geteuid())
-    with pytest.raises(RuntimeValidationError, match="owned"):
-        _trusted_mode(SimpleNamespace(st_uid=other_uid, st_mode=0o100755), "runtime")
+    with pytest.raises(RuntimeValidationError, match="owned") as caught:
+        _trusted_mode(SimpleNamespace(st_uid=other_uid, st_mode=0o100755), "runtime /untrusted/hypershell")
+    assert f"runtime /untrusted/hypershell (mode=0755, uid={other_uid})" in str(caught.value)
+    assert f"current uid {os.geteuid()}" in str(caught.value)
+
+
+def test_runtime_non_directory_ancestor_reports_the_failing_component(runtime_copy):
+    with pytest.raises(RuntimeValidationError, match="must be a directory") as caught:
+        with verified_runtime(runtime_copy / "hypershell", VERSION):
+            pass
+    assert f"component {runtime_copy} (mode=0755, uid=" in str(caught.value)
+
+
+@pytest.mark.parametrize("uid,mode,allowed", [(0, 0o1777, True), (501, 0o1777, False),
+                                            (501, 0o1755, True), (501, 0o0710, True)])
+def test_runtime_ancestor_trust_rules_are_unchanged(monkeypatch, uid, mode, allowed):
+    monkeypatch.setattr(os, "geteuid", lambda: 501)
+    info = SimpleNamespace(st_uid=uid, st_mode=0o040000 | mode)
+    if allowed:
+        _trusted_mode(info, "runtime ancestor /example", directory=True)
+    else:
+        with pytest.raises(RuntimeValidationError, match="writable"):
+            _trusted_mode(info, "runtime ancestor /example", directory=True)
 
 
 def test_dynamic_runtime_and_wrong_version_are_rejected(runtime_copy):

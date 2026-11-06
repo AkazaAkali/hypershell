@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import platform
 from pathlib import Path
 import runpy
@@ -33,10 +34,67 @@ def release_tree(tmp_path):
     return package, release, cargo, backend["stage_release"]
 
 
-def test_missing_release_fails_before_import_or_wheel_build(release_tree):
-    _, _, _, stage = release_tree
-    with pytest.raises(RuntimeError, match="cannot bundle native release"):
+@pytest.mark.parametrize("missing", ["binary", "ancestor"])
+def test_missing_release_fails_before_import_or_wheel_build(release_tree, missing):
+    _, release, _, stage = release_tree
+    if missing == "ancestor":
+        release.parent.rmdir()
+    with pytest.raises(RuntimeError, match="cannot bundle native release") as caught:
         stage()
+    assert str(release) in str(caught.value)
+    assert f"cargo build --release --target {release.parent.parent.name}" in str(caught.value)
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("permissions", "writable"), ("ancestor", "writable"),
+    ("symlink", "symbolic links"), ("dangling_symlink", "symbolic links"),
+    ("dangling_ancestor", "symbolic links"), ("directory", "regular file"),
+    ("version", "version does not match"), ("output", "simulated bundle write failure"),
+])
+def test_invalid_release_does_not_suggest_rebuilding(release_tree, monkeypatch, failure, reason):
+    package, release, cargo, stage = release_tree
+    shutil.copyfile(bundled_runtime_path(), release)
+    release.chmod(0o755)
+    if failure == "permissions":
+        release.chmod(0o775)
+    elif failure == "ancestor":
+        release.parent.chmod(0o775)
+    elif failure in ("symlink", "dangling_symlink"):
+        release.unlink()
+        release.symlink_to(bundled_runtime_path() if failure == "symlink" else release.with_name("absent"))
+    elif failure == "dangling_ancestor":
+        release.unlink()
+        release.parent.rmdir()
+        release.parent.symlink_to(release.parent.with_name("absent"), target_is_directory=True)
+    elif failure == "directory":
+        release.unlink()
+        release.mkdir()
+    elif failure == "version":
+        cargo.write_text('[workspace.package]\nversion = "9.9.9"\n')
+        (package / "VERSION").write_text("9.9.9\n")
+        (package / "hypershell/_version.py").write_text('VERSION = "9.9.9"\n')
+    else:
+        def fail_replace(*args):
+            raise PermissionError("simulated bundle write failure")
+        monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(RuntimeError, match=reason) as caught:
+        stage()
+    assert str(release) in str(caught.value)
+    assert "cargo build" not in str(caught.value)
+    assert "build cargo" not in str(caught.value)
+
+
+def test_missing_sdist_runtime_does_not_suggest_cargo(release_tree):
+    _, release, cargo, stage = release_tree
+    shutil.copyfile(bundled_runtime_path(), release)
+    release.chmod(0o755)
+    destination = stage()
+    cargo.unlink()
+    destination.unlink()
+    with pytest.raises(RuntimeError, match="cannot bundle native release") as caught:
+        stage()
+    assert str(destination) in str(caught.value)
+    assert "cargo" not in str(caught.value)
 
 
 @pytest.mark.parametrize("system,machine,target,tag", [

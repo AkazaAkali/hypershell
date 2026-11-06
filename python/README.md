@@ -1,4 +1,4 @@
-﻿# hypershell (Python)
+# hypershell (Python)
 
 Python 3.11+ client for the Rust Hypershell Runtime, with a bundled native executable
 (static musl on Linux AArch64/x86_64, signed Mach-O on macOS 26 arm64). `Sandbox.run(argv)` and `Executor` start that executable as an owned
@@ -8,7 +8,16 @@ Executor and pools require Linux; macOS provides Sandbox command execution with 
 The default Linux profile requires Landlock ABI 3, seccomp and a real systemd
 user cgroup delegation. Higher-ABI hosts run the same ABI3 contract.
 
+Executor uses the system `/usr/bin/python3 -I -S`, independently of the SDK's
+virtualenv. It needs CPython fork hooks and GC-freeze behavior; record that system
+interpreter's version and run the template/Executor tests for its actual
+distribution build. A minor version alone does not establish `ctypes`/libffi
+compatibility. For SSH/CI processes outside the delegated user service tree,
+follow the [cgroup diagnostics](../docs/cgroup-delegate.md) and launch the Python
+application in the same context that passed the profile check.
+
 ```bash
+umask 0022
 python3 -m pip install dist/hypershell-0.1.0-py3-none-linux_aarch64.whl
 # On native Linux x86_64, select the linux_x86_64 wheel instead.
 ```
@@ -19,6 +28,11 @@ have no group/world write bits. Writable ancestors and symlink components are
 rejected, except root-owned sticky directories such as `/tmp`. The executable
 must match the native little-endian LP64 Linux AArch64/x86_64 ABI, with neither PT_INTERP nor DT_NEEDED; macOS requires a native arm64 Mach-O, system-only dependencies and a valid code signature. A bounded `--version` subprocess must report the matching runtime
 version; output is limited to 256 bytes and three seconds. A missing or incompatible bundle raises `RuntimeUnavailable`.
+
+Set `umask 0022` or stricter before creating the checkout, build directories or
+virtualenv. Existing unsafe ancestors are not repaired by changing umask; inspect
+the reported paths individually. See [deployment preparation](../docs/deployment.md)
+for system dependencies, path diagnostics and offline installation.
 
 On Linux, each service launch repeats validation and executes the checked file descriptor
 through `/proc/self/fd`, so pathname replacement cannot substitute another
@@ -98,13 +112,17 @@ real cgroups are required; `no_cgroup` degradation cannot replace them. The seal
 JSON job configuration is limited to 65,536 bytes, and output retains the combined
 1 MiB IPC limit.
 
-For a local editable checkout on either native Linux architecture, build and
-stage the explicit native musl release first:
+For a local editable checkout on either native Linux architecture, first follow
+the [build prerequisites and linker PATH setup](../docs/deployment.md).
+Then build and stage the explicit native musl release and install in a virtualenv:
 
 ```bash
+umask 0022
 python3 python/tools/stage_runtime.py --build
-python3 -m pip install -e 'python[test]'
-python3 -m pytest -q python/tests
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e 'python[test]'
+python -m pytest -q python/tests
 ```
 
 The staging helper uses only the standard library and validates the release

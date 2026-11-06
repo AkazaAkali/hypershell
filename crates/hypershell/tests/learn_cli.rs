@@ -20,6 +20,8 @@ use std::{
 
 use serde_json::Value;
 
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
+
 struct Fixture {
     root: PathBuf,
 }
@@ -143,12 +145,15 @@ fn quoted_strings(text: &str) -> BTreeSet<String> {
 }
 
 fn wait_for_file(child: &mut Child, path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !fs::read_to_string(path).is_ok_and(|value| value.split_whitespace().count() == 3) {
+    let deadline = Instant::now() + test_timeout(8);
+    while !fs::read_to_string(path).is_ok_and(|value| {
+        value.ends_with('\n') && value.split_whitespace().count() == 3
+            && value.split_whitespace().all(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0))
+    }) {
         if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
             let _ = child.kill();
             let status = child.wait().unwrap();
-            panic!("collector did not reach tracee marker: {status}");
+            panic!("collector did not publish complete tracee PIDs within {:?}: {status}", test_timeout(8));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -164,7 +169,7 @@ fn all_reaped(path: &Path) {
         !pids.is_empty(),
         "tracee PID marker must contain actual PIDs"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + test_timeout(5);
     loop {
         let remaining: Vec<_> = pids
             .iter()
@@ -421,7 +426,7 @@ if child == 0:
     os.setsid()
     grandchild = os.fork()
     if grandchild == 0:
-        with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()) + ' ' + str(os.getppid()) + ' ' + str(root))
+        with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()) + ' ' + str(os.getppid()) + ' ' + str(root) + '\n')
         while True: time.sleep(10)
     while True: time.sleep(10)
 while True: time.sleep(10)
@@ -435,13 +440,20 @@ fn timeout_kills_and_reaps_double_forked_tracees_that_leave_the_process_group() 
     let fixture = Fixture::new();
     let marker = fixture.root.join("tracees");
     let started = Instant::now();
-    let output = fixture
-        .python("timeout.toml", DETACHED, 1)
+    // A one-second collection deadline could expire during Python/strace startup,
+    // before any descendant existed. Reserve the readiness budget, then require
+    // actual double-forked PIDs before checking timeout-driven cleanup.
+    let mut child = fixture
+        .python("timeout.toml", DETACHED, test_timeout(8).as_secs() as u32 + 1)
         .arg(&marker)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    wait_for_file(&mut child, &marker);
+    let output = child.wait_with_output().unwrap();
     code(&output, 124);
-    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(started.elapsed() < test_timeout(15));
     fixture.no_draft("timeout.toml");
     all_reaped(&marker);
 }
@@ -454,7 +466,7 @@ fn terminating_the_cli_cleans_up_detached_tracees_and_publishes_no_draft() {
     let fixture = Fixture::new();
     let marker = fixture.root.join("tracees");
     let mut child = fixture
-        .python("interrupted.toml", DETACHED, 30)
+        .python("interrupted.toml", DETACHED, test_timeout(30).as_secs() as u32)
         .arg(&marker)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -479,7 +491,7 @@ fn abrupt_cli_death_kills_the_tracer_and_double_forked_tracees() {
     let fixture = Fixture::new();
     let marker = fixture.root.join("tracees");
     let mut child = fixture
-        .python("abrupt.toml", DETACHED, 30)
+        .python("abrupt.toml", DETACHED, test_timeout(30).as_secs() as u32)
         .arg(&marker)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

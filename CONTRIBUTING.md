@@ -1,16 +1,17 @@
-﻿# Contributing
+# Contributing
 
 Hypershell aims to be a minimal sandbox. Prefer small, focused changes using existing mechanisms. Discuss compatibility or adapter layers before adding them. Keep unsupported policy obligations fail-closed.
 
-For vulnerabilities, follow [SECURITY.md](SECURITY.md). Use GitHub issues for non-sensitive bugs and proposals, including the revision, platform, reproduction steps and expected behavior.
+For vulnerabilities, follow [SECURITY.md](SECURITY.md). Use the project's issue tracker for non-sensitive bugs and proposals, including the revision, platform, reproduction steps and expected behavior.
 
 ## Development
 
-Use stable Rust (declared minimum 1.85), rustfmt, Clippy, and Python 3.11+. Run commands from the repository root. Linux AArch64:
+Use stable Rust (declared minimum 1.85), rustfmt, Clippy, and Python 3.11+. Install the system build/venv dependencies in [README quick start](README.md#quick-start), and create build and virtualenv paths with `umask 0022` or stricter. Existing unsafe ancestors need individual inspection; see [deployment preparation](docs/deployment.md). Executor uses the system `/usr/bin/python3 -I -S`, independently of the SDK/test virtualenv, and needs CPython fork hooks and GC freeze. Run commands from the repository root. Linux AArch64:
 
 ```bash
+umask 0022
 rustup target add aarch64-unknown-linux-musl
-rustup component add rust-docs
+rustup component add rust-docs  # Packaging requires the toolchain's copyright notices.
 RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo fmt --all -- --check
@@ -24,9 +25,9 @@ python tests/contracts/test_exec.py -v
 python -m pytest -q python/tests
 ```
 
-The editable build stages the release runtime. SDK tests need a valid bundled runtime even for import. On native Linux x86_64, use `x86_64-unknown-linux-musl` instead of the AArch64 musl target. On native macOS 26 arm64, use `aarch64-apple-darwin` instead of the musl target, omit the Linux linker setup, and also run `python tests/macos/test_seatbelt.py -v`.
+The editable build stages the release runtime. SDK tests need a valid bundled runtime even for import. On native Linux x86_64, use `x86_64-unknown-linux-musl` instead of the AArch64 musl target; keep the host-derived `RUST_HOST` / linker `PATH` lines unchanged. On native macOS 26 arm64, use `aarch64-apple-darwin` instead of the musl target, omit the Linux linker setup, and also run `python tests/macos/test_seatbelt.py -v`.
 
-Linux default-profile integration tests require actual user cgroup delegation; consult [delegation setup](docs/cgroup-delegate.md). Report capability skips explicitly. Never loosen production policy to make tests pass.
+Linux default-profile integration tests require actual user cgroup delegation; first follow the [delegation diagnostics](docs/cgroup-delegate.md#先检查实际启动上下文). If a direct shell is outside the delegated tree, run the tests through the documented `systemd-run --user` wrapper, preserving the working directory and toolchain PATH. A successful user-service launch alone does not establish controller availability. Report capability skips explicitly. Never loosen production policy to make tests pass.
 
 ## Pull requests
 
