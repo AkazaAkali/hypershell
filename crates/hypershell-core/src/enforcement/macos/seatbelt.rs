@@ -110,7 +110,9 @@ impl LaunchPlan {
             .mode(0o700)
             .create(self.scratch.join("tmp"))?;
         let executable = fs::canonicalize(std::env::current_exe()?)?;
-        let mut profile = String::from("(version 1)\n(deny default)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
+        // process-info operations need an explicit denial: deny-default plus a
+        // same-sandbox allow alone does not exclude host processes on macOS.
+        let mut profile = String::from("(version 1)\n(deny default)\n(deny process-info*)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
         // In particular, do not grant kern.procargs[2]: those sysctls can
         // expose another same-UID process's arguments and environment.
         for name in [
@@ -356,6 +358,8 @@ mod tests {
         assert!(!profile.contains("(allow sysctl-read)"));
         assert!(!profile.contains("sysctl-name-prefix"));
         assert!(!profile.contains("kern.proc"));
+        assert!(profile.contains("(deny process-info*)"));
+        assert!(profile.contains("(allow process-info* (target same-sandbox))"));
         assert!(profile.contains("(sysctl-name \"hw.ncpu\")"));
         assert!(profile.contains("(sysctl-name \"kern.osversion\")"));
         assert!(profile.contains("(sysctl-name \"kern.hostname\")"));

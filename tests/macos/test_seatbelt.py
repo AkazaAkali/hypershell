@@ -164,37 +164,47 @@ class SeatbeltTests(unittest.TestCase):
         # Use a test-owned host process. Never inspect unrelated processes.
         sentinel = 'hypershell-test-only-environment-sentinel'
         environment = dict(os.environ, HYPERSHELL_TEST_SENTINEL=sentinel)
+        argument = 'hypershell-test-only-argument-sentinel'
         code = r"""
-import ctypes, errno, json, sys
+import ctypes, errno, json, os, sys
 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
 libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
                        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
                        ctypes.c_void_p, ctypes.c_size_t]
 results = []
 for selector in (38, 49):  # KERN_PROCARGS and KERN_PROCARGS2
-    mib = (ctypes.c_int * 3)(1, selector, int(sys.argv[1]))
+    pid = os.getpid() if sys.argv[1] == 'self' else int(sys.argv[1])
+    mib = (ctypes.c_int * 3)(1, selector, pid)
     data = ctypes.create_string_buffer(1024 * 1024)
     size = ctypes.c_size_t(len(data))
     ctypes.set_errno(0)
     result = libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0)
-    results.append([result, ctypes.get_errno(),
-                    b'hypershell-test-only-environment-sentinel' in data.raw[:size.value]])
+    results.append({'selector': selector, 'returned': result, 'errno': ctypes.get_errno(),
+                    'argument_visible': b'hypershell-test-only-argument-sentinel' in data.raw[:size.value],
+                    'environment_visible': b'hypershell-test-only-environment-sentinel' in data.raw[:size.value]})
 print(json.dumps(results))
 """
-        with subprocess.Popen([PYTHON, '-I', '-S', '-c', 'import time; time.sleep(30)'],
+        with subprocess.Popen([PYTHON, '-I', '-S', '-c', 'import time; time.sleep(30)', argument],
                               env=environment) as host:
             try:
                 positive = subprocess.run([PYTHON, '-I', '-S', '-c', code, str(host.pid)],
                                           capture_output=True, timeout=5)
                 self.assertEqual(positive.returncode, 0, positive.stderr)
-                self.assertEqual(json.loads(positive.stdout)[1][0], 0)
-                self.assertTrue(json.loads(positive.stdout)[1][2])
+                positive_result = json.loads(positive.stdout)[1]
+                self.assertEqual(positive_result['returned'], 0, positive.stdout)
+                self.assertTrue(positive_result['argument_visible'], positive.stdout)
+                self.assertTrue(positive_result['environment_visible'], positive.stdout)
+                own = self.run_cli([PYTHON, '-I', '-S', '-c', code, 'self'])
+                self.assertEqual(own.workload_exit, 0, own.stderr)
+                self.assertEqual(json.loads(own.stdout)[1]['returned'], 0, own.stdout)
                 result = self.run_cli([PYTHON, '-I', '-S', '-c', code, str(host.pid)])
                 self.assertEqual(result.workload_exit, 0, result.stderr)
-                for returned, error, visible in json.loads(result.stdout):
-                    self.assertEqual(returned, -1)
-                    self.assertIn(error, (errno.EPERM, errno.EACCES))
-                    self.assertFalse(visible)
+                for record in json.loads(result.stdout):
+                    with self.subTest(selector=record['selector']):
+                        self.assertEqual(record['returned'], -1, result.stdout)
+                        self.assertIn(record['errno'], (errno.EPERM, errno.EACCES), result.stdout)
+                        self.assertFalse(record['argument_visible'], result.stdout)
+                        self.assertFalse(record['environment_visible'], result.stdout)
             finally:
                 host.terminate()
                 host.wait(timeout=5)
