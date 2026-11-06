@@ -134,6 +134,10 @@ impl LaunchPlan {
             "kern.ostype",
             "kern.osrelease",
             "kern.osversion",
+            // Darwin uname(3) also reads the hostname and kernel version.
+            // Python ctypes calls os.uname() while importing on macOS.
+            "kern.hostname",
+            "kern.version",
             "kern.osproductversion",
             "kern.argmax",
         ] {
@@ -354,6 +358,8 @@ mod tests {
         assert!(!profile.contains("kern.proc"));
         assert!(profile.contains("(sysctl-name \"hw.ncpu\")"));
         assert!(profile.contains("(sysctl-name \"kern.osversion\")"));
+        assert!(profile.contains("(sysctl-name \"kern.hostname\")"));
+        assert!(profile.contains("(sysctl-name \"kern.version\")"));
         compile_profile(&profile);
     }
     #[test]

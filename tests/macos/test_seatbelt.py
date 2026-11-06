@@ -34,8 +34,18 @@ class SeatbeltTests(unittest.TestCase):
         if profile is not None:
             args += ['--profile', str(profile)]
         result = subprocess.run(args + ['--'] + argv, capture_output=True, timeout=limit)
-        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
+        # Payload stderr need not end with a newline; the event can follow it
+        # immediately. Decode the runtime's JSON suffix, not the entire line.
+        events = []
+        for line in result.stderr.splitlines():
+            _, marker, suffix = line.rpartition(b'{"backend":')
+            if marker:
+                try:
+                    events.append(json.loads(marker + suffix))
+                except ValueError:
+                    pass
         event = next((event for event in events if event.get('event') == 'SandboxExited'), None)
+        self.assertIsNotNone(event, result.stderr)
         if event is not None and event['cleanup']['completed'] is False:
             self.assertEqual(result.returncode, 125, result.stderr)
             result.workload_exit = event['exit_code']
@@ -144,6 +154,12 @@ class SeatbeltTests(unittest.TestCase):
                 p = self.run_cli([PYTHON, '-c', code], profile=self.profile(read=self.root))
                 self.assertNotEqual(p.workload_exit, 0)
                 self.assertIn(b'Operation not permitted', p.stderr)
+    def test_uname_and_ctypes_import(self):
+        code = "import os, ctypes; info = os.uname(); print(info.sysname, info.machine); ctypes.CDLL('/usr/lib/libSystem.B.dylib')"
+        result = self.run_cli([PYTHON, '-I', '-S', '-c', code])
+        self.assertEqual(result.workload_exit, 0, result.stderr)
+        self.assertEqual(result.stdout, b'Darwin arm64\n')
+
     def test_sysctl_cannot_read_host_process_arguments_or_environment(self):
         # Use a test-owned host process. Never inspect unrelated processes.
         sentinel = 'hypershell-test-only-environment-sentinel'
