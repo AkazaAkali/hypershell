@@ -22,15 +22,32 @@ class SeatbeltTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='hypershell-test-')
         self.root = Path(self.directory.name).resolve()
+        self.run_count = 0
     def tearDown(self):
         self.directory.cleanup()
     def run_cli(self, argv, *, profile=None, limit=10):
-        args = [str(RUNTIME), 'run', '--workspace', str(self.root), '--job-scratch', str(self.root / 'scratch')]
+        self.run_count += 1
+        scratch = self.root / ('scratch' if self.run_count == 1 else f'scratch-{self.run_count}')
+        args = [str(RUNTIME), 'run', '--workspace', str(self.root), '--job-scratch', str(scratch)]
         if profile is None and argv[0] == PYTHON:
             profile = self.profile()
         if profile is not None:
             args += ['--profile', str(profile)]
-        return subprocess.run(args + ['--'] + argv, capture_output=True, timeout=limit)
+        result = subprocess.run(args + ['--'] + argv, capture_output=True, timeout=limit)
+        events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b'{')]
+        event = next((event for event in events if event.get('event') == 'SandboxExited'), None)
+        if event is not None and event['cleanup']['completed'] is False:
+            self.assertEqual(result.returncode, 125, result.stderr)
+            result.workload_exit = event['exit_code']
+        else:
+            result.workload_exit = result.returncode
+        return result
+    def sdk_result(self, argv, *, options=None, **kwargs):
+        from hypershell import Sandbox, CleanupError
+        with self.assertRaises(CleanupError) as caught:
+            with Sandbox(**(options or {})) as sandbox:
+                sandbox.run(argv, **kwargs)
+        return caught.exception.details['result']
     def profile(self, *, extra='', read=None):
         text = (ROOT / 'profiles/macos/python-code.toml').read_text()
         text = text.replace('readonly = [', 'readonly = [' + json.dumps(str(Path(sys.base_prefix).resolve())) + ', ')
@@ -54,15 +71,13 @@ class SeatbeltTests(unittest.TestCase):
         self.assertEqual(p.stderr, b'hypershell probe: hosts read denied with EPERM\n')
 
     def test_confined_task_cannot_reapply_compiled_probe(self):
-        from hypershell import Sandbox
         from hypershell.client import bundled_runtime_path
         runtime = str(bundled_runtime_path())
-        with Sandbox() as sandbox:
-            self.assertEqual(sandbox.run([runtime, '--version']).exit_code, 0)
-            result = sandbox.run([runtime, '__seatbelt_probe'])
-            self.assertNotEqual(result.exit_code, 0)
-            self.assertIn(b'Operation not permitted', result.stderr)
-            self.assertTrue(result.cleanup_completed)
+        self.assertEqual(self.sdk_result([runtime, '--version']).exit_code, 0)
+        result = self.sdk_result([runtime, '__seatbelt_probe'])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn(b'Operation not permitted', result.stderr)
+        self.assertFalse(result.cleanup_completed)
 
     def test_unconfirmed_descendants_retain_scratch_and_report_failure(self):
         p = self.run_cli(['/usr/bin/true'])
@@ -76,28 +91,28 @@ class SeatbeltTests(unittest.TestCase):
 
     def test_capture_exit_and_cleanup(self):
         p = self.run_cli(['/bin/sh', '-c', 'printf out; printf err >&2; exit 7'])
-        self.assertEqual(p.returncode, 7, p.stderr)
+        self.assertEqual(p.workload_exit, 7, p.stderr)
         self.assertEqual(p.stdout, b'out')
         self.assertIn(b'err', p.stderr)
         self.assertIn(b'"reaped":false', p.stderr)
-        self.assertFalse((self.root / 'scratch').exists())
+        self.assertTrue((self.root / 'scratch').exists())
     def test_allow_then_deny_same_file(self):
         secret = self.root / 'sensitive " file'
         secret.write_text('sentinel')
         p = self.run_cli(['/bin/cat', str(secret)], profile=self.profile(read=secret))
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.workload_exit, 0, p.stderr)
         self.assertEqual(p.stdout, b'sentinel')
         p = self.run_cli(['/bin/cat', str(secret)])
-        self.assertNotEqual(p.returncode, 0)
+        self.assertNotEqual(p.workload_exit, 0)
         self.assertIn(b'Operation not permitted', p.stderr)
         self.assertEqual(secret.read_text(), 'sentinel')
     def test_private_tmp_write_and_forbidden_host_write(self):
         p = self.run_cli([PYTHON, '-c', "import os,pathlib; p=pathlib.Path(os.environ['TMPDIR'])/'file'; p.write_text('ok'); print(p.read_text())"])
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.workload_exit, 0, p.stderr)
         self.assertEqual(p.stdout, b'ok\n')
         target = self.root / 'outside'
         p = self.run_cli(['/bin/sh', '-c', 'echo changed > "$1"', 'sh', str(target)])
-        self.assertNotEqual(p.returncode, 0)
+        self.assertNotEqual(p.workload_exit, 0)
         self.assertFalse(target.exists())
     def test_symlink_interpreter_and_script(self):
         script = self.root / 'script.py'
@@ -105,7 +120,7 @@ class SeatbeltTests(unittest.TestCase):
         link = self.root / 'python-link'
         link.symlink_to(PYTHON)
         p = self.run_cli([str(link), str(script)], profile=self.profile(read=script))
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.workload_exit, 0, p.stderr)
         self.assertEqual(p.stdout, b'script-ok\n')
     def test_network_denial_has_host_positive(self):
         with socket.socket() as listener:
@@ -115,7 +130,7 @@ class SeatbeltTests(unittest.TestCase):
                 connection, _ = listener.accept(); connection.close()
             code = f"import socket; s=socket.socket(); print(s.connect_ex(('127.0.0.1',{port})))"
             p = self.run_cli([PYTHON, '-c', code])
-            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.workload_exit, 0, p.stderr)
             self.assertIn(int(p.stdout), (errno.EPERM, errno.EACCES))
     def test_udp_and_unix_network_denied(self):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -127,7 +142,7 @@ class SeatbeltTests(unittest.TestCase):
                 host = subprocess.run([PYTHON, '-c', code], capture_output=True)
                 self.assertEqual(host.returncode, 0, host.stderr)
                 p = self.run_cli([PYTHON, '-c', code], profile=self.profile(read=self.root))
-                self.assertNotEqual(p.returncode, 0)
+                self.assertNotEqual(p.workload_exit, 0)
                 self.assertIn(b'Operation not permitted', p.stderr)
     def test_sysctl_cannot_read_host_process_arguments_or_environment(self):
         # Use a test-owned host process. Never inspect unrelated processes.
@@ -159,7 +174,7 @@ print(json.dumps(results))
                 self.assertEqual(json.loads(positive.stdout)[1][0], 0)
                 self.assertTrue(json.loads(positive.stdout)[1][2])
                 result = self.run_cli([PYTHON, '-I', '-S', '-c', code, str(host.pid)])
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.workload_exit, 0, result.stderr)
                 for returned, error, visible in json.loads(result.stdout):
                     self.assertEqual(returned, -1)
                     self.assertIn(error, (errno.EPERM, errno.EACCES))
@@ -172,11 +187,11 @@ print(json.dumps(results))
         profile = self.profile()
         profile.write_text(profile.read_text().replace('[fs]', '[fs]\ndeny = ["/dev/null"]'))
         result = self.run_cli(['/bin/cat', '/dev/null'], profile=profile)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.workload_exit, 0)
         self.assertIn(b'Operation not permitted', result.stderr)
-        self.assertFalse((self.root / 'scratch').exists())
+        self.assertTrue((self.root / 'scratch').exists())
 
-    def test_cleanup_recovers_payload_directory_permissions(self):
+    def test_unconfirmed_cleanup_retains_payload_directory_permissions(self):
         code = """
 import os, pathlib
 root = pathlib.Path.cwd()
@@ -187,11 +202,14 @@ for path in (root / 'a' / 'b', root / 'a', root):
 print('finished')
 """
         result = self.run_cli([PYTHON, '-c', code])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.workload_exit, 0, result.stderr)
         self.assertEqual(result.stdout, b'finished\n')
-        self.assertFalse((self.root / 'scratch').exists())
+        self.assertTrue((self.root / 'scratch').exists())
+        # This test payload has no children; restore its own fixture for teardown.
+        for path in (self.root / 'scratch', self.root / 'scratch/a', self.root / 'scratch/a/b'):
+            path.chmod(0o700)
 
-    def test_sigterm_cancels_and_removes_scratch(self):
+    def test_sigterm_cancels_and_retains_unconfirmed_scratch(self):
         marker = self.root / 'scratch/tmp/started'
         args = [str(RUNTIME), 'run', '--workspace', str(self.root), '--job-scratch', str(self.root / 'scratch'),
                 '--', '/bin/sh', '-c', 'touch "$TMPDIR/started"; sleep 30']
@@ -204,12 +222,12 @@ print('finished')
                 process.send_signal(signal.SIGTERM)
                 _, stderr = process.communicate(timeout=5)
                 self.assertEqual(process.returncode, 143, stderr)
-                self.assertFalse((self.root / 'scratch').exists())
+                self.assertTrue((self.root / 'scratch').exists())
             finally:
                 if process.poll() is None: process.kill(); process.wait()
     def test_missing_executable_is_setup_failure(self):
         p = self.run_cli(['/nonexistent-hypershell-program'])
-        self.assertEqual(p.returncode, 127, p.stderr)
+        self.assertEqual(p.workload_exit, 127, p.stderr)
     def helper(self, profile, argv, inherited=None, env=None):
         read_fd, write_fd = os.pipe()
         try:
@@ -281,17 +299,17 @@ print('finished')
         self.assertEqual(frame, b'R')
 
     def test_sdk_timeout_output_budget_and_repeat(self):
-        from hypershell import Sandbox
-        with Sandbox(profile=str(self.profile())) as sandbox:
-            p = sandbox.run(['/bin/echo', 'ok'])
-            self.assertTrue(p.execution_ok)
-            self.assertFalse(p.reaped)
-            self.assertEqual(p.cleanup, {'scope': 'process_group', 'completed': True})
-            self.assertEqual(sandbox.run(['/usr/bin/false']).exit_code, 1)
-            self.assertTrue(sandbox.run(['/bin/sleep', '10'], timeout=.05).timed_out)
-            p = sandbox.run([PYTHON, '-c', "print('x'*10000)"], max_output_bytes=64)
-            self.assertEqual(p.reason['kind'], 'output_limit')
-            self.assertLessEqual(len(p.stdout) + len(p.stderr), 64)
+        options = {'profile': str(self.profile())}
+        p = self.sdk_result(['/bin/echo', 'ok'], options=options)
+        self.assertTrue(p.execution_ok)
+        self.assertFalse(p.reaped)
+        self.assertEqual(p.cleanup, {'scope': 'process_group', 'completed': False})
+        self.assertEqual(p.stdout, b'ok\n')
+        self.assertEqual(self.sdk_result(['/usr/bin/false'], options=options).exit_code, 1)
+        self.assertTrue(self.sdk_result(['/bin/sleep', '10'], options=options, timeout=.05).timed_out)
+        p = self.sdk_result([PYTHON, '-c', "print('x'*10000)"], options=options, max_output_bytes=64)
+        self.assertEqual(p.reason['kind'], 'output_limit')
+        self.assertLessEqual(len(p.stdout) + len(p.stderr), 64)
     def test_sdk_hard_limit_rejected(self):
         from hypershell import Sandbox, HypershellError
         with Sandbox(max_processes=2) as sandbox:
@@ -304,26 +322,27 @@ print('finished')
             try: sandbox.run(['/bin/sleep', '30'])
             except BaseException as e: errors.append(e)
         thread = threading.Thread(target=run)
-        thread.start(); time.sleep(.3); sandbox.close(); thread.join(5)
+        thread.start(); time.sleep(.3)
+        from hypershell import CleanupError
+        with self.assertRaises(CleanupError): sandbox.close()
+        thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(errors)
 
-    def test_readme_quickstart_example_runs(self):
-        # Mirrors the README/python/README quick-start snippet: /usr/bin/true
-        # (not /bin/true) and no host cwd like /tmp.
-        from hypershell import Sandbox
-        with Sandbox(network="none") as sandbox:
-            result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
-            self.assertTrue(result.execution_ok and result.cleanup_completed)
-            self.assertTrue(result.ok)
-            out = sandbox.run(["/bin/sh", "-c", "pwd"], env={"LANG": "C"})
-            self.assertTrue(out.execution_ok)
+    def test_readme_quickstart_reports_unconfirmed_cleanup(self):
+        result = self.sdk_result(["/usr/bin/true"], options={'network': 'none'}, timeout=2, max_output_bytes=65536)
+        self.assertTrue(result.execution_ok)
+        self.assertFalse(result.cleanup_completed)
+        self.assertFalse(result.ok)
+        out = self.sdk_result(["/bin/sh", "-c", "pwd"], env={"LANG": "C"})
+        self.assertTrue(out.execution_ok)
+        self.assertTrue(out.stdout)
 
     def test_bin_sh_has_no_loader_noise(self):
         # /bin/sh opens /private/var/select/sh; the default profile must allow
         # it so success does not carry a stray "Operation not permitted" line.
         p = self.run_cli(["/bin/sh", "-c", "exit 0"])
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.workload_exit, 0, p.stderr)
         self.assertNotIn(b"/private/var/select", p.stderr)
 
     def test_cli_argument_errors_exit_2(self):

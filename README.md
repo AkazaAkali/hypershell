@@ -18,6 +18,8 @@ Backends cover Linux (Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt) and
 
 Unsupported policy requirements fail closed. See [security boundaries](SECURITY.md) and [enforcement](docs/enforcement.md).
 
+On macOS, spawned tasks currently raise `CleanupError` because complete descendant cleanup cannot be confirmed. When an execution result was observed, inspect `error.details["result"]` for the exit reason and bounded output; cleanup remains unconfirmed and scratch is retained.
+
 ## Quick start
 
 Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK. 

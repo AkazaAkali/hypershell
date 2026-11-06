@@ -165,6 +165,9 @@ impl LaunchOutcome {
 
 #[derive(Debug)]
 pub enum LaunchError {
+    /// Execution finished, but macOS cannot prove every descendant has exited.
+    #[cfg(target_os = "macos")]
+    CleanupUnconfirmed(Box<LaunchOutcome>),
     InvalidPlan(String),
     Unsupported(&'static str),
     ExecutableNotFound,
@@ -182,6 +185,10 @@ impl From<io::Error> for LaunchError {
 impl fmt::Display for LaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::CleanupUnconfirmed(_) => {
+                f.write_str("descendant cleanup unconfirmed on macOS; scratch retained")
+            }
             Self::InvalidPlan(error) => write!(f, "invalid launch plan: {error}"),
             Self::Unsupported(error) => write!(f, "execution unavailable: {error}"),
             Self::ExecutableNotFound => f.write_str("executable not found in prepared PATH"),

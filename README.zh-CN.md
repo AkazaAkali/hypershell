@@ -18,6 +18,8 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 
 不支持的要求会失败关闭。详见[安全边界](SECURITY.md)与[隔离机制](docs/enforcement.md)。
 
+在 macOS 上，已启动的任务目前会因无法确认完整后代清理而抛出 `CleanupError`。若已观察到执行结果，可从 `error.details["result"]` 查看退出原因及有界输出；清理仍未确认，scratch 会保留。
+
 ## 快速开始
 
 前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。
