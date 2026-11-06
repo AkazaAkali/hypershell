@@ -16,7 +16,8 @@ Include a minimal reproducer, expected versus observed enforcement, the affected
 - Unsupported policy obligations fail closed. Any explicitly allowed degradation changes the guarantees; inspect capability results and audit records. A skipped test is not evidence of isolation.
 - Linux default profiles require Landlock ABI 3, seccomp and real systemd user cgroup delegation. A successful probe alone does not establish that a selected policy is ready.
 - `network=host` permits access to loopback, private networks and cloud metadata endpoints. Restricted egress is not implemented. Select `network=none` for offline execution.
-- macOS supports process-group cleanup, not complete descendant containment. Descendants that create another session can escape cancellation. Hard memory/pids limits and PTY are unsupported. `cleanup_completed` confirms only the reported scope; `reaped` remains false on macOS.
+- On macOS, a child process can leave the task's process group and survive after the main command exits. Hypershell cannot reliably check whether all such children have stopped. For now, every task that starts a process returns a cleanup error, even if the command itself succeeds. Hypershell keeps the task's scratch directory and reports `cleanup.completed=false` and `reaped=false`; the Python SDK raises `CleanupError`. Surviving children may still need to be stopped manually.
+- macOS does not support hard memory/pids limits or PTY.
 - Abrupt runtime death does not guarantee full descendant or scratch/cgroup cleanup. The normal cleanup contract must not be treated as a crash-recovery guarantee.
 
 See [enforcement](docs/enforcement.md), [network boundaries](docs/network.md), [lifecycle](docs/lifecycle.md) and [filesystem](docs/filesystem.md).
