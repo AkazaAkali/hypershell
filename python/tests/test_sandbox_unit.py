@@ -268,6 +268,27 @@ def test_unconfirmed_cleanup_is_never_returned_as_success():
     assert client.closed
 
 
+def test_unconfirmed_result_survives_shutdown_failure_and_context_exit(monkeypatch):
+    sandbox = Sandbox()
+    sandbox.__enter__()
+    client = FakeClient.instances[0]
+    client.done = wire_result(reason={"kind": "exited", "code": 7}, exit_code=7,
+        reaped=False, cleanup={"scope": "process_group", "completed": False},
+        state_history=["accepted", "prepared", "running", "exited"])
+    def failed_close():
+        client.closed = True
+        raise CleanupError("shutdown failed")
+    monkeypatch.setattr(client, "close", failed_close)
+    with pytest.raises(CleanupError) as caught:
+        with sandbox:
+            sandbox.run(["/bin/false"])
+    result = caught.value.details["result"]
+    assert result.exit_code == 7
+    assert result.stdout == b"\x00A\xff" and result.stderr == b"\xfe\n"
+    assert not result.cleanup_completed and not result.reaped and not result.ok
+    assert any("shutdown failed" in note for note in caught.value.__notes__)
+
+
 @pytest.mark.parametrize("reason,exit_code", [({"kind": "exited", "code": 7}, 7),
                                              ({"kind": "timeout"}, 124)])
 def test_nonzero_workload_results_are_normal_results(reason, exit_code):

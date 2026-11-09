@@ -110,7 +110,14 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        self.close()
+        if not (isinstance(exc, CleanupError) and isinstance(exc.details, dict)
+                and isinstance(exc.details.get("result"), Result)):
+            self.close()
+        else:
+            try:
+                self.close()
+            except HypershellError as cleanup:
+                exc.add_note(str(cleanup))
         return False
 
     def _registration(self):
@@ -196,7 +203,11 @@ class Sandbox:
                 try:
                     self.close()
                 except HypershellError as cleanup:
-                    raise cleanup from failure
+                    if (isinstance(failure, CleanupError) and isinstance(failure.details, dict)
+                            and isinstance(failure.details.get("result"), Result)):
+                        failure.add_note(str(cleanup))
+                    else:
+                        raise cleanup from failure
                 raise
 
     def close(self):

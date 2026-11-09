@@ -78,6 +78,8 @@ Sandbox.close -> None
 
 传输或嵌套结果格式错误为 `ProtocolError`；未确认回收或服务清理失败为 `CleanupError`，不能仅凭载荷退出0当成功。`reaped=false`的结果会附在清理异常details中。成功结果的状态、二进制字节预算和世代标识也进行检查，保留真实执行证据。
 
+macOS 已启动任务的完整后代清理无法确认；可通过 `except CleanupError as error` 中的 `error.details["result"]` 查看已观察到的退出原因和输出。`cleanup.completed` 仍为 false，scratch 会保留；后续关闭错误会作为异常注释保留。若启动或收集本身失败，可能不存在可恢复的执行结果。
+
 ## 关闭、取消与传输边界
 
 `close` 幂等，未启动时不会创建服务；关闭后不能复用。它不持run的大锁，可以从另一个线程关闭正在等待的run。客户端先关闭私有stdin使服务EOF shutdown，最长等待5秒；仍未退出则SIGTERM再等5秒；最终不得不SIGKILL时只确认服务进程已wait，并抛CleanupError，明确不能证明载荷树清理完成。重复close会保留清理失败，不会在第二次调用假称成功。

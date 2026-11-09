@@ -54,10 +54,11 @@ impl Launcher {
         // Group emptiness cannot prove descendant termination: forked children
         // can leave both the original PGID and SID before observation. Until
         // stronger containment exists, every spawned task is unconfirmed.
-        if result.is_ok() && plan.active {
-            return Err(io::Error::other(
-                "descendant cleanup unconfirmed on macOS; process group checked but escaped descendants cannot be excluded; scratch retained",
-            ).into());
+        if plan.active {
+            return match result {
+                Ok(outcome) => Err(LaunchError::CleanupUnconfirmed(Box::new(outcome))),
+                Err(error) => Err(error),
+            };
         }
         // Unspawned tasks can still discard their prepared scratch safely.
         if result.is_ok() {

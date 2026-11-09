@@ -712,7 +712,7 @@ fn collect(
         ),
     }))
     .unwrap_or(Err(LaunchError::WorkerStopped));
-    let cleaned = result.is_ok();
+    let (result, cleaned) = split_cleanup_result(result);
     let scope = if cfg!(target_os = "linux") {
         CleanupScope::ProcessTree
     } else {
@@ -781,6 +781,17 @@ fn collect(
         enforcement: job.enforcement,
     });
     shared.completed.notify_all();
+}
+
+fn split_cleanup_result(
+    result: Result<LaunchOutcome, LaunchError>,
+) -> (Result<LaunchOutcome, LaunchError>, bool) {
+    match result {
+        Ok(outcome) => (Ok(outcome), true),
+        #[cfg(target_os = "macos")]
+        Err(LaunchError::CleanupUnconfirmed(outcome)) => (Ok(*outcome), false),
+        Err(error) => (Err(error), false),
+    }
 }
 
 fn record_terminal(history: &mut Vec<JobState>, reason: &TerminationReason, reaped: bool) {
@@ -902,6 +913,30 @@ impl ExecutionBackend for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unconfirmed_cleanup_retains_observed_execution_result() {
+        let outcome = LaunchOutcome {
+            pid: 42,
+            generation: 1,
+            reason: LaunchReason::Exited { code: 7 },
+            exit_code: 7,
+            used_clone3: false,
+            cgroup_stats: None,
+            stdout: b"output".to_vec(),
+            stderr: b"diagnostic".to_vec(),
+            elapsed: Duration::from_millis(4),
+            queue_duration: Duration::ZERO,
+        };
+        let (result, cleaned) =
+            split_cleanup_result(Err(LaunchError::CleanupUnconfirmed(Box::new(outcome))));
+        let result = result.unwrap();
+        assert!(!cleaned);
+        assert_eq!(result.reason, LaunchReason::Exited { code: 7 });
+        assert_eq!(result.stdout, b"output");
+        assert_eq!(result.stderr, b"diagnostic");
+    }
 
     #[test]
     fn preparation_io_not_found_is_distinct_from_missing_payload() {
