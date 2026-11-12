@@ -578,6 +578,26 @@ def _install_namespace(plan, descriptors):
     _write_id_map("/proc/self/gid_map", f'{plan["gid"]} {plan["gid"]} 1\n'.encode("ascii"))
     if _MOUNT(None, b"/", None, (1 << 18) | (1 << 14), None) != 0:  # PRIVATE | REC
         raise TemplateError("namespace_propagation_failed")
+    # Clone only after this namespace is private. A clone taken beforehand
+    # belongs to the host peer group and move_mount publishes it on the host.
+    # The pre-unshare O_PATH fd cannot be cloned after CLONE_NEWNS, so reopen
+    # the same inode by path.
+    clones = []
+    for descriptor, mount in zip(descriptors[1:], plan["mounts"]):
+        flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+        if mount["directory"]:
+            flags |= os.O_DIRECTORY
+        reopened = os.open(mount["path"], flags)
+        try:
+            current = os.fstat(reopened)
+            pinned = os.fstat(descriptor)
+            if current.st_dev != pinned.st_dev or current.st_ino != pinned.st_ino:
+                raise TemplateError("invalid_namespace_descriptor")
+            clones.append(_namespace_syscall(
+                428, ctypes.c_int(reopened), ctypes.c_char_p(b""),
+                ctypes.c_uint(1 | os.O_CLOEXEC | 0x1000)))
+        finally:
+            os.close(reopened)
     context = root = -1
     try:
         context = _namespace_syscall(430, ctypes.c_char_p(b"tmpfs"), ctypes.c_uint(1))
@@ -605,29 +625,43 @@ def _install_namespace(plan, descriptors):
                 os.close(placeholder)
         for alias in plan["aliases"]:
             os.symlink(alias["target"], alias["path"][1:], dir_fd=root)
-        for source, mount in zip(descriptors[1:], plan["mounts"]):
-            clone = target = -1
-            try:
-                # Deliberately nonrecursive: imported submounts would create a
-                # second source of grants not represented in the sealed plan.
-                clone = _namespace_syscall(428, ctypes.c_int(source), ctypes.c_char_p(b""),
-                    ctypes.c_uint(1 | os.O_CLOEXEC | 0x1000))
-                attributes = 2 | (0 if mount["device"] else 4) | (0 if mount["writable"] else 1)
-                _namespace_attributes(clone, attributes)
-                target = _namespace_target(root, mount["path"])
-                _namespace_move(clone, target)
-            finally:
-                for descriptor in (target, clone):
-                    if descriptor >= 0:
-                        os.close(descriptor)
-        # This affects only the scaffold tmpfs, preserving explicit RW grants.
-        _namespace_attributes(root, 1 | 2 | 4)
-        _namespace_move(root, descriptors[0])
-        os.fchdir(root)
-        _namespace_syscall(pivot_root, ctypes.c_char_p(b"."), ctypes.c_char_p(b"."))
-        if _UMOUNT(b".", 2) != 0:  # MNT_DETACH
-            raise TemplateError("namespace_detach_failed")
-        os.chdir("/")
+        # descriptors[0] was opened before unshare and is not a valid
+        # move_mount target afterwards. Reopen the same inode by its path.
+        # Attach the scaffold before the grants: kernel 6.8 returns EINVAL
+        # for move_mount onto a file that is still inside a detached fsmount.
+        staging_path = os.readlink(f"/proc/self/fd/{descriptors[0]}")
+        attached = os.open(staging_path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            attached_info = os.fstat(attached)
+            if (attached_info.st_dev != staging.st_dev
+                    or attached_info.st_ino != staging.st_ino):
+                raise TemplateError("invalid_namespace_staging")
+            _namespace_move(root, attached)
+            for clone, mount in zip(clones, plan["mounts"]):
+                target = -1
+                try:
+                    # The pre-unshare clone is nonrecursive, so imported submounts
+                    # cannot add grants that are absent from the sealed plan.
+                    attributes = 2 | (0 if mount["device"] else 4) | (0 if mount["writable"] else 1)
+                    _namespace_attributes(clone, attributes)
+                    target = _namespace_target(root, mount["path"])
+                    _namespace_move(clone, target)
+                finally:
+                    for descriptor in (target, clone):
+                        if descriptor >= 0:
+                            os.close(descriptor)
+            os.chdir(staging_path)
+            os.mkdir("old", 0o700)
+            _namespace_syscall(pivot_root, ctypes.c_char_p(b"."), ctypes.c_char_p(b"old"))
+            if _UMOUNT(b"old", 2) != 0:  # MNT_DETACH
+                raise TemplateError("namespace_detach_failed")
+            os.rmdir("old")
+            # Seal only the scaffold tmpfs. Explicit writable mounts keep the
+            # attributes applied before this pivot.
+            _namespace_attributes(root, 1 | 2 | 4)
+            os.chdir("/")
+        finally:
+            os.close(attached)
         if _PRCTL(28, 15, 0, 0, 0) != 0:  # Lock NOROOT and NO_SETUID_FIXUP.
             raise TemplateError("namespace_securebits_failed")
         if _PRCTL(47, 4, 0, 0, 0) != 0:  # Clear ambient capabilities.

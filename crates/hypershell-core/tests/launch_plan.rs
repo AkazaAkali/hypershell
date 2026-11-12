@@ -17,12 +17,33 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(target_arch = "x86_64")]
 const BASE: &str = r#"
 schema = 1
 name = "launch-test"
 abi_required = 3
 [fs]
-readonly = ["/usr", "/bin", "{workspace}"]
+readonly = ["/usr/bin", "/usr/lib64", "/etc/ld.so.cache", "{workspace}"]
+writable = ["{job_scratch}"]
+backend = "plain"
+tmp = "private"
+[net]
+mode = "none"
+[unix]
+mode = "deny"
+[process]
+clean_env = true
+no_new_privs = true
+[degrade]
+allow = []
+"#;
+#[cfg(target_arch = "aarch64")]
+const BASE: &str = r#"
+schema = 1
+name = "launch-test"
+abi_required = 3
+[fs]
+readonly = ["/usr/bin", "/usr/lib", "/etc/ld.so.cache", "{workspace}"]
 writable = ["{job_scratch}"]
 backend = "plain"
 tmp = "private"

@@ -28,7 +28,7 @@ fn kernel() -> Option<&'static ProbeReport> {
             let report = capabilities::probe().unwrap();
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
                 "required kernel enforcement is unavailable: {report:?}"
             );
             assert!(
@@ -36,10 +36,10 @@ fn kernel() -> Option<&'static ProbeReport> {
                     || report.cgroup_writable,
                 "required terminal test delegation is unavailable"
             );
-            if report.landlock_ok && report.nnp_ok && report.seccomp_ok {
+            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
                 Some(report)
             } else {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             }
         })
@@ -65,6 +65,11 @@ impl Fixture {
         self.root.join(format!("job-{name}"))
     }
     fn snapshot(&self, name: &str, interactive: bool, supervisor: bool) -> Arc<PolicySnapshot> {
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
+        } else {
+            r#""/usr/bin", "/usr/lib""#
+        };
         let source = format!(
             r#"schema=1
 abi_required=1
@@ -72,7 +77,7 @@ supervisor_required={supervisor}
 [fs]
 backend="scratch"
 tmp="private"
-readonly=[{:?}, "/usr", "{{workspace}}"]
+readonly=[{:?}, {libraries}, "{{workspace}}"]
 writable=["{{job_scratch}}"]
 [net]
 mode="none"

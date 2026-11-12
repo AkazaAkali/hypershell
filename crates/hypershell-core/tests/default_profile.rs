@@ -7,7 +7,7 @@
 //! Positive runs require real cgroup delegation, never an added no_cgroup grant.
 
 use hypershell_core::{
-    capabilities::{self, NetMode, ProbeReport, Readiness},
+    capabilities::{self, NetMode, ProbeReport, Readiness, ResidualRisk},
     execution::{ExecutionBackend, JobResult, JobSpec, Runtime, TerminationReason},
     policy::{
         CompileContext, FsBackend, PolicyCompiler, PolicyError, PolicySnapshot, TmpMode, UnixMode,
@@ -39,21 +39,57 @@ fn probe() -> &'static ProbeReport {
 
 fn delegated_kernel() -> Option<&'static ProbeReport> {
     let report = probe();
-    let ready = report.cgroup_writable
-        && report.landlock_ok
-        && report.abi.is_some_and(|abi| abi >= 3)
-        && report.nnp_ok
-        && report.seccomp_ok;
+    let ready = report.cgroup_writable && report.namespace_ok && report.nnp_ok && report.seccomp_ok;
     assert!(
         std::env::var_os("HYPERSHELL_REQUIRE_DEFAULT_PROFILE_CGROUP").is_none() || ready,
-        "required default-profile delegated run lacks ABI3/NNP/seccomp/cgroup: {report:?}"
+        "required default-profile delegated run lacks namespace/NNP/seccomp/cgroup: {report:?}"
     );
     if ready {
         Some(report)
     } else {
-        eprintln!("SKIP reason=default-profile execution requires ABI3/NNP/seccomp and real cgroup delegation; report={report:?}");
+        eprintln!("SKIP reason=default-profile execution requires namespace/NNP/seccomp and real cgroup delegation; report={report:?}");
         None
     }
+}
+
+fn shipped_usr_has_nested_mount() -> bool {
+    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mounts.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|path| path.starts_with("/usr/"))
+    })
+}
+
+/// The shipped profile grants all of `/usr`. A nested mount under that tree is
+/// refused before any payload runs; that refusal is not a successful isolation
+/// execution.
+fn shipped_profile_refused_for_nested_mount(report: &ProbeReport, fixture: &Fixture) -> bool {
+    if !shipped_usr_has_nested_mount() {
+        return false;
+    }
+    let runtime = Runtime::new(report.clone()).unwrap();
+    let error = runtime
+        .prepare(&JobSpec::new(
+            fixture.snapshot("python-code", "nested-usr"),
+            ["/bin/true"],
+        ))
+        .expect_err("a /usr grant containing a nested mount must fail closed");
+    assert!(
+        error.to_string().contains("nested mount"),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("workspace/keep")).unwrap(),
+        "original workspace"
+    );
+    runtime.shutdown().unwrap();
+    eprintln!(
+        "VERIFIED REFUSAL: shipped /usr grant was rejected before execution because a nested mount is present"
+    );
+    true
 }
 
 struct Fixture(PathBuf);
@@ -131,8 +167,22 @@ impl Drop for Fixture {
 
 fn assert_enforced(result: &JobResult) {
     assert!(result.reaped);
-    assert!(result.enforcement.observed_abi >= 3);
-    assert_eq!(result.enforcement.enforced_abi, 3);
+    if result.enforcement.landlock_enabled {
+        assert!(result.enforcement.observed_abi >= 3);
+        assert_eq!(result.enforcement.enforced_abi, 3);
+    } else {
+        assert_eq!(result.enforcement.enforced_abi, 0);
+        assert!(result
+            .enforcement
+            .assessment
+            .residual_risks
+            .contains(&ResidualRisk::LandlockUnavailable)
+            || result
+                .enforcement
+                .assessment
+                .residual_risks
+                .contains(&ResidualRisk::LandlockDisabled));
+    }
     assert!(result.cgroup_stats.is_some());
     assert!(result.enforcement.resource_limits_enforced);
     assert_eq!(result.enforcement.assessment.status, Readiness::Ready);
@@ -234,6 +284,9 @@ fn shipped_default_profiles_run_echo_and_false_with_real_cgroup_enforcement() {
         return;
     };
     let fixture = Fixture::new();
+    if shipped_profile_refused_for_nested_mount(report, &fixture) {
+        return;
+    }
     let runtime = Runtime::new(report.clone()).unwrap();
     for selector in ["python-code", "default"] {
         for (suffix, argv, code, output) in [
@@ -268,6 +321,9 @@ fn shipped_default_profiles_run_shell_background_tasks_and_devnull_redirections(
         return;
     };
     let fixture = Fixture::new();
+    if shipped_profile_refused_for_nested_mount(report, &fixture) {
+        return;
+    }
     let runtime = Runtime::new(report.clone()).unwrap();
     for selector in ["python-code", "default"] {
         let result = runtime
@@ -312,6 +368,9 @@ fn project_deny_devnull_is_enforced_by_the_default_runtime() {
         return;
     }
     let fixture = Fixture::new();
+    if shipped_profile_refused_for_nested_mount(report, &fixture) {
+        return;
+    }
     let snapshot = fixture
         .compile(
             "default",
@@ -333,7 +392,7 @@ for mode in ('rb', 'wb'):
     try:
         stream = open('/dev/null', mode)
     except OSError as error:
-        assert error.errno == errno.EACCES, error
+        assert error.errno in (errno.EACCES, errno.ENOENT), error
     else:
         stream.close()
         raise AssertionError('project deny did not remove /dev/null access')
@@ -364,6 +423,9 @@ fn actual_python_uses_private_tmp_and_cannot_create_inet_or_unix_sockets() {
         return;
     }
     let fixture = Fixture::new();
+    if shipped_profile_refused_for_nested_mount(report, &fixture) {
+        return;
+    }
     let runtime = Runtime::new(report.clone()).unwrap();
     let mut job = JobSpec::new(
         fixture.snapshot("default", "python"),
@@ -393,7 +455,7 @@ for path, mode in (
     try:
         stream = open(path, mode)
     except OSError as error:
-        assert error.errno == errno.EACCES, (path, error)
+        assert error.errno in (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOENT), (path, error)
     else:
         stream.close()
         raise AssertionError('default policy granted forbidden file access: ' + path)

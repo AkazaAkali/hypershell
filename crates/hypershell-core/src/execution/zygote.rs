@@ -1210,8 +1210,8 @@ max_processes=4
                 format!(
                     "import time\n{}",
                     patch(
-                        "_install_confinement(ruleset_fd, program)",
-                        "_install_confinement(ruleset_fd, program)\n        time.sleep(30)"
+                        "        _install_confinement(ruleset_fd, program)",
+                        "        _install_confinement(ruleset_fd, program)\n        time.sleep(30)"
                     )
                 )
             } else {

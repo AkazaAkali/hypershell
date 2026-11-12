@@ -30,8 +30,11 @@ def test_default_executor_runs_code_with_abi3_enforcement(executor_environment):
         assert result.stdout == b"executor-ok\n" and result.stderr == b""
         assert result.ok
         assert result.cgroup_stats is not None
-        assert result.enforcement["observed_abi"] >= 3
-        assert result.enforcement["enforced_abi"] == 3
+        if result.enforcement.get("landlock_enabled"):
+            assert result.enforcement["observed_abi"] >= 3
+            assert result.enforcement["enforced_abi"] == 3
+        else:
+            assert result.enforcement["enforced_abi"] == 0
         assert_reaped(result)
 
 
@@ -177,8 +180,11 @@ def test_runtime_installs_policy_before_user_code(executor_environment):
         result = executor.run(code=code)
         assert result.ok, result.stderr
         assert result.stdout == b"isolated\n"
-        assert result.enforcement["observed_abi"] >= 3
-        assert result.enforcement["enforced_abi"] == 3
+        if result.enforcement.get("landlock_enabled"):
+            assert result.enforcement["observed_abi"] >= 3
+            assert result.enforcement["enforced_abi"] == 3
+        else:
+            assert result.enforcement["enforced_abi"] == 0
         assert result.enforcement["resource_limits_enforced"] is True
         assert_reaped(result)
 

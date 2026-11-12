@@ -39,11 +39,11 @@ fn kernel() -> Option<&'static ProbeReport> {
             );
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
                 "required kernel enforcement is unavailable: {report:?}"
             );
-            if !report.landlock_ok || !report.nnp_ok || !report.seccomp_ok {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+            if !report.namespace_ok || !report.nnp_ok || !report.seccomp_ok {
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             } else {
                 Some(report)
@@ -140,10 +140,13 @@ allow = ["no_cgroup"]
         let plan = self.plan(source, case).compile_enforcement(probe).unwrap();
         assert!(plan.enforcement_ready());
         let report = plan.enforcement_report().unwrap();
-        assert_eq!(
-            report.enforced_abi,
-            report.observed_abi.min(probe.abi.unwrap()).min(3)
-        );
+        assert_eq!(report.filesystem_isolation, "namespace");
+        if report.landlock_enabled {
+            assert_eq!(report.enforced_abi, report.observed_abi.min(3));
+            assert!(report.enforced_abi >= 1);
+        } else {
+            assert_eq!(report.enforced_abi, 0);
+        }
         assert_eq!(
             report.assessment.status,
             if plan.cgroup_path().is_some() {
@@ -207,29 +210,19 @@ fn kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair() {
 }
 
 #[test]
-fn lower_abi_compensation_denies_truncate_and_native_abi3_enforces_file_rights() {
+fn writable_truncate_succeeds_and_readonly_truncate_stays_unchanged() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();
     let target = fixture.root.join("scratch/truncate-target");
-    for abi in [1, 2] {
-        fs::write(&target, "keep all bytes").unwrap();
-        let mut lower_abi = probe.clone();
-        lower_abi.abi = Some(abi);
-        assert_eq!(
-            fixture.run(&fixture.source(), "truncate-compensation", &lower_abi),
-            LaunchReason::Exited { code: 0 }
-        );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep all bytes");
-    }
-    if probe.abi.is_some_and(|abi| abi >= 3) {
-        assert_eq!(
-            fixture.run(&fixture.source(), "truncate-abi3", probe),
-            LaunchReason::Exited { code: 0 }
-        );
-        assert_eq!(fs::metadata(target).unwrap().len(), 2);
-    } else {
-        eprintln!("SKIP reason=ABI3 unavailable; kernel ABI={:?}", probe.abi);
-    }
+    fs::write(&target, "keep all bytes").unwrap();
+    // Namespace read-only mounts reject truncation. A forged low ABI on the
+    // external probe is not installation authority and must not reintroduce a
+    // global truncate ban on writable files.
+    assert_eq!(
+        fixture.run(&fixture.source(), "truncate-writable", probe),
+        LaunchReason::Exited { code: 0 }
+    );
+    assert_eq!(fs::metadata(&target).unwrap().len(), 2);
     assert_eq!(
         fs::read_to_string(fixture.root.join("workspace/readonly.txt")).unwrap(),
         "allowed read"
@@ -412,26 +405,37 @@ fn a_probe_cgroup_claim_does_not_replace_a_target_or_explicit_degradation() {
 }
 
 #[test]
-fn unavailable_observations_cannot_enable_a_plan() {
+fn forged_probe_fields_do_not_select_landlock_or_waive_namespace() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();
+    // Plan compilation re-probes Landlock, NNP and seccomp. A caller-supplied
+    // ProbeReport cannot pretend the optional layer is missing or present.
     for field in ["landlock", "nnp", "seccomp", "abi"] {
-        let mut unavailable = probe.clone();
+        let mut forged = probe.clone();
         match field {
-            "landlock" => unavailable.landlock_ok = false,
-            "nnp" => unavailable.nnp_ok = false,
-            "seccomp" => unavailable.seccomp_ok = false,
-            "abi" => unavailable.abi = None,
+            "landlock" => forged.landlock_ok = false,
+            "nnp" => forged.nnp_ok = false,
+            "seccomp" => forged.seccomp_ok = false,
+            "abi" => forged.abi = None,
             _ => unreachable!(),
         }
-        assert!(
-            fixture
-                .plan(&fixture.source(), "must-not-exec")
-                .compile_enforcement(&unavailable)
-                .is_err(),
-            "unavailable {field} must fail closed"
-        );
+        let plan = fixture
+            .plan(&fixture.source(), "must-not-exec")
+            .compile_enforcement(&forged)
+            .expect("auto mode re-probes optional Landlock instead of trusting the report");
+        let report = plan.enforcement_report().unwrap();
+        assert_eq!(report.landlock_enabled, probe.landlock_ok && probe.abi.unwrap_or(0) >= 1);
+        assert_eq!(report.filesystem_isolation, "namespace");
     }
+    let mut no_namespace = probe.clone();
+    no_namespace.namespace_ok = false;
+    assert!(
+        fixture
+            .plan(&fixture.source(), "must-not-exec")
+            .compile_enforcement(&no_namespace)
+            .is_err(),
+        "namespace isolation is mandatory even when Landlock is available"
+    );
     assert!(!fixture.root.join("scratch/payload-executed").exists());
 }
 
@@ -550,8 +554,7 @@ fn confinement_payload() {
     match case.to_str().unwrap() {
         "filesystem" => filesystem_payload(&root),
         "syscalls" => syscall_payload(),
-        "truncate-compensation" => truncate_payload(&root, false),
-        "truncate-abi3" => truncate_payload(&root, true),
+        "truncate-writable" => truncate_payload(&root),
         "must-not-exec" => {
             fs::write(root.join("scratch/payload-executed"), "unexpected exec").unwrap();
             panic!("a rejected plan reached its payload");
@@ -581,22 +584,28 @@ fn filesystem_payload(root: &Path) {
     ] {
         assert_eq!(
             fs::read(&path).unwrap_err().raw_os_error(),
-            Some(libc::EACCES),
-            "unexpected access result for {}",
+            Some(libc::ENOENT),
+            "hidden path {} must be absent from the namespace",
             path.display()
         );
     }
-    assert_eq!(
-        fs::write(root.join("workspace/readonly.txt"), "must be denied")
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EACCES)
+    assert!(
+        matches!(
+            fs::write(root.join("workspace/readonly.txt"), "must be denied")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS | libc::EACCES | libc::EPERM)
+        ),
+        "readonly mount must reject writes"
     );
-    assert_eq!(
-        fs::write(root.join("outside-secret"), "must be denied")
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EACCES)
+    assert!(
+        matches!(
+            fs::write(root.join("outside-secret"), "must be denied")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT | libc::EROFS | libc::EACCES | libc::EPERM)
+        ),
+        "creating a sibling of a granted path must fail"
     );
     fs::write(root.join("scratch/created-by-payload"), "allowed write").unwrap();
     let device = std::ffi::CString::new(
@@ -623,7 +632,7 @@ fn filesystem_payload(root: &Path) {
     ));
 }
 
-fn truncate_payload(root: &Path, abi3: bool) {
+fn truncate_payload(root: &Path) {
     let target = root.join("scratch/truncate-target");
     let file = fs::OpenOptions::new().write(true).open(&target).unwrap();
     let path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
@@ -634,71 +643,22 @@ fn truncate_payload(root: &Path, abi3: bool) {
     )
     .unwrap();
     unsafe {
-        if abi3 {
-            assert_eq!(libc::syscall(libc::SYS_truncate, path.as_ptr(), 4_i64), 0);
-            assert_eq!(
-                libc::syscall(libc::SYS_ftruncate, file.as_raw_fd(), 2_i64),
-                0
-            );
-            assert_eq!(
-                libc::syscall(libc::SYS_truncate, readonly.as_ptr(), 0_i64),
-                -1
-            );
-            assert_eq!(
+        assert_eq!(libc::syscall(libc::SYS_truncate, path.as_ptr(), 4_i64), 0);
+        assert_eq!(
+            libc::syscall(libc::SYS_ftruncate, file.as_raw_fd(), 2_i64),
+            0
+        );
+        assert_eq!(
+            libc::syscall(libc::SYS_truncate, readonly.as_ptr(), 0_i64),
+            -1
+        );
+        assert!(
+            matches!(
                 std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EACCES)
-            );
-        } else {
-            denied(
-                libc::syscall(libc::SYS_truncate, path.as_ptr(), 0_i64),
-                "ABI<3 truncate",
-            );
-            denied(
-                libc::syscall(libc::SYS_ftruncate, file.as_raw_fd(), 0_i64),
-                "ABI<3 ftruncate",
-            );
-            denied(
-                libc::syscall(libc::SYS_truncate, readonly.as_ptr(), 0_i64),
-                "ABI<3 readonly truncate",
-            );
-            #[cfg(target_arch = "x86_64")]
-            denied(
-                libc::syscall(
-                    libc::SYS_open,
-                    readonly.as_ptr(),
-                    libc::O_RDONLY | libc::O_TRUNC,
-                    0,
-                ),
-                "ABI<3 open(O_TRUNC)",
-            );
-            denied(
-                libc::syscall(
-                    libc::SYS_openat,
-                    libc::AT_FDCWD,
-                    readonly.as_ptr(),
-                    libc::O_RDONLY | libc::O_TRUNC,
-                    0,
-                ),
-                "ABI<3 openat(O_TRUNC)",
-            );
-            // cBPF cannot dereference open_how. The low-ABI compiler must
-            // reject this interface rather than silently lose truncate control.
-            let how = [(libc::O_RDONLY | libc::O_TRUNC) as u64, 0, 0];
-            assert_eq!(
-                libc::syscall(
-                    libc::SYS_openat2,
-                    libc::AT_FDCWD,
-                    readonly.as_ptr(),
-                    how.as_ptr(),
-                    std::mem::size_of_val(&how)
-                ),
-                -1
-            );
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ENOSYS)
-            );
-        }
+                Some(libc::EROFS | libc::EACCES | libc::EPERM)
+            ),
+            "readonly truncate must fail"
+        );
     }
 }
 

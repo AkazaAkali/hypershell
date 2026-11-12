@@ -84,7 +84,7 @@ supervisor_required = false
 [fs]
 backend = "plain"
 tmp = "host"
-readonly = [{:?}]
+readonly = [{:?}, "{{workspace}}"]
 writable = ["{{job_scratch}}"]
 [net]
 mode = "host"

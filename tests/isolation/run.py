@@ -228,12 +228,10 @@ class Collection:
         if self.args.kernel and not platform.release().startswith(self.args.kernel):
             raise CapabilitySkip(f"expected kernel {self.args.kernel}; actual={platform.release()}")
         native_abi()
-        missing = [name for name in ("landlock_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")
+        missing = [name for name in ("namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")
                    if not self.probe.get(name)]
         if missing:
             raise CapabilitySkip("default SDK requires " + ",".join(missing))
-        if (self.probe.get("abi") or 0) < 3:
-            raise CapabilitySkip("default python-code requires ABI3; actual ABI=" + str(self.probe.get("abi")))
         if not Path(PYTHON).is_file():
             raise CapabilitySkip("system payload /usr/bin/python3 unavailable")
 

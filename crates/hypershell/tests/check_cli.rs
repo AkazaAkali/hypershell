@@ -6,13 +6,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
+#[cfg(target_arch = "x86_64")]
 const PROFILE: &str = "schema = 1\n\
                        name = 'check-test'\n\
                        abi_required = 1\n\
                        supervisor_required = false\n\
                        [fs]\n\
                        backend = 'plain'\n\
-                       readonly = ['/usr']\n\
+                       readonly = ['/usr/bin', '/usr/lib64']\n\
+                       tmp = 'host'\n\
+                       [net]\n\
+                       mode = 'none'\n\
+                       [degrade]\n\
+                       allow = []\n";
+#[cfg(not(target_arch = "x86_64"))]
+const PROFILE: &str = "schema = 1\n\
+                       name = 'check-test'\n\
+                       abi_required = 1\n\
+                       supervisor_required = false\n\
+                       [fs]\n\
+                       backend = 'plain'\n\
+                       readonly = ['/usr/bin', '/usr/lib']\n\
                        tmp = 'host'\n\
                        [net]\n\
                        mode = 'none'\n\
@@ -252,11 +266,11 @@ fn no_cgroup_profile() -> String {
 fn scratch_profile() -> String {
     no_cgroup_profile()
         .replace("backend = 'plain'", "backend = 'scratch'")
-        .replace(
-            "readonly = ['/usr']",
-            "readonly = ['/usr']\nwritable = ['{job_scratch}']",
-        )
         .replace("tmp = 'host'", "tmp = 'private'")
+        .replace(
+            "tmp = 'private'",
+            "writable = ['{job_scratch}']\ntmp = 'private'",
+        )
 }
 
 #[test]

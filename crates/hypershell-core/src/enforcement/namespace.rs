@@ -53,6 +53,10 @@ struct AliasSpec {
 #[derive(Debug)]
 struct Grant {
     path: PathBuf,
+    /// Absolute host path, built before fork. The child reopens this path
+    /// after its mount namespace is private; the pre-unshare descriptor is
+    /// only an identity check.
+    host_path: CString,
     relative: CString,
     source: OwnedFd,
     writable: bool,
@@ -107,6 +111,12 @@ impl NamespacePlan {
             (filesystem.writable(), true),
         ] {
             for path in paths {
+                // /bin, /sbin, /lib and /lib64 are symlinks into /usr on
+                // merged-usr systems. Mount the real directory and let the
+                // alias pass recreate the standard name. Following any other
+                // symlink would grant a different object than the policy named.
+                let resolved = resolve_standard_alias(path)?;
+                let path = resolved.as_path();
                 validate_path(path)?;
                 let source = match filesystem.pin_scratch_grant(path)? {
                     Some(fd) => fd,
@@ -178,7 +188,13 @@ impl NamespacePlan {
                     )));
                 }
                 grants.push(Grant {
-                    path: path.clone(),
+                    path: path.to_path_buf(),
+                    host_path: CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                        invalid(format!(
+                            "namespace grant path contains an interior NUL: {}",
+                            path.display()
+                        ))
+                    })?,
                     relative: relative(path)?,
                     source,
                     writable,
@@ -187,6 +203,7 @@ impl NamespacePlan {
                 });
             }
         }
+        grants = dedup_grants(grants);
         // Parent mounts first. Opening a later nested target uses NO_SYMLINKS
         // beneath the already mounted parent; missing targets fail closed.
         grants.sort_by(|left, right| {
@@ -316,6 +333,10 @@ impl NamespacePlan {
     /// intentionally not wrapped in destructors on the post-fork path.
     pub(crate) unsafe fn install(&self) -> Result<(), i32> {
         unsafe {
+            if self.grants.len() > MAX_MOUNTS {
+                return Err(libc::E2BIG);
+            }
+            let mut detached = [-1i32; MAX_MOUNTS];
             cvt(libc::syscall(
                 libc::SYS_unshare,
                 libc::CLONE_NEWUSER | libc::CLONE_NEWNS,
@@ -330,6 +351,39 @@ impl NamespacePlan {
                 libc::MS_PRIVATE | libc::MS_REC,
                 std::ptr::null(),
             ) as libc::c_long)?;
+            // Clone only after the new mount namespace is private. A clone
+            // taken in the host namespace stays in that shared peer group, and
+            // moving it then publishes the mount back to the host. The
+            // pre-unshare O_PATH fd itself cannot be cloned after CLONE_NEWNS
+            // (EINVAL); reopen the same inode by path and fail closed if it
+            // was replaced.
+            for (index, grant) in self.grants.iter().enumerate() {
+                let mut flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                if grant.directory {
+                    flags |= libc::O_DIRECTORY;
+                }
+                let reopened =
+                    cvt(libc::open(grant.host_path.as_ptr(), flags) as libc::c_long)? as RawFd;
+                let mut current = std::mem::MaybeUninit::<libc::stat>::uninit();
+                let mut pinned = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if libc::fstat(reopened, current.as_mut_ptr()) < 0
+                    || libc::fstat(grant.source.as_raw_fd(), pinned.as_mut_ptr()) < 0
+                {
+                    return Err(errno());
+                }
+                let current = current.assume_init();
+                let pinned = pinned.assume_init();
+                if current.st_dev != pinned.st_dev || current.st_ino != pinned.st_ino {
+                    return Err(libc::EXDEV);
+                }
+                detached[index] = cvt(libc::syscall(
+                    libc::SYS_open_tree,
+                    reopened,
+                    c"".as_ptr(),
+                    OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH,
+                ))? as RawFd;
+                libc::close(reopened);
+            }
 
             let context = cvt(libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), 1))? as RawFd;
             cvt(libc::syscall(
@@ -380,15 +434,38 @@ impl NamespacePlan {
                         as libc::c_long,
                 )?;
             }
-            for grant in &self.grants {
-                // Never inherit submounts from a granted source tree. This also
-                // prevents a mount added after preparation from injecting proc.
-                let tree = cvt(libc::syscall(
-                    libc::SYS_open_tree,
-                    grant.source.as_raw_fd(),
-                    c"".as_ptr(),
-                    OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH,
-                ))? as RawFd;
+            // The directory fd pinned before unshare still refers to the old
+            // mount namespace, and move_mount onto it returns EINVAL. Reopen
+            // the same inode by path. Attach the scaffold before any grant:
+            // kernel 6.8 rejects move_mount of a cloned tree onto a file or
+            // directory that still lives in a detached fsmount. The mount is
+            // private, so the parent still sees the original empty directory.
+            let attached = cvt(libc::open(
+                self.staging.path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) as libc::c_long)? as RawFd;
+            let mut attached_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if libc::fstat(attached, attached_stat.as_mut_ptr()) < 0 {
+                return Err(errno());
+            }
+            let attached_stat = attached_stat.assume_init();
+            if attached_stat.st_dev != self.staging.device
+                || attached_stat.st_ino != self.staging.inode
+            {
+                return Err(libc::EXDEV);
+            }
+            cvt(libc::syscall(
+                libc::SYS_move_mount,
+                root,
+                c"".as_ptr(),
+                attached,
+                c"".as_ptr(),
+                MOVE_MOUNT_EMPTY,
+            ))?;
+            for (index, grant) in self.grants.iter().enumerate() {
+                // The detached clone was taken before unshare and does not
+                // include submounts, so a later host mount cannot appear here.
+                let tree = detached[index];
                 let attributes = MOUNT_ATTR_NOSUID
                     | if grant.device { 0 } else { MOUNT_ATTR_NODEV }
                     | if grant.writable { 0 } else { MOUNT_ATTR_RDONLY };
@@ -416,28 +493,27 @@ impl NamespacePlan {
                 libc::close(target);
                 libc::close(tree);
             }
-            // Seal only the scaffold mount. Explicit writable mounts keep their
-            // own attributes; readonly source mounts are already sealed above.
+            // fchdir on the pre-mount fd stays on the underlying directory, so
+            // enter the new mount with a path lookup.
+            cvt(libc::chdir(self.staging.path.as_ptr()) as libc::c_long)?;
+            cvt(libc::mkdir(c"old".as_ptr(), 0o700) as libc::c_long)?;
+            cvt(libc::syscall(
+                libc::SYS_pivot_root,
+                c".".as_ptr(),
+                c"old".as_ptr(),
+            ))?;
+            cvt(libc::umount2(c"old".as_ptr(), libc::MNT_DETACH) as libc::c_long)?;
+            cvt(
+                libc::unlinkat(libc::AT_FDCWD, c"old".as_ptr(), libc::AT_REMOVEDIR) as libc::c_long,
+            )?;
+            // Seal only the scaffold mount after the pivot directory is gone.
+            // Explicit writable mounts keep the attributes set above.
             set_attributes(
                 root,
                 MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
             )?;
-            cvt(libc::syscall(
-                libc::SYS_move_mount,
-                root,
-                c"".as_ptr(),
-                self.staging.directory.as_raw_fd(),
-                c"".as_ptr(),
-                MOVE_MOUNT_EMPTY,
-            ))?;
-            cvt(libc::fchdir(root) as libc::c_long)?;
-            cvt(libc::syscall(
-                libc::SYS_pivot_root,
-                c".".as_ptr(),
-                c".".as_ptr(),
-            ))?;
-            cvt(libc::umount2(c".".as_ptr(), libc::MNT_DETACH) as libc::c_long)?;
             cvt(libc::chdir(c"/".as_ptr()) as libc::c_long)?;
+            libc::close(attached);
             libc::close(root);
             drop_capabilities()?;
             // These O_PATH descriptors bypass the new pathname boundary. Never
@@ -547,6 +623,40 @@ unsafe fn drop_capabilities() -> Result<(), i32> {
     }
 }
 
+fn resolve_standard_alias(path: &Path) -> Result<PathBuf, LaunchError> {
+    const NAMES: [&str; 4] = ["/bin", "/sbin", "/lib", "/lib64"];
+    if !NAMES.iter().any(|name| Path::new(name) == path) {
+        return Ok(path.to_path_buf());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = fs::canonicalize(path)?;
+            validate_path(&target)?;
+            Ok(target)
+        }
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn dedup_grants(grants: Vec<Grant>) -> Vec<Grant> {
+    let mut unique: Vec<Grant> = Vec::new();
+    for grant in grants {
+        if let Some(existing) = unique
+            .iter_mut()
+            .find(|existing| existing.path == grant.path)
+        {
+            if grant.writable {
+                existing.writable = true;
+            }
+            continue;
+        }
+        unique.push(grant);
+    }
+    unique
+}
+
 fn validate_path(path: &Path) -> Result<(), LaunchError> {
     if !path.is_absolute()
         || path == Path::new("/")
@@ -649,6 +759,10 @@ struct Staging {
     parent: OwnedFd,
     directory: OwnedFd,
     name: CString,
+    /// Absolute path, built before fork. The child reopens it after `unshare`
+    /// because the pre-unshare directory descriptor is not a valid `move_mount`
+    /// target in the new mount namespace.
+    path: CString,
     device: libc::dev_t,
     inode: libc::ino_t,
 }
@@ -684,10 +798,14 @@ impl Staging {
             }
             let directory = super::internal_fd(unsafe { OwnedFd::from_raw_fd(raw) })?;
             let stat = stat_fd(directory.as_raw_fd())?;
+            let mut path = b"/tmp/".to_vec();
+            path.extend_from_slice(name.to_bytes());
+            let path = CString::new(path).map_err(|_| invalid("namespace staging path"))?;
             let staging = Self {
                 parent,
                 directory,
                 name,
+                path,
                 device: stat.st_dev,
                 inode: stat.st_ino,
             };
@@ -744,6 +862,7 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
     }
     let plan = NamespacePlan::from_grants(vec![Grant {
         path: PathBuf::from("/dev/null"),
+        host_path: CString::new("/dev/null").unwrap(),
         relative: CString::new("dev/null").unwrap(),
         source,
         writable: false,

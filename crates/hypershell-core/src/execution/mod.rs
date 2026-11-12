@@ -1092,13 +1092,20 @@ mod tests {
             eprintln!("SKIP reason=lifecycle ownership test requires namespace/NNP/seccomp");
             return None;
         }
+        let libraries = if cfg!(target_arch = "aarch64") {
+            "/usr/lib"
+        } else {
+            "/usr/lib64"
+        };
         let snapshot = crate::policy::PolicyCompiler::new(None)
             .compile_source(
                 "lifecycle-ownership",
-                r#"schema=1
+                &format!(
+                    r#"schema=1
 abi_required=1
+landlock="auto"
 [fs]
-readonly=["/usr"]
+readonly=["/usr/bin", "{libraries}"]
 backend="plain"
 tmp="host"
 [net]
@@ -1108,7 +1115,8 @@ timeout="10s"
 max_output_bytes=1024
 [degrade]
 allow=["no_cgroup"]
-"#,
+"#
+                ),
                 &crate::policy::CompileContext {
                     workspace: "/".into(),
                     job_scratch: "/tmp".into(),

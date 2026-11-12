@@ -48,13 +48,13 @@ fn kernel() -> Option<&'static ProbeReport> {
             let report = capabilities::probe().expect("probe network test kernel");
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_NETWORK_CGROUP").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable),
                 "required network test lacks mandatory isolation or actual cgroup delegation: {report:?}",
             );
-            if report.landlock_ok && report.nnp_ok && report.seccomp_ok {
+            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
                 Some(report)
             } else {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             }
         })
@@ -87,7 +87,7 @@ abi_required=1
 [fs]
 backend="plain"
 tmp="host"
-readonly=[{:?}]
+readonly=[{:?}, "{{workspace}}"]
 writable=["{{job_scratch}}"]
 [net]
 mode={mode:?}

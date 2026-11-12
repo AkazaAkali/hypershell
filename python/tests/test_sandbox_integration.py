@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import threading
@@ -24,15 +25,16 @@ from hypershell.errors import HypershellError
 PAYLOAD_PYTHON = str(Path("/usr/bin/python3").resolve())
 
 
-PROFILE = """schema = 1
+_LIBRARY = "/usr/lib64" if platform.machine() == "x86_64" else "/usr/lib"
+PROFILE = f"""schema = 1
 name = "sdk-test"
 abi_required = 3
 supervisor_required = false
 [fs]
 backend = "scratch"
 tmp = "private"
-readonly = ["/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"]
-writable = ["{job_scratch}", "/dev/null"]
+readonly = ["/usr/bin", "{_LIBRARY}", "/etc/ld.so.cache"]
+writable = ["{{job_scratch}}", "/dev/null"]
 [net]
 mode = "none"
 [unix]
@@ -94,11 +96,10 @@ def sdk_environment(tmp_path, monkeypatch):
     probe = json.loads(completed.stdout)
     if required:
         assert probe["cgroup_writable"], probe
-    if (not all(probe[key] for key in ("landlock_ok", "nnp_ok", "seccomp_ok"))
-            or (probe.get("abi") or 0) < 3):
+    if not all(probe[key] for key in ("namespace_ok", "nnp_ok", "seccomp_ok")):
         if required:
             pytest.fail(f"required SDK kernel capabilities unavailable: {probe}")
-        pytest.skip(f"Landlock/NNP/seccomp unavailable: {probe}")
+        pytest.skip(f"namespace/NNP/seccomp unavailable: {probe}")
     services = []
     original_popen = subprocess.Popen
 

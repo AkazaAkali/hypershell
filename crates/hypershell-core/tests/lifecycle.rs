@@ -38,7 +38,7 @@ fn kernel() -> Option<&'static ProbeReport> {
             let report = capabilities::probe().expect("probe lifecycle test kernel");
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
                 "required kernel enforcement is unavailable: {report:?}"
             );
             assert!(
@@ -46,10 +46,10 @@ fn kernel() -> Option<&'static ProbeReport> {
                     || report.cgroup_writable,
                 "required lifecycle delegated run has no writable cgroup"
             );
-            if report.landlock_ok && report.nnp_ok && report.seccomp_ok {
+            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
                 Some(report)
             } else {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             }
         })
@@ -79,6 +79,11 @@ impl Fixture {
             home: root.join("home"),
             uid: unsafe { libc::geteuid() },
         };
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
+        } else {
+            r#""/usr/bin", "/usr/lib""#
+        };
         let source = format!(
             r#"schema = 1
 name = "lifecycle-test"
@@ -87,7 +92,7 @@ supervisor_required = false
 [fs]
 backend = "plain"
 tmp = "host"
-readonly = [{:?}, "/usr"]
+readonly = [{:?}, {libraries}, "{{workspace}}"]
 writable = ["{{job_scratch}}"]
 [net]
 mode = "host"

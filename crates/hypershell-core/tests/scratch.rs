@@ -33,7 +33,7 @@ fn kernel() -> Option<&'static ProbeReport> {
             let report = capabilities::probe().expect("probe scratch test kernel");
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
                 "required kernel enforcement is unavailable: {report:?}"
             );
             assert!(
@@ -41,10 +41,10 @@ fn kernel() -> Option<&'static ProbeReport> {
                     || report.cgroup_writable,
                 "required scratch delegated run has no writable cgroup"
             );
-            if report.landlock_ok && report.nnp_ok && report.seccomp_ok {
+            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
                 Some(report)
             } else {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             }
         })
@@ -79,6 +79,11 @@ impl Fixture {
     }
 
     fn snapshot_with_readonly(&self, name: &str, extra: &str) -> Arc<PolicySnapshot> {
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
+        } else {
+            r#""/usr/bin", "/usr/lib""#
+        };
         let source = format!(
             r#"schema = 1
 abi_required = 1
@@ -86,7 +91,7 @@ supervisor_required = false
 [fs]
 backend = "scratch"
 tmp = "host"
-readonly = [{:?}, "/usr", "{{workspace}}"{extra}]
+readonly = [{:?}, {libraries}, "{{workspace}}"{extra}]
 writable = ["{{job_scratch}}"]
 [net]
 mode = "host"
@@ -409,17 +414,21 @@ extern "C" fn payload_entry() {
             let root = Path::new(std::ffi::OsStr::from_bytes(
                 unsafe { CStr::from_ptr(root) }.to_bytes(),
             ));
-            assert_eq!(
-                fs::write(root.join("outside-secret"), "must fail")
-                    .unwrap_err()
-                    .raw_os_error(),
-                Some(libc::EACCES)
+            assert!(
+                matches!(
+                    fs::write(root.join("outside-secret"), "must fail").unwrap_err().raw_os_error(),
+                    Some(libc::EROFS | libc::EACCES | libc::EPERM)
+                ),
+                "synthetic ancestor must reject a new sibling"
             );
-            assert_eq!(
-                fs::write(root.join("workspace/new-file"), "must fail")
-                    .unwrap_err()
-                    .raw_os_error(),
-                Some(libc::EACCES)
+            assert!(
+                matches!(
+                    fs::write(root.join("workspace/new-file"), "must fail")
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EROFS | libc::EACCES | libc::EPERM)
+                ),
+                "readonly workspace must reject a new file"
             );
             write_all(1, cwd.as_os_str().as_bytes());
         }

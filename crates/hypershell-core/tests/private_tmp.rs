@@ -96,6 +96,11 @@ impl Fixture {
         extra_readonly: &str,
         clean_env: bool,
     ) -> Arc<PolicySnapshot> {
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
+        } else {
+            r#""/usr/bin", "/usr/lib""#
+        };
         let source = format!(
             r#"schema = 1
 abi_required = 1
@@ -103,7 +108,7 @@ supervisor_required = false
 [fs]
 backend = {backend:?}
 tmp = "private"
-readonly = [{:?}, "/usr", "{{workspace}}"{extra_readonly}]
+readonly = [{:?}, {libraries}, "{{workspace}}"{extra_readonly}]
 writable = [{writable}]
 [net]
 mode = "host"
@@ -409,15 +414,21 @@ fn env_path(name: &str) -> PathBuf {
 }
 
 fn denied_host(path: &Path) {
-    assert_eq!(
-        fs::read(path).unwrap_err().raw_os_error(),
-        Some(libc::EACCES)
+    assert!(
+        matches!(
+            fs::read(path).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT | libc::EACCES | libc::EPERM)
+        ),
+        "hidden host path {} must not be readable",
+        path.display()
     );
-    assert_eq!(
-        fs::write(path, "must be denied")
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EACCES)
+    assert!(
+        matches!(
+            fs::write(path, "must be denied").unwrap_err().raw_os_error(),
+            Some(libc::ENOENT | libc::EROFS | libc::EACCES | libc::EPERM)
+        ),
+        "hidden host path {} must not be writable",
+        path.display()
     );
 }
 

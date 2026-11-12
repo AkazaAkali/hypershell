@@ -1289,10 +1289,14 @@ mod tests {
             eprintln!("SKIP reason=no kernel confinement support: {probe:?}");
             return None;
         }
-        let readonly: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-            .into_iter()
-            .filter(|path| std::path::Path::new(path).exists())
-            .collect();
+        let readonly: Vec<_> = if cfg!(target_arch = "x86_64") {
+            ["/usr/bin", "/usr/lib64", "/etc/ld.so.cache"]
+        } else {
+            ["/usr/bin", "/usr/lib", "/etc/ld.so.cache"]
+        }
+        .into_iter()
+        .filter(|path| std::path::Path::new(path).exists())
+        .collect();
         let source = format!(
             r#"schema=1
 abi_required=1
@@ -1337,10 +1341,17 @@ allow=["no_cgroup"]
 
     #[test]
     fn real_confined_exec_uses_the_zero_heap_child_path() {
-        let Some(plan) = real_confined_plan("/bin/true", &[], std::path::Path::new("/tmp")) else {
+        let dir = std::env::temp_dir().join(format!(
+            "hypershell-confined-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(plan) = real_confined_plan("/bin/true", &[], &dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
             return;
         };
         let result = Launcher::new().unwrap().execute(plan).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
         assert_reaped(result.pid as libc::pid_t);
     }

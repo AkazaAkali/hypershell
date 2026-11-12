@@ -75,10 +75,10 @@ impl Fixture {
 
     fn write_profile(&self, max_output_bytes: u64, timeout: u64) {
         // Exact native paths for this caller-selected test profile.
-        let lib64 = if cfg!(target_arch = "x86_64") {
-            ", \"/lib64\""
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
         } else {
-            ""
+            r#""/usr/bin", "/usr/lib""#
         };
         fs::write(
             &self.profile,
@@ -90,7 +90,7 @@ supervisor_required = false
 [fs]
 backend = "scratch"
 tmp = "private"
-readonly = ["/usr", "/lib"{lib64}, "/bin", "/etc/ld.so.cache", "/dev/null", {:?}]
+readonly = [{libraries}, "/etc/ld.so.cache", "/dev/null", {:?}]
 writable = ["{{job_scratch}}"]
 [net]
 mode = "none"
@@ -388,6 +388,18 @@ fn project_overlay_cannot_broaden_policy_or_start_a_workload() {
     fixture.no_automatic_scratch();
 }
 
+fn shipped_usr_has_nested_mount() -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .is_some_and(|mounts| {
+            mounts.lines().any(|line| {
+                line.split_whitespace()
+                    .nth(4)
+                    .is_some_and(|path| path.starts_with("/usr/"))
+            })
+        })
+}
+
 #[test]
 fn default_profile_fails_closed_without_cgroup_and_runs_echo_with_delegation() {
     let Some(probe) = kernel() else { return };
@@ -399,7 +411,18 @@ fn default_profile_fails_closed_without_cgroup_and_runs_echo_with_delegation() {
             command.args(["--profile", profile]);
         }
         let output = command.args(["--", "/bin/echo", "ok"]).output().unwrap();
-        if probe.cgroup_writable {
+        if probe.cgroup_writable && shipped_usr_has_nested_mount() {
+            code(&output, 126);
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("nested mount"),
+                "stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            eprintln!(
+                "VERIFIED REFUSAL: shipped profile rejected before echo because /usr contains a nested mount"
+            );
+        } else if probe.cgroup_writable {
             code(&output, 0);
             assert_eq!(output.stdout, b"ok\n");
         } else {
@@ -426,6 +449,20 @@ fn default_python_profile_executes_python_in_real_delegation() {
         "delegated CLI test requires Python"
     );
     let output = fixture.command().args(["run", "--profile", "python-code", "--", "/usr/bin/python3", "-c", "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"]).output().unwrap();
+    if shipped_usr_has_nested_mount() {
+        code(&output, 126);
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("nested mount"),
+            "stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!(
+            "VERIFIED REFUSAL: shipped python-code profile rejected before Python because /usr contains a nested mount"
+        );
+        fixture.no_automatic_scratch();
+        return;
+    }
     code(&output, 0);
     assert_eq!(output.stdout, b"python-ok\n");
     fixture.no_automatic_scratch();
@@ -459,7 +496,7 @@ fn explicit_profile_named_like_a_builtin_keeps_missing_paths_and_never_executes(
     assert!(output.stdout.is_empty());
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(
-        diagnostic.contains("cannot open Landlock path"),
+        diagnostic.contains("cannot pin namespace grant"),
         "{diagnostic}"
     );
     assert!(

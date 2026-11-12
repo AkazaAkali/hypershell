@@ -214,10 +214,10 @@ fn snapshot(root: &Path, backend: &str, name: &str) -> Arc<PolicySnapshot> {
     // This test-only policy explicitly permits no_cgroup so these device
     // assertions also run outside a delegated service. Shipped profiles retain
     // their unchanged mandatory resource limits and are tested separately.
-    let lib64 = if cfg!(target_arch = "x86_64") {
-        ", \"/lib64\""
+    let libraries = if cfg!(target_arch = "x86_64") {
+        r#""/usr/bin", "/usr/sbin", "/usr/lib64""#
     } else {
-        ""
+        r#""/usr/bin", "/usr/sbin", "/usr/lib""#
     };
     let source = format!(
         r#"schema=1
@@ -225,7 +225,7 @@ abi_required=3
 [fs]
 backend={backend:?}
 tmp="private"
-readonly=["/usr", "/lib"{lib64}, "/bin", "/sbin", "/etc/ld.so.cache"]
+readonly=[{libraries}, "/etc/ld.so.cache", {:?}]
 writable=["{{job_scratch}}", "/dev/null"]
 [net]
 mode="none"
@@ -236,7 +236,8 @@ clean_env=true
 no_new_privs=true
 [degrade]
 allow=["no_cgroup"]
-"#
+"#,
+        root.join("workspace")
     );
     let snapshot = PolicyCompiler::new(None)
         .compile_source(
@@ -287,12 +288,11 @@ fn null_device_namespace_child() {
         "refusing to alter /dev in the parent's mount namespace"
     );
     let probe = capabilities::probe().unwrap();
-    if !probe.landlock_ok
-        || probe.abi.is_none_or(|abi| abi < 3)
-        || !probe.nnp_ok
-        || !probe.seccomp_ok
-    {
-        skip_child(&root, &format!("ABI3/NNP/seccomp unavailable: {probe:?}"));
+    if !probe.namespace_ok || !probe.nnp_ok || !probe.seccomp_ok {
+        skip_child(
+            &root,
+            &format!("namespace/NNP/seccomp unavailable: {probe:?}"),
+        );
         return;
     }
     if let Err(error) = mount_private_test_dev() {
@@ -327,12 +327,15 @@ fn null_device_namespace_child() {
                 // SDK/CLI. Failure must occur before the marker payload starts.
                 let error = runtime.run(job(snapshot)).unwrap_err().to_string();
                 assert!(error.contains("/dev/null"), "wrong failure: {error}");
-                let expected = if replacement == "symlink" {
-                    "without symlinks"
+                let expected: &[&str] = if replacement == "symlink" {
+                    &["cannot pin namespace grant", "without symlinks"]
                 } else {
-                    "character device 1:3"
+                    &["wrong identity", "character device 1:3"]
                 };
-                assert!(error.contains(expected), "wrong failure: {error}");
+                assert!(
+                    expected.iter().any(|part| error.contains(part)),
+                    "wrong failure: {error}"
+                );
                 assert!(
                     !root.join(&name).join("tmp/payload-executed").exists(),
                     "device rejection ran the payload"

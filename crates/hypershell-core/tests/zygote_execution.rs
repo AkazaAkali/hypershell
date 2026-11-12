@@ -26,7 +26,7 @@ use std::{
 fn kernel() -> Option<&'static ProbeReport> {
     static PROBE: OnceLock<ProbeReport> = OnceLock::new();
     let report = PROBE.get_or_init(|| capabilities::probe().unwrap());
-    if report.landlock_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
+    if report.namespace_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
         return Some(report);
     }
     assert!(
@@ -61,20 +61,24 @@ impl Fixture {
             uid: unsafe { libc::geteuid() },
         };
         // Exact fixture paths; shipped profiles are provided separately.
-        let lib64 = if cfg!(target_arch = "x86_64") {
-            ", \"/lib64\""
+        // Grant the real interpreter directories. A whole-/usr grant is refused
+        // when that tree contains a nested mount, and merged-/usr aliases are
+        // synthesized from these directories.
+        let libraries = if cfg!(target_arch = "x86_64") {
+            "/usr/lib64"
         } else {
-            ""
+            "/usr/lib"
         };
         let source = format!(
             r#"schema = 1
 name = "zygote-execution"
 abi_required = 3
+landlock = "auto"
 supervisor_required = false
 [fs]
 backend = "plain"
 tmp = "host"
-readonly = ["{{workspace}}", "/usr", "/lib"{lib64}, "/etc/ld.so.cache"]
+readonly = ["{{workspace}}", "/usr/bin", "{libraries}", "/etc/ld.so.cache"]
 writable = ["{{job_scratch}}", "/dev/null"]
 [net]
 mode = "none"
@@ -233,7 +237,10 @@ fn code_path_and_call_use_disposable_clones_without_cross_job_state() {
         .unwrap();
     assert_eq!(first.reason, TerminationReason::Exited { code: 0 });
     assert!(first.reaped && first.enforcement.resource_limits_enforced);
-    assert_eq!(first.enforcement.enforced_abi, 3);
+    assert_eq!(
+        first.enforcement.enforced_abi,
+        if first.enforcement.landlock_enabled { 3 } else { 0 }
+    );
     let mut consumed = std::collections::BTreeSet::from([first.pid.unwrap()]);
     assert_reaped(first.pid.unwrap());
     let module = fixture.root.join("workspace/arm_w2_state.py");
@@ -254,7 +261,10 @@ fn code_path_and_call_use_disposable_clones_without_cross_job_state() {
         let result = runtime.run(job).unwrap();
         assert_eq!(result.reason, TerminationReason::Exited { code: 0 });
         assert!(result.reaped && result.enforcement.resource_limits_enforced);
-        assert_eq!(result.enforcement.enforced_abi, 3);
+        assert_eq!(
+            result.enforcement.enforced_abi,
+            if result.enforcement.landlock_enabled { 3 } else { 0 }
+        );
         let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(value["clean"], true);
         assert_eq!(value["env_clean"], true);

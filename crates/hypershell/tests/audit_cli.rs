@@ -69,10 +69,10 @@ impl Fixture {
     }
 
     fn profile(&self, timeout: u64, max_output_bytes: u64, resources: bool) {
-        let lib64 = if cfg!(target_arch = "x86_64") {
-            ", \"/lib64\""
+        let libraries = if cfg!(target_arch = "x86_64") {
+            r#""/usr/bin", "/usr/lib64""#
         } else {
-            ""
+            r#""/usr/bin", "/usr/lib""#
         };
         fs::write(
             &self.profile,
@@ -84,7 +84,7 @@ supervisor_required = false
 [fs]
 backend = "scratch"
 tmp = "private"
-readonly = ["/usr", "/lib"{lib64}, "/bin", "/etc/ld.so.cache", "/dev/null", {:?}]
+readonly = [{libraries}, "/etc/ld.so.cache", "/dev/null", {:?}]
 writable = ["{{job_scratch}}"]
 [net]
 mode = "none"
