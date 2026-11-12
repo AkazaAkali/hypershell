@@ -136,6 +136,7 @@ impl PolicyCompiler {
                 profile_hash: String::new(),
                 requirements: CapabilityRequirements {
                     abi_required: 1,
+                    landlock: LandlockMode::Auto,
                     net_mode: NetMode::None,
                     supervisor_required: false,
                     degrade_allow: vec![],
@@ -336,6 +337,7 @@ fn apply(
     }
     #[cfg(target_os = "macos")]
     if doc.abi_required.is_some()
+        || doc.landlock.is_some()
         || doc
             .process
             .as_ref()
@@ -402,6 +404,15 @@ fn apply(
         }
         snapshot.requirements.abi_required = snapshot.requirements.abi_required.max(abi);
     }
+    if let Some(mode) = doc.landlock {
+        // A selected root profile may explicitly disable the optional layer.
+        // Inheritance and project/CLI overlays may only strengthen it; they
+        // must never silently erase a required or automatic protection.
+        if !root && landlock_rank(mode) < landlock_rank(snapshot.requirements.landlock) {
+            return Err(invalid("profile weakens landlock mode"));
+        }
+        snapshot.requirements.landlock = mode;
+    }
     if let Some(required) = doc.supervisor_required {
         if strict && snapshot.requirements.supervisor_required && !required {
             return Err(invalid("overlay disables supervisor_required"));
@@ -437,6 +448,14 @@ fn net_rank(mode: NetMode) -> u8 {
         NetMode::None => 0,
         NetMode::Restricted => 1,
         NetMode::Host => 2,
+    }
+}
+
+fn landlock_rank(mode: LandlockMode) -> u8 {
+    match mode {
+        LandlockMode::Off => 0,
+        LandlockMode::Auto => 1,
+        LandlockMode::Required => 2,
     }
 }
 

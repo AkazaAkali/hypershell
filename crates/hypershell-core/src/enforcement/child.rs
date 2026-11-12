@@ -22,6 +22,7 @@ pub(super) struct ChildView<'a> {
     pub argv: &'a [*const libc::c_char],
     pub envp: &'a [*const libc::c_char],
     pub keep_fds: &'a [RawFd],
+    pub namespace: Option<&'a super::namespace::NamespacePlan>,
     pub landlock_fd: Option<RawFd>,
     pub seccomp: &'a [libc::sock_filter],
     pub stdio: Option<[RawFd; 3]>,
@@ -37,12 +38,13 @@ pub(super) struct ChildView<'a> {
 // This array drives the actual child execution, so reordering enforcement
 // cannot diverge from the ordering assertion below. In particular Landlock
 // must run before a seccomp program can deny its installation syscalls.
-const SETUP_ORDER: [Stage; 13] = [
+const SETUP_ORDER: [Stage; 14] = [
     Stage::ParentDeathSignal,
     Stage::ParentCheck,
     Stage::ProcessGroup,
     Stage::Signals,
     Stage::Stdio,
+    Stage::Namespace,
     Stage::Chdir,
     Stage::NoNewPrivs,
     Stage::Landlock,
@@ -166,6 +168,37 @@ pub(super) unsafe fn run(
                         }
                     }
                 }
+                Stage::Namespace => {
+                    if !test_only_skip(view) {
+                        let namespace = match view.namespace {
+                            Some(namespace) => namespace,
+                            None => fail(fds.error_write, stage, libc::ENOSYS),
+                        };
+                        if let Err(error) = namespace.install() {
+                            fail(fds.error_write, stage, error);
+                        }
+                        // Namespace credential changes may clear PDEATHSIG.
+                        // Re-establish the thread-bound lifetime contract and
+                        // close the parent-exit race before the ready barrier.
+                        if libc::syscall(
+                            libc::SYS_prctl,
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL,
+                            0,
+                            0,
+                            0,
+                        ) < 0
+                        {
+                            fail(fds.error_write, stage, errno());
+                        }
+                        if libc::getppid() != parent_pid {
+                            fail(fds.error_write, stage, libc::ESRCH);
+                        }
+                        if libc::syscall(libc::SYS_tgkill, parent_pid, parent_tid, 0) < 0 {
+                            fail(fds.error_write, stage, errno());
+                        }
+                    }
+                }
                 Stage::Chdir => {
                     if libc::chdir(view.cwd.as_ptr()) < 0 {
                         fail(fds.error_write, stage, errno());
@@ -178,12 +211,10 @@ pub(super) unsafe fn run(
                 }
                 Stage::Landlock => {
                     if !test_only_skip(view) {
-                        let fd = match view.landlock_fd {
-                            Some(fd) => fd,
-                            None => fail(fds.error_write, stage, libc::ENOSYS),
-                        };
-                        if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) < 0 {
-                            fail(fds.error_write, stage, errno());
+                        if let Some(fd) = view.landlock_fd {
+                            if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0) < 0 {
+                                fail(fds.error_write, stage, errno());
+                            }
                         }
                     }
                 }
@@ -374,7 +405,7 @@ mod tests {
     fn execution_order_keeps_landlock_before_seccomp_and_go_before_exec() {
         assert_eq!(
             SETUP_ORDER.map(|stage| stage as u32),
-            [1, 2, 14, 13, 15, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 14, 13, 15, 16, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert_eq!(size_of::<ChildFailure>(), 8);
     }

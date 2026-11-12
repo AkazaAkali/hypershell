@@ -1,6 +1,6 @@
 use super::{cgroup::CgroupLease, terminal::TerminalLease, LaunchError, LaunchSpec, Stage};
 use crate::{
-    capabilities::{assess, CapabilityAssessment, ProbeReport, Readiness},
+    capabilities::{assess, CapabilityAssessment, LandlockMode, ProbeReport, Readiness},
     filesystem,
     policy::PolicySnapshot,
 };
@@ -74,6 +74,10 @@ pub struct LandlockRuleSpec {
 /// Actual restrict/filter installation errors are reported before exec.
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelEnforcementReport {
+    pub filesystem_isolation: &'static str,
+    pub landlock_mode: LandlockMode,
+    pub landlock_enabled: bool,
+    pub landlock_reason: Option<String>,
     pub observed_abi: u32,
     pub enforced_abi: u32,
     pub assessment: CapabilityAssessment,
@@ -95,6 +99,7 @@ pub struct LaunchPlan {
     pub(super) cgroup: Option<CgroupTarget>,
     pub(super) managed_cgroup: Option<CgroupLease>,
     pub(super) filesystem: Option<filesystem::PreparedFilesystem>,
+    pub(super) namespace: Option<super::namespace::NamespacePlan>,
     pub(super) terminal: Option<TerminalLease>,
     pub(super) stdin: Option<Vec<u8>>,
     landlock_rules: Vec<LandlockRuleSpec>,
@@ -172,6 +177,7 @@ impl LaunchPlan {
             cgroup: spec.cgroup,
             managed_cgroup: None,
             filesystem: None,
+            namespace: None,
             terminal: spec
                 .terminal
                 .map(|terminal| {
@@ -204,23 +210,42 @@ impl LaunchPlan {
             return Err(LaunchError::Unsupported("execution requires a fresh private cgroup; external targets cannot supply resource enforcement"));
         }
         validate_cgroup_grants(self.snapshot.fs().writable())?;
-        // Probe reports are serializable observations, not authority: query
-        // the running kernel again and never compile above its ABI or ABI3.
-        let actual = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                std::ptr::null::<u8>(),
-                0,
-                1,
-            )
-        };
-        if actual < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let observed = u32::try_from(actual).map_err(|_| invalid("invalid Landlock ABI"))?;
-        let abi = observed.min(probe.abi.unwrap_or(0)).min(3);
+        self.namespace = Some(super::namespace::NamespacePlan::prepare(
+            self.filesystem.as_ref().unwrap(),
+        )?);
+        let mode = self.snapshot.requirements().landlock;
         let mut effective_probe = probe.clone();
-        effective_probe.abi = Some(abi);
+        // Probe reports are observations, not installation authority. Optional
+        // Landlock is selected using a fresh, isolated restrict_self test. Once
+        // selected, every compile/install failure remains fatal. Off never
+        // queries or installs Landlock during plan compilation.
+        if mode != LandlockMode::Off {
+            let actual = crate::capabilities::kernel::probe()?;
+            effective_probe.abi = actual.abi;
+            effective_probe.landlock_ok = actual.landlock_ok;
+            effective_probe.nnp_ok = actual.nnp_ok;
+            effective_probe.seccomp_ok = actual.seccomp_ok;
+            effective_probe.issues.extend(actual.issues);
+        }
+        let observed = effective_probe.abi.unwrap_or(0);
+        let candidate_abi = observed.min(3);
+        let enable_landlock = mode != LandlockMode::Off
+            && effective_probe.landlock_ok
+            && candidate_abi >= self.snapshot.requirements().abi_required;
+        let abi = if enable_landlock { candidate_abi } else { 0 };
+        let landlock_reason = if mode == LandlockMode::Off {
+            Some("disabled by policy".to_owned())
+        } else if !enable_landlock {
+            Some(format!(
+                "Landlock unavailable or below requested ABI {}; observed ABI {:?}, implementation supports ABI <= 3",
+                self.snapshot.requirements().abi_required, effective_probe.abi
+            ))
+        } else {
+            None
+        };
+        // Assessment must describe the layer we can actually install, not
+        // newer features merely supported by the host kernel.
+        effective_probe.abi = (candidate_abi > 0).then_some(candidate_abi);
         // Check unrelated requirements before creating any cgroup resources.
         effective_probe.cgroup_writable = true;
         let prerequisites = assess(&effective_probe, self.snapshot.requirements());
@@ -252,9 +277,21 @@ impl LaunchPlan {
                 *reason = format!("no current-user cgroup delegation; requested memory={:?}, pids={:?} hard limits are not enforced", limits.max_memory(), limits.max_processes());
             }
         }
-        let ruleset = super::landlock::compile(self.filesystem.as_ref().unwrap(), abi)?;
-        let program = super::seccomp::compile(&self.snapshot, abi, self.terminal.is_some())?;
+        let ruleset = if enable_landlock {
+            Some(super::landlock::compile(
+                self.namespace.as_ref().unwrap(),
+                abi,
+            )?)
+        } else {
+            None
+        };
+        // Namespace read-only mounts enforce truncation in every mode.
+        let program = super::seccomp::compile(&self.snapshot, false, self.terminal.is_some())?;
         self.enforcement_report = Some(KernelEnforcementReport {
+            filesystem_isolation: "namespace",
+            landlock_mode: mode,
+            landlock_enabled: enable_landlock,
+            landlock_reason,
             observed_abi: observed,
             enforced_abi: abi,
             assessment,
@@ -262,7 +299,7 @@ impl LaunchPlan {
             seccomp_instructions: program.len(),
             resource_limits_enforced: self.managed_cgroup.is_some(),
         });
-        self.landlock_fd = Some(ruleset);
+        self.landlock_fd = ruleset;
         self.seccomp = program;
         self.enforcement_ready = true;
         #[cfg(test)]

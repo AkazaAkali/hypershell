@@ -307,6 +307,7 @@ fn write_json_field(
 
 pub fn write_probe(output: &mut impl Write, report: &ProbeReport) -> io::Result<()> {
     writeln!(output, "abi: {:?}", report.abi)?;
+    writeln!(output, "namespace_ok: {}", report.namespace_ok)?;
     writeln!(output, "landlock_ok: {}", report.landlock_ok)?;
     writeln!(output, "nnp_ok: {}", report.nnp_ok)?;
     writeln!(output, "seccomp_ok: {}", report.seccomp_ok)?;

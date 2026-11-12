@@ -200,7 +200,7 @@ fn explicit_no_cgroup_degradation_emits_jsonl_audit_when_used() {
         assert_eq!(assessment["status"], "FailClosed");
         assert_no_degradation_audit(&result);
         eprintln!(
-            "SKIP: Degraded success needs working mandatory Landlock/NNP/seccomp capabilities"
+            "SKIP: Degraded success needs working mandatory namespace/NNP/seccomp capabilities"
         );
         return;
     }
@@ -240,7 +240,7 @@ fn explicit_no_cgroup_degradation_emits_jsonl_audit_when_used() {
 }
 
 fn supports_mandatory_kernel(report: &Value) -> bool {
-    ["landlock_ok", "nnp_ok", "seccomp_ok"]
+    ["namespace_ok", "nnp_ok", "seccomp_ok"]
         .iter()
         .all(|field| report["probe"][field] == true)
 }

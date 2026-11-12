@@ -3,7 +3,7 @@
 //! Paths and inheritance are resolved before launch. Snapshots deliberately do
 //! not implement `Deserialize`: untrusted JSON must never bypass compilation.
 
-use crate::capabilities::{CapabilityRequirements, Degrade, NetMode};
+use crate::capabilities::{CapabilityRequirements, Degrade, LandlockMode, NetMode};
 use serde::Serialize;
 use std::{collections::BTreeMap, error::Error, fmt, io, path::PathBuf};
 

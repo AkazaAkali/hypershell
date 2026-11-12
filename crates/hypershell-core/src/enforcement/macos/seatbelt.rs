@@ -303,6 +303,7 @@ mod tests {
         // is not evidence of kernel confinement; native tests install Seatbelt.
         let probe = ProbeReport {
             abi: None,
+            namespace_ok: false,
             landlock_ok: false,
             nnp_ok: false,
             seccomp_ok: false,

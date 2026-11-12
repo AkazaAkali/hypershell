@@ -35,7 +35,7 @@ fn observed_kernel() -> &'static ProbeReport {
 
 fn delegated_kernel() -> Option<&'static ProbeReport> {
     let report = observed_kernel();
-    if report.landlock_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
+    if report.namespace_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
         return Some(report);
     }
     let reason =
@@ -306,7 +306,7 @@ fn cgroup_kill_removes_a_descendant_after_the_main_payload_exits() {
 #[test]
 fn a_serialized_cgroup_claim_cannot_replace_a_real_delegation() {
     let probe = observed_kernel();
-    if probe.cgroup_writable || !probe.landlock_ok || !probe.nnp_ok || !probe.seccomp_ok {
+    if probe.cgroup_writable || !probe.namespace_ok || !probe.nnp_ok || !probe.seccomp_ok {
         eprintln!("SKIP reason=missing-delegation regression requires confinement kernel without delegation");
         return;
     }
@@ -333,7 +333,7 @@ fn a_serialized_cgroup_claim_cannot_replace_a_real_delegation() {
 #[test]
 fn explicit_no_cgroup_degradation_is_recorded_when_delegation_is_missing() {
     let probe = observed_kernel();
-    if probe.cgroup_writable || !probe.landlock_ok || !probe.nnp_ok || !probe.seccomp_ok {
+    if probe.cgroup_writable || !probe.namespace_ok || !probe.nnp_ok || !probe.seccomp_ok {
         eprintln!(
             "SKIP reason=no_cgroup regression requires confinement kernel without delegation"
         );

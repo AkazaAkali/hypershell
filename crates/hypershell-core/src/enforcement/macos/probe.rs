@@ -130,6 +130,7 @@ pub fn probe() -> io::Result<ProbeReport> {
     }
     Ok(ProbeReport {
         abi: None,
+        namespace_ok: false,
         landlock_ok: false,
         nnp_ok: false,
         seccomp_ok: false,

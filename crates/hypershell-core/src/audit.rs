@@ -299,6 +299,7 @@ mod tests {
     fn probe() -> ProbeReport {
         ProbeReport {
             abi: Some(3),
+            namespace_ok: true,
             landlock_ok: true,
             nnp_ok: true,
             seccomp_ok: true,
@@ -525,6 +526,7 @@ allow = ["no_cgroup"]
             &report,
             &CapabilityRequirements {
                 abi_required: 3,
+                landlock: crate::capabilities::LandlockMode::Auto,
                 net_mode: NetMode::None,
                 supervisor_required: false,
                 degrade_allow: vec![Degrade::NoCgroup],

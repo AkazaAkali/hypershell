@@ -9,7 +9,7 @@
 - **两套入口，一个内核**：`hypershell run`（Agent Guard）与 Python SDK（Exec Sandbox）都调用同一份 Rust Runtime。
 - **两个 crate**：`hypershell-core` 是机制库（策略编译、能力探测、强制执行、执行生命周期）；`hypershell` 是 CLI / 控制面二进制。
 - **两种执行后端**：`ExecBackend`（`clone3 + execve`，一次性进程）与 `ZygoteBackend`（Linux Python 模板池，用于 `Executor`）。
-- **三原语硬边界**：Linux 下（主要面向 ARM64）Landlock + seccomp + cgroup v2；macOS 走原生 Seatbelt。
+- **Linux 基础边界**：user/mount namespace + seccomp + cgroup v2，按模式叠加 Landlock；macOS 走原生 Seatbelt。
 - **一条 IPC**：SDK 通过私有 `proto=2` 长度前缀 JSON stdio 调用 `hypershell serve --stdio`。
 
 ## 2. 分层架构
@@ -30,26 +30,26 @@ flowchart TB
     end
 
     subgraph Core["crate hypershell-core — 机制库（不依赖 CLI / Python）"]
-        Pol["policy + capabilities<br/>PolicyCompiler（TOML 单调合并）→ PolicySnapshot<br/>Capability Probe → Assessment（fail-closed · ABI 补偿 / degrade）"]
+        Pol["policy + capabilities<br/>PolicyCompiler（TOML 单调合并）→ PolicySnapshot<br/>Capability Probe → Assessment（fail-closed · namespace 必需 / Landlock 模式 / degrade）"]
         Exe["execution<br/>Runtime · ExecBackend<br/>Launcher 线程（唯一 fork 点）· Pools · Job 注册表"]
-        Enf["enforcement<br/>plan（LaunchPlan）· launcher · child<br/>landlock · seccomp · cgroup · capture · terminal · reaper"]
+        Enf["enforcement<br/>plan（LaunchPlan）· launcher · child<br/>namespace · landlock · seccomp · cgroup · capture · terminal · reaper"]
         Xcut["跨切面<br/>filesystem（plain / scratch / workspace）· network · unix<br/>protocol（IPC schema）· control（Controller）"]
     end
 
     subgraph Backends["执行后端 ExecutionBackend"]
         EB["ExecBackend<br/>clone3(INTO_CGROUP · PIDFD) + execve（一次性子进程）<br/>用于 Agent Guard 与 Sandbox.run"]
-        ZB["ZygoteBackend（Linux）<br/>python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + Landlock / seccomp 收窄<br/>用于 Executor.run(code / path / call)"]
+        ZB["ZygoteBackend（Linux）<br/>python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + namespace / 可选 Landlock / seccomp 收窄<br/>用于 Executor.run(code / path / call)"]
     end
 
     subgraph KernelEnf["内核强制层（Linux；macOS 走 Seatbelt）"]
-        LL["Landlock 路径域<br/>默认 ABI3 上限"]
+        LL["Namespace 文件视图<br/>Landlock 可选增强（最高 ABI3）"]
         SC["seccomp BPF<br/>默认 deny 列表"]
         CG["cgroup v2<br/>memory.max / pids.max"]
         Mac["macOS 26 arm64：Seatbelt<br/>进程组清理，无 cgroup / PTY"]
     end
 
     subgraph Kernel["OS 内核 / 宿主"]
-        K["Linux Kernel（Landlock · seccomp · cgroup v2 · namespaces 可选）<br/>macOS XNU（Seatbelt）"]
+        K["Linux Kernel（namespaces 必需 · Landlock 可选 · seccomp · cgroup v2）<br/>macOS XNU（Seatbelt）"]
     end
 
     CLI --> Cmd
@@ -90,7 +90,7 @@ flowchart LR
     subgraph CoreCrate["crates/hypershell-core（库）"]
         MPolicy["policy（compiler / source）"]
         MCaps["capabilities（probe / assessment / kernel / cgroup）"]
-        MEnf["enforcement（plan · launcher · child · landlock · seccomp · cgroup · capture · control · terminal · reaper · zygote · macos）"]
+        MEnf["enforcement（plan · launcher · child · namespace · landlock · seccomp · cgroup · capture · control · terminal · reaper · zygote · macos）"]
         MExec["execution（mod · zygote · zygote_backend · zygote_transport · python）"]
         MFs["filesystem（scratch）"]
         MNet["network"]
@@ -147,7 +147,7 @@ sequenceDiagram
     RT->>LT: prepare + execute
     LT->>K: clone3(INTO_CGROUP · PIDFD)
     K-->>LT: 子进程
-    LT->>K: PDEATHSIG · NO_NEW_PRIVS · Landlock · seccomp
+    LT->>K: PDEATHSIG · namespace · NO_NEW_PRIVS · 可选 Landlock · seccomp
     LT->>K: cgroup attach → go → execve(resolved)
     K-->>RT: waitid + 回收（cgroup.kill / subreaper / /proc 扫描）
     RT-->>CLI: JobResult（reason / exit_code / stdout / cleanup）
@@ -168,7 +168,7 @@ sequenceDiagram
     RT->>Tpl: 请求 fork spare
     Tpl->>Clone: os.fork
     RT->>Clone: SCM_RIGHTS（ruleset fd + sealed BPF + payload）
-    Clone->>Clone: Landlock / seccomp 收窄 → 执行 → JSON stdout
+    Clone->>Clone: namespace / 可选 Landlock / seccomp 收窄 → 执行 → JSON stdout
     Clone-->>RT: 结果
     RT-->>SDK: JobResult（JSON only，无 pickle）
 ```
@@ -178,8 +178,8 @@ sequenceDiagram
 | crate / 包 | 模块 | 职责 |
 |---|---|---|
 | `hypershell-core` | `policy` | TOML 策略编译、单调合并、不可变 `PolicySnapshot`（generation / hash）|
-| | `capabilities` | 能力探测（Landlock / seccomp / cgroup / WSL2 / ptrace）与 fail-closed 评估、ABI 补偿 |
-| | `enforcement` | `LaunchPlan` 编译、Launcher 线程、Landlock / seccomp / cgroup、终端、回收（Linux）；Seatbelt（macOS）|
+| | `capabilities` | 能力探测（namespace / Landlock / seccomp / cgroup / WSL2 / ptrace）与 fail-closed 评估、增强模式 |
+| | `enforcement` | `LaunchPlan` 编译、Launcher 线程、namespace / 可选 Landlock / seccomp / cgroup、终端、回收（Linux）；Seatbelt（macOS）|
 | | `execution` | `Runtime` / `ExecBackend` 生命周期、Job 注册表、Zygote 池与传输 |
 | | `filesystem` / `network` | scratch 工作区后端；网络 / Unix socket 模式 |
 | | `protocol` / `control` / `audit` | `proto=2` 帧编解码；控制面 Controller；结构化审计事件 |
@@ -194,5 +194,5 @@ sequenceDiagram
 
 - **信任计算基（TCB）**：内核 + `hypershell` 二进制 + 用户显式选定的 profile。项目内 `hypershell.toml`、Agent 代码、生成代码、Python SDK 均不在 TCB。
 - **fail-closed**：探测不到能力则拒绝启动，除非 profile 显式 `[degrade]`；SDK 参数只能收紧策略。
-- **平台差异**：macOS Seatbelt 仅做进程组清理，无 Executor / 进程池、无 PTY、无 memory / pids 硬限制；Linux 才有完整 Landlock / seccomp / cgroup 与 Zygote 池。
+- **平台差异**：macOS Seatbelt 仅做进程组清理，无 Executor / 进程池、无 PTY、无 memory / pids 硬限制；Linux 才有完整 namespace / 可选 Landlock / seccomp / cgroup 与 Zygote 池。
 - **未实现项**：独立 socket 服务与 `ps/inspect/kill` 已移除；流式输出、session / workspace commit、受限出网尚未实现。

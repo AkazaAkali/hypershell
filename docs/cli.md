@@ -51,16 +51,16 @@ hypershell profile show python-code   # 仅 Linux
 hypershell profile validate python-code --json   # 仅 Linux
 ```
 
-`--probe-only` 保留纯探测语义：完成即 0，不判断策略可执行性。`profile validate` 只编译逻辑快照，不要求 Landlock/cgroup，不创建执行资源。
+`--probe-only` 保留纯探测语义：完成即 0，不判断策略可执行性。`profile validate` 只编译逻辑快照，不要求 namespace/Landlock/cgroup，不创建执行资源。
 
-profile `check` 先探测和编译，再经 Runtime 准备实际 Landlock ruleset、seccomp BPF、cgroup 限额、scratch/private tmp。`/bin/true` 仅作为诊断计划的参数，绝不执行。准备成功后显式 discard 并 shutdown；不会给 CLI 安装限制。检查会临时创建并释放受管目录/叶子，选定路径必须满足真实执行前提。它不验证某个未来载荷的兼容性，也不保证未来启动时能力不变。
+profile `check` 先探测和编译，再经 Runtime 准备 namespace 计划、按模式选择的 Landlock ruleset、seccomp BPF、cgroup 限额、scratch/private tmp。`/bin/true` 仅作为诊断计划的参数，绝不执行。准备成功后显式 discard 并 shutdown；不会给 CLI 安装限制。能力探测在独立子进程中实际安装基础机制；检查会临时创建并释放受管目录/叶子，选定路径必须满足真实执行前提。它不验证某个未来载荷的兼容性，也不保证未来启动时能力不变。
 
 JSON 保留 `scope="policy_check"`、`policy_compiled=true` 和逻辑快照的 `enforcement="pending"`，增加：
 
 | 字段 | 含义 |
 |---|---|
 | `execution_policy_compiled` | 已获得实际计划的内核编译报告；准备失败为 false |
-| `execution_enforcement` | 独立的 `KernelEnforcementReport`，包括实际 ABI3 上限与补偿；未成功为 null |
+| `execution_enforcement` | 独立的 `KernelEnforcementReport`，包括 filesystem_isolation、Landlock 模式/实际启用状态/原因和实际 ABI3 上限；未成功为 null |
 | `enforcement_installed` / `workload_executed` | 均为 false |
 | `preparation_error` | 准备或释放失败的 stage/error/exit_code；无错误为 null |
 | `assessment` | 实际准备结果的判定；清理失败也为 FailClosed |

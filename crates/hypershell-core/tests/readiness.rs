@@ -5,12 +5,13 @@
 
 use hypershell_core::capabilities::{
     assess, AuditEvent, CapabilityAssessment, CapabilityRequirements, Compensation, Degrade,
-    NetMode, ProbeIssue, ProbeReport, Readiness, ResidualRisk,
+    LandlockMode, NetMode, ProbeIssue, ProbeReport, Readiness, ResidualRisk,
 };
 
 fn available(abi: u32) -> ProbeReport {
     ProbeReport {
         abi: Some(abi),
+        namespace_ok: true,
         landlock_ok: true,
         nnp_ok: true,
         seccomp_ok: true,
@@ -27,6 +28,7 @@ fn available(abi: u32) -> ProbeReport {
 fn requirements() -> CapabilityRequirements {
     CapabilityRequirements {
         abi_required: 3,
+        landlock: LandlockMode::Required,
         net_mode: NetMode::None,
         supervisor_required: false,
         degrade_allow: Vec::new(),
@@ -57,16 +59,9 @@ fn abi_compensation_and_residual_risk_table() {
 
             let mut compensations = Vec::new();
             let mut risks = Vec::new();
-            if abi < 3 {
-                compensations.push(Compensation::SeccompDenyTruncate);
-            }
-            if abi < 6 {
-                compensations.push(Compensation::SeccompSignalGuards);
-                risks.push(ResidualRisk::SiblingSignals);
-            }
-            if abi < 7 {
-                risks.push(ResidualRisk::NoLandlockAudit);
-            }
+            compensations.push(Compensation::SeccompSignalGuards);
+            risks.push(ResidualRisk::SiblingSignals);
+            risks.push(ResidualRisk::NoLandlockAudit);
             if !supervisor {
                 compensations.push(Compensation::KernelOnly);
             }
@@ -92,6 +87,7 @@ fn network_listener_and_cgroup_matrix() {
                             report.cgroup_writable = cgroup;
                             let request = CapabilityRequirements {
                                 abi_required: 1,
+                                landlock: LandlockMode::Required,
                                 net_mode: network,
                                 supervisor_required: supervisor,
                                 degrade_allow: if allow_no_cgroup {
@@ -101,7 +97,7 @@ fn network_listener_and_cgroup_matrix() {
                                 },
                             };
                             let result = assess(&report, &request);
-                            let hard_failure = (network == NetMode::Restricted && abi < 4)
+                            let hard_failure = network == NetMode::Restricted
                                 || (supervisor && !listener)
                                 || (!cgroup && !allow_no_cgroup);
                             let expected = if hard_failure {
@@ -140,12 +136,20 @@ fn network_listener_and_cgroup_matrix() {
 
 #[test]
 fn hard_requirements_cannot_be_degraded() {
-    for failure in ["abi_unknown", "abi_zero", "landlock", "nnp", "seccomp"] {
+    for failure in [
+        "abi_unknown",
+        "abi_zero",
+        "landlock",
+        "namespace",
+        "nnp",
+        "seccomp",
+    ] {
         let mut report = available(7);
         match failure {
             "abi_unknown" => report.abi = None,
             "abi_zero" => report.abi = Some(0),
             "landlock" => report.landlock_ok = false,
+            "namespace" => report.namespace_ok = false,
             "nnp" => report.nnp_ok = false,
             "seccomp" => report.seccomp_ok = false,
             _ => unreachable!(),
@@ -165,15 +169,16 @@ fn hard_requirements_cannot_be_degraded() {
 }
 
 #[test]
-fn required_abi_is_a_minimum_including_future_abis() {
+fn required_abi_is_bounded_by_both_kernel_and_implemented_rules() {
     for (actual, required, expected) in [
         (1, 1, Readiness::Ready),
         (2, 3, Readiness::FailClosed),
         (3, 3, Readiness::Ready),
         (7, 0, Readiness::FailClosed),
         (7, 8, Readiness::FailClosed),
-        (8, 8, Readiness::Ready),
-        (99, 8, Readiness::Ready),
+        (8, 8, Readiness::FailClosed),
+        (99, 8, Readiness::FailClosed),
+        (99, 3, Readiness::Ready),
         (8, 99, Readiness::FailClosed),
     ] {
         let request = CapabilityRequirements {
@@ -184,6 +189,26 @@ fn required_abi_is_a_minimum_including_future_abis() {
         assert_eq!(result.status, expected, "ABI {actual}, required {required}");
         assert_eq!(result.blockers.is_empty(), expected == Readiness::Ready);
     }
+}
+
+#[test]
+fn auto_skips_unimplemented_landlock_rules_without_weakening_namespace_baseline() {
+    let request = CapabilityRequirements {
+        abi_required: 8,
+        landlock: LandlockMode::Auto,
+        ..requirements()
+    };
+    let result = assess(&available(99), &request);
+    assert_eq!(result.status, Readiness::Ready);
+    assert!(result
+        .residual_risks
+        .contains(&ResidualRisk::LandlockUnavailable));
+    assert!(!result
+        .required_compensations
+        .contains(&Compensation::SeccompDenyTruncate));
+    let mut report = available(99);
+    report.namespace_ok = false;
+    assert_eq!(assess(&report, &request).status, Readiness::FailClosed);
 }
 
 #[test]
@@ -320,7 +345,7 @@ fn assessment_serialization_preserves_decisions_compensations_and_audit() {
     ] {
         assert!(json.get(field).is_some(), "missing field {field}");
     }
-    assert_eq!(json["required_compensations"].as_array().unwrap().len(), 3);
+    assert_eq!(json["required_compensations"].as_array().unwrap().len(), 2);
     assert_eq!(json["residual_risks"].as_array().unwrap().len(), 4);
     assert_eq!(json["audit_events"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -375,6 +400,7 @@ fn requirements_deserialization_rejects_missing_unknown_and_invalid_fields() {
     for (field, invalid) in [
         ("abi_required", serde_json::json!(-1)),
         ("abi_required", serde_json::json!(u64::MAX)),
+        ("landlock", serde_json::json!("best_effort")),
         ("net_mode", serde_json::json!("unrestricted")),
         ("supervisor_required", serde_json::json!(null)),
         ("degrade_allow", serde_json::json!(["no_landlock"])),
@@ -387,4 +413,88 @@ fn requirements_deserialization_rejects_missing_unknown_and_invalid_fields() {
             "invalid requirement {field} must be rejected"
         );
     }
+}
+
+#[test]
+fn auto_and_off_do_not_require_landlock_or_legacy_truncation_compensation() {
+    for mode in [LandlockMode::Auto, LandlockMode::Off] {
+        for abi in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for usable in [false, true] {
+                let mut report = available(3);
+                report.abi = abi;
+                report.landlock_ok = usable;
+                let original = report.clone();
+                let request = CapabilityRequirements {
+                    landlock: mode,
+                    ..requirements()
+                };
+                let result = assess(&report, &request);
+                assert_eq!(result.status, Readiness::Ready, "{request:?}: {report:?}");
+                assert_eq!(
+                    report, original,
+                    "assessment must not fabricate probe evidence"
+                );
+                assert!(!result
+                    .required_compensations
+                    .contains(&Compensation::SeccompDenyTruncate));
+                assert_eq!(
+                    result
+                        .residual_risks
+                        .contains(&ResidualRisk::LandlockUnavailable),
+                    mode == LandlockMode::Auto && !(usable && abi.is_some_and(|abi| abi >= 3)),
+                );
+                assert_eq!(
+                    result
+                        .residual_risks
+                        .contains(&ResidualRisk::LandlockDisabled),
+                    mode == LandlockMode::Off,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn namespace_failure_is_fatal_even_with_landlock_and_resource_degradation() {
+    let mut report = available(7);
+    report.namespace_ok = false;
+    report.cgroup_writable = false;
+    for mode in [
+        LandlockMode::Auto,
+        LandlockMode::Required,
+        LandlockMode::Off,
+    ] {
+        let request = CapabilityRequirements {
+            landlock: mode,
+            degrade_allow: vec![Degrade::NoCgroup],
+            ..requirements()
+        };
+        let result = assess(&report, &request);
+        assert_eq!(result.status, Readiness::FailClosed);
+        assert!(result
+            .blockers
+            .iter()
+            .any(|issue| issue.stage == "namespace"));
+        assert!(result.degradations.is_empty());
+    }
+}
+
+#[test]
+fn omitted_landlock_mode_defaults_to_auto_but_omitted_namespace_evidence_is_false() {
+    let mut request = serde_json::to_value(requirements()).unwrap();
+    request.as_object_mut().unwrap().remove("landlock");
+    assert_eq!(
+        serde_json::from_value::<CapabilityRequirements>(request)
+            .unwrap()
+            .landlock,
+        LandlockMode::Auto,
+    );
+    let mut report = serde_json::to_value(available(3)).unwrap();
+    report.as_object_mut().unwrap().remove("namespace_ok");
+    let report = serde_json::from_value::<ProbeReport>(report).unwrap();
+    assert!(!report.namespace_ok);
+    assert_eq!(
+        assess(&report, &requirements()).status,
+        Readiness::FailClosed
+    );
 }

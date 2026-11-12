@@ -47,11 +47,13 @@ del _FDS_BEFORE_CTYPES
 
 
 SCHEMA = 1
+CONFINEMENT_SCHEMA = 2
 MAX_LINE = 4096
 PR_SET_PDEATHSIG = 1
 MAX_SPARES = 32
 MAX_BPF_INSTRUCTIONS = 4096
 MAX_JOB_BYTES = 65536
+MAX_CONFINEMENT_FDS = 253  # Linux SCM_MAX_FD, including job configuration and stdio.
 _SPARES = set()
 # Keep the inherited wrappers alive: replacing them after dup2 must not let an
 # old wrapper's destructor close the new job's standard descriptor.
@@ -75,6 +77,21 @@ _CONFINEMENT_SYSCALLS = {
     "x86_64": (446, 112, 62),
     "aarch64": (446, 157, 129),
 }
+_NAMESPACE_SYSCALLS = {
+    # pivot_root and capset differ; the new mount API numbers are shared.
+    "x86_64": (155, 126),
+    "aarch64": (41, 91),
+}
+_UNSHARE = _LIBC.unshare
+_UNSHARE.argtypes = [ctypes.c_int]
+_UNSHARE.restype = ctypes.c_int
+_MOUNT = _LIBC.mount
+_MOUNT.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                   ctypes.c_ulong, ctypes.c_void_p]
+_MOUNT.restype = ctypes.c_int
+_UMOUNT = _LIBC.umount2
+_UMOUNT.argtypes = [ctypes.c_char_p, ctypes.c_int]
+_UMOUNT.restype = ctypes.c_int
 _FORK_FLAGS = {"before": False, "parent": False, "child": False}
 
 
@@ -86,6 +103,25 @@ class _SockFilter(ctypes.Structure):
 class _SockFprog(ctypes.Structure):
     _fields_ = [("length", ctypes.c_ushort),
                 ("filter", ctypes.POINTER(_SockFilter))]
+
+
+class _MountAttr(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64),
+                ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64)]
+
+
+class _OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64),
+                ("resolve", ctypes.c_uint64)]
+
+
+class _CapHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int32)]
+
+
+class _CapData(ctypes.Structure):
+    _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                ("inheritable", ctypes.c_uint32)]
 
 
 class TemplateError(Exception):
@@ -102,7 +138,9 @@ def _confinement_syscalls():
             or ctypes.sizeof(ctypes.c_long) != 8 or ctypes.sizeof(ctypes.c_ulong) != 8
             or ctypes.sizeof(ctypes.c_int) != 4 or ctypes.sizeof(ctypes.c_uint) != 4
             or ctypes.sizeof(_SockFilter) != 8 or _SockFilter.k.offset != 4
-            or ctypes.sizeof(_SockFprog) != 16 or _SockFprog.filter.offset != 8):
+            or ctypes.sizeof(_SockFprog) != 16 or _SockFprog.filter.offset != 8
+            or ctypes.sizeof(_MountAttr) != 32 or ctypes.sizeof(_OpenHow) != 24
+            or ctypes.sizeof(_CapHeader) != 8 or ctypes.sizeof(_CapData) != 12):
         raise TemplateError("unsupported_abi")
     return numbers
 
@@ -330,7 +368,7 @@ def _receive_confinement(channel):
     descriptors = []
     try:
         packet, controls, flags, _ = channel.recvmsg(
-            MAX_LINE + 1, socket.CMSG_SPACE(6 * array.array("i").itemsize),
+            MAX_LINE + 1, socket.CMSG_SPACE(MAX_CONFINEMENT_FDS * array.array("i").itemsize),
             socket.MSG_CMSG_CLOEXEC,
         )
         invalid_control = False
@@ -352,16 +390,30 @@ def _receive_confinement(channel):
         except (ValueError, UnicodeError, RecursionError) as error:
             raise TemplateError("invalid_confinement_json") from error
         if (type(command) is not dict
-                or set(command) != {"schema", "op", "id", "seccomp_instructions"}
-                or type(command["schema"]) is not int or command["schema"] != SCHEMA
+                or set(command) != {"schema", "op", "id", "seccomp_instructions",
+                                    "landlock", "namespace_fds"}
+                or type(command["schema"]) is not int or command["schema"] != CONFINEMENT_SCHEMA
                 or command["op"] not in {"confine_probe", "run"}
                 or type(command["id"]) is not int or not 0 <= command["id"] < 2**64
                 or type(command["seccomp_instructions"]) is not int
-                or not 1 <= command["seccomp_instructions"] <= MAX_BPF_INSTRUCTIONS):
+                or not 1 <= command["seccomp_instructions"] <= MAX_BPF_INSTRUCTIONS
+                or type(command["landlock"]) is not bool
+                or type(command["namespace_fds"]) is not int
+                or not 1 <= command["namespace_fds"] <= MAX_CONFINEMENT_FDS - 7):
             raise TemplateError("invalid_confinement_command")
-        expected_fds = 6 if command["op"] == "run" else 2
+        # Fixed prefix: sealed namespace plan, sealed BPF, optional ruleset,
+        # then the namespace plan's pinned source descriptors. A run appends
+        # sealed job configuration and stdin/stdout/stderr.
+        prefix = 2 + int(command["landlock"]) + command["namespace_fds"]
+        expected_fds = prefix + (4 if command["op"] == "run" else 0)
         if len(descriptors) != expected_fds:
             raise TemplateError("invalid_confinement_packet")
+        # SCM_RIGHTS can fill 0/1/2, which the waiting spare closed. Normalize
+        # every capability before any installation or stdio duplication.
+        for index, descriptor in enumerate(descriptors):
+            if descriptor < 3:
+                descriptors[index] = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, 3)
+                os.close(descriptor)
         bpf_fd = descriptors[1]
         required_seals = (fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW
                           | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
@@ -373,14 +425,11 @@ def _receive_confinement(channel):
         program = os.pread(bpf_fd, expected_size + 1, 0)
         if len(program) != expected_size:
             raise TemplateError("invalid_bpf_size")
+        command["namespace"] = _read_namespace(descriptors[0], required_seals,
+                                                command["namespace_fds"])
+        command["prefix_fds"] = prefix
         if command["op"] == "run":
-            command["payload"] = _read_job(descriptors[2], required_seals)
-            # SCM_RIGHTS can fill 0/1/2, which the waiting spare closed. Move
-            # every received descriptor above stdio before any dup2 operation.
-            for index, descriptor in enumerate(descriptors):
-                if descriptor < 3:
-                    descriptors[index] = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, 3)
-                    os.close(descriptor)
+            command["payload"] = _read_job(descriptors[prefix], required_seals)
         return command, program, descriptors
     except BaseException:
         for descriptor in descriptors:
@@ -399,6 +448,200 @@ def _valid_text(value, *, nul=False):
         value.encode("utf-8")
     except UnicodeError:
         return False
+    return True
+
+
+def _namespace_path(value):
+    return (_valid_text(value) and value.startswith("/") and value != "/"
+            and len(value.encode("utf-8")) < 4096
+            and all(part not in ("", ".", "..") for part in value[1:].split("/")))
+
+
+def _read_namespace(descriptor, required_seals, fd_count):
+    if fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) & required_seals != required_seals:
+        raise TemplateError("unsealed_namespace")
+    size = os.fstat(descriptor).st_size
+    if not 0 < size <= MAX_JOB_BYTES:
+        raise TemplateError("invalid_namespace_size")
+    data = os.pread(descriptor, size + 1, 0)
+    if len(data) != size:
+        raise TemplateError("invalid_namespace_size")
+    try:
+        plan = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_json_constant)
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise TemplateError("invalid_namespace_json") from error
+    if (type(plan) is not dict
+            or set(plan) != {"schema", "uid", "gid", "mounts", "aliases"}
+            or type(plan["schema"]) is not int or plan["schema"] != 1
+            or any(type(plan[key]) is not int or not 0 <= plan[key] < 2**32 - 1
+                   for key in ("uid", "gid"))
+            or type(plan["mounts"]) is not list or len(plan["mounts"]) + 1 != fd_count
+            or type(plan["aliases"]) is not list or len(plan["aliases"]) > 4):
+        raise TemplateError("invalid_namespace")
+    paths = set()
+    previous_depth = 0
+    for mount in plan["mounts"]:
+        if (type(mount) is not dict
+                or set(mount) != {"path", "writable", "directory", "device"}
+                or not _namespace_path(mount["path"])
+                or any(type(mount[key]) is not bool for key in ("writable", "directory", "device"))
+                or mount["path"] in paths
+                or mount["path"].count("/") < previous_depth
+                or (mount["device"] and (mount["directory"]
+                    or mount["path"] not in ("/dev/null", "/dev/tty")))):
+            raise TemplateError("invalid_namespace_mount")
+        paths.add(mount["path"])
+        previous_depth = mount["path"].count("/")
+    aliases = set()
+    for alias in plan["aliases"]:
+        if (type(alias) is not dict or set(alias) != {"path", "target"}
+                or alias["path"] not in ("/bin", "/sbin", "/lib", "/lib64")
+                or alias["path"] in paths or alias["path"] in aliases
+                or not _namespace_path(alias["target"])):
+            raise TemplateError("invalid_namespace_alias")
+        aliases.add(alias["path"])
+    return plan
+
+
+def _namespace_syscall(number, *arguments):
+    result = _SYSCALL(ctypes.c_long(number), *arguments)
+    if result < 0:
+        raise TemplateError("namespace_setup_failed")
+    return result
+
+
+def _write_id_map(path, value):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if os.write(descriptor, value) != len(value):
+            raise TemplateError("namespace_id_map_failed")
+    finally:
+        os.close(descriptor)
+
+
+def _namespace_target(root, path):
+    # RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS: a concurrent replacement
+    # within an ancestor grant cannot redirect a nested mount destination.
+    how = _OpenHow(os.O_PATH | os.O_CLOEXEC, 0, 0x08 | 0x04 | 0x02)
+    return _namespace_syscall(437, ctypes.c_int(root),
+        ctypes.c_char_p(path[1:].encode("utf-8")), ctypes.byref(how),
+        ctypes.c_size_t(ctypes.sizeof(how)))
+
+
+def _namespace_attributes(descriptor, attributes):
+    value = _MountAttr(attributes, 0, 0, 0)
+    _namespace_syscall(442, ctypes.c_int(descriptor), ctypes.c_char_p(b""),
+                       ctypes.c_uint(0x1000), ctypes.byref(value),
+                       ctypes.c_size_t(ctypes.sizeof(value)))
+
+
+def _namespace_move(source, target):
+    _namespace_syscall(429, ctypes.c_int(source), ctypes.c_char_p(b""),
+                       ctypes.c_int(target), ctypes.c_char_p(b""),
+                       ctypes.c_uint(0x04 | 0x40))
+
+
+def _install_namespace(plan, descriptors):
+    """Install the same mandatory mount view as the native exec child.
+
+    The template is single-threaded, so Python may allocate during this trusted
+    setup phase. Every error exits this disposable spare before any user code.
+    """
+    if (len(descriptors) != len(plan["mounts"]) + 1
+            or plan["uid"] != os.getuid() or plan["gid"] != os.getgid()):
+        raise TemplateError("invalid_namespace_identity")
+    staging = os.fstat(descriptors[0])
+    if (not stat.S_ISDIR(staging.st_mode) or staging.st_uid != os.geteuid()
+            or stat.S_IMODE(staging.st_mode) != 0o700
+            or not fcntl.fcntl(descriptors[0], fcntl.F_GETFL) & os.O_PATH):
+        raise TemplateError("invalid_namespace_staging")
+    for descriptor, mount in zip(descriptors[1:], plan["mounts"]):
+        info = os.fstat(descriptor)
+        if not fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_PATH:
+            raise TemplateError("invalid_namespace_descriptor")
+        if mount["directory"]:
+            valid = stat.S_ISDIR(info.st_mode) and not mount["device"]
+        elif mount["device"]:
+            expected = (1, 3) if mount["path"] == "/dev/null" else (5, 0)
+            valid = (stat.S_ISCHR(info.st_mode)
+                     and (os.major(info.st_rdev), os.minor(info.st_rdev)) == expected)
+        else:
+            valid = stat.S_ISREG(info.st_mode)
+        if not valid:
+            raise TemplateError("invalid_namespace_descriptor")
+    pivot_root, capset = _NAMESPACE_SYSCALLS[os.uname().machine]
+    if _UNSHARE(0x10000000 | 0x00020000) != 0:  # CLONE_NEWUSER | CLONE_NEWNS
+        raise TemplateError("namespace_unshare_failed")
+    _write_id_map("/proc/self/setgroups", b"deny\n")
+    _write_id_map("/proc/self/uid_map", f'{plan["uid"]} {plan["uid"]} 1\n'.encode("ascii"))
+    _write_id_map("/proc/self/gid_map", f'{plan["gid"]} {plan["gid"]} 1\n'.encode("ascii"))
+    if _MOUNT(None, b"/", None, (1 << 18) | (1 << 14), None) != 0:  # PRIVATE | REC
+        raise TemplateError("namespace_propagation_failed")
+    context = root = -1
+    try:
+        context = _namespace_syscall(430, ctypes.c_char_p(b"tmpfs"), ctypes.c_uint(1))
+        _namespace_syscall(431, ctypes.c_int(context), ctypes.c_uint(1),
+                           ctypes.c_char_p(b"mode"), ctypes.c_char_p(b"0755"), ctypes.c_int(0))
+        _namespace_syscall(431, ctypes.c_int(context), ctypes.c_uint(6),
+                           ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int(0))
+        root = _namespace_syscall(432, ctypes.c_int(context), ctypes.c_uint(1), ctypes.c_uint(6))
+        os.close(context)
+        context = -1
+        # All creation happens in the fresh tmpfs before a host grant is
+        # attached. In particular nested grants never mkdir in host directories.
+        directories = set()
+        for mount in plan["mounts"]:
+            parts = mount["path"][1:].split("/")
+            limit = len(parts) if mount["directory"] else len(parts) - 1
+            directories.update("/".join(parts[:index]) for index in range(1, limit + 1))
+        for path in sorted(directories, key=lambda value: (value.count("/"), value)):
+            os.mkdir(path, mode=0o755, dir_fd=root)
+        for mount in plan["mounts"]:
+            if not mount["directory"]:
+                placeholder = os.open(mount["path"][1:],
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600, dir_fd=root)
+                os.close(placeholder)
+        for alias in plan["aliases"]:
+            os.symlink(alias["target"], alias["path"][1:], dir_fd=root)
+        for source, mount in zip(descriptors[1:], plan["mounts"]):
+            clone = target = -1
+            try:
+                # Deliberately nonrecursive: imported submounts would create a
+                # second source of grants not represented in the sealed plan.
+                clone = _namespace_syscall(428, ctypes.c_int(source), ctypes.c_char_p(b""),
+                    ctypes.c_uint(1 | os.O_CLOEXEC | 0x1000))
+                attributes = 2 | (0 if mount["device"] else 4) | (0 if mount["writable"] else 1)
+                _namespace_attributes(clone, attributes)
+                target = _namespace_target(root, mount["path"])
+                _namespace_move(clone, target)
+            finally:
+                for descriptor in (target, clone):
+                    if descriptor >= 0:
+                        os.close(descriptor)
+        # This affects only the scaffold tmpfs, preserving explicit RW grants.
+        _namespace_attributes(root, 1 | 2 | 4)
+        _namespace_move(root, descriptors[0])
+        os.fchdir(root)
+        _namespace_syscall(pivot_root, ctypes.c_char_p(b"."), ctypes.c_char_p(b"."))
+        if _UMOUNT(b".", 2) != 0:  # MNT_DETACH
+            raise TemplateError("namespace_detach_failed")
+        os.chdir("/")
+        if _PRCTL(28, 15, 0, 0, 0) != 0:  # Lock NOROOT and NO_SETUID_FIXUP.
+            raise TemplateError("namespace_securebits_failed")
+        if _PRCTL(47, 4, 0, 0, 0) != 0:  # Clear ambient capabilities.
+            raise TemplateError("namespace_capabilities_failed")
+        for capability in range(64):
+            if _PRCTL(24, capability, 0, 0, 0) != 0 and ctypes.get_errno() != errno.EINVAL:
+                raise TemplateError("namespace_capabilities_failed")
+        header = _CapHeader(0x20080522, 0)
+        capabilities = (_CapData * 2)()
+        _namespace_syscall(capset, ctypes.byref(header), ctypes.byref(capabilities))
+    finally:
+        for descriptor in (root, context):
+            if descriptor >= 0:
+                os.close(descriptor)
     return True
 
 
@@ -448,12 +691,12 @@ def _read_job(descriptor, required_seals):
     raise TemplateError("invalid_job")
 
 
-def _prepare_job(payload, descriptors):
-    for descriptor in descriptors[:3]:
+def _prepare_job(payload, descriptors, prefix):
+    for descriptor in descriptors[:prefix + 1]:
         os.close(descriptor)
-    for target, descriptor in enumerate(descriptors[3:]):
+    for target, descriptor in enumerate(descriptors[prefix + 1:]):
         os.dup2(descriptor, target, inheritable=True)
-    for descriptor in descriptors[3:]:
+    for descriptor in descriptors[prefix + 1:]:
         os.close(descriptor)
     descriptors.clear()
     sys.stdin = sys.__stdin__ = io.open(0, "r", encoding="utf-8",
@@ -514,19 +757,20 @@ def _install_confinement(ruleset_fd, program):
     description = _SockFprog(len(filters), filters)
     if _PRCTL(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
         raise TemplateError("no_new_privs_failed")
-    if _SYSCALL(ctypes.c_long(restrict_self), ctypes.c_int(ruleset_fd), ctypes.c_uint(0)) != 0:
+    if (ruleset_fd is not None
+            and _SYSCALL(ctypes.c_long(restrict_self), ctypes.c_int(ruleset_fd), ctypes.c_uint(0)) != 0):
         raise TemplateError("landlock_restrict_failed")
     if _PRCTL(22, 2, ctypes.addressof(description), 0, 0) != 0:  # SECCOMP_MODE_FILTER
         raise TemplateError("seccomp_install_failed")
 
 
-def _fixed_confinement_diagnostic(expected_parent):
+def _fixed_confinement_diagnostic(expected_parent, *, namespace_installed, landlock):
     _, setsid, kill = _confinement_syscalls()
     filesystem_denied = False
     try:
         descriptor = os.open("/etc/shadow", os.O_RDONLY | os.O_CLOEXEC)
     except OSError as error:
-        filesystem_denied = error.errno in (errno.EACCES, errno.EPERM)
+        filesystem_denied = error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT)
     else:
         os.close(descriptor)
     ctypes.set_errno(0)
@@ -537,10 +781,11 @@ def _fixed_confinement_diagnostic(expected_parent):
                                    ctypes.c_int(0)) == -1
                           and ctypes.get_errno() == errno.EPERM)  # kill
     result = {"no_new_privs": _PRCTL(39, 0, 0, 0, 0) == 1,
-              "landlock": True, "seccomp": _PRCTL(21, 0, 0, 0, 0) == 2,
+              "namespace": namespace_installed,
+              "landlock": landlock, "seccomp": _PRCTL(21, 0, 0, 0, 0) == 2,
               "filesystem_denied": filesystem_denied, "seccomp_denied": seccomp_denied,
               "template_protected": template_protected}
-    if not result["no_new_privs"] or not result["seccomp"]:
+    if not result["namespace"] or not result["no_new_privs"] or not result["seccomp"]:
         raise TemplateError("confinement_diagnostic_failed")
     return result
 
@@ -565,9 +810,14 @@ def _child_spare(channel, expected_parent):
         if command["op"] == "run":
             os.setpgid(0, 0)
             channel.settimeout(3)
-        _install_confinement(descriptors[0], program)
+        namespace_start = 2 + int(command["landlock"])
+        namespace_installed = _install_namespace(
+            command["namespace"], descriptors[namespace_start:command["prefix_fds"]])
+        _set_parent_death_signal(expected_parent)
+        ruleset_fd = descriptors[2] if command["landlock"] else None
+        _install_confinement(ruleset_fd, program)
         if command["op"] == "run":
-            _prepare_job(command["payload"], descriptors)
+            _prepare_job(command["payload"], descriptors, command["prefix_fds"])
             if channel.send(b"C") != 1:
                 raise TemplateError("job_readiness_failed")
             go, controls, flags, _ = channel.recvmsg(2, 0)
@@ -580,7 +830,8 @@ def _child_spare(channel, expected_parent):
         for descriptor in descriptors:
             os.close(descriptor)
         descriptors.clear()
-        diagnostic = _fixed_confinement_diagnostic(expected_parent)
+        diagnostic = _fixed_confinement_diagnostic(expected_parent,
+            namespace_installed=namespace_installed, landlock=command["landlock"])
         response = json.dumps({"schema": SCHEMA, "type": "confined", "id": command["id"],
                                "pid": child_pid, **diagnostic}, separators=(",", ":")).encode("ascii")
         if len(response) > MAX_LINE or channel.send(response) != len(response):

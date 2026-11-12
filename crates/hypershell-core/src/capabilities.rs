@@ -1,6 +1,6 @@
 //! Capability observations and policy requirement assessment.
 //!
-//! Irreversible NNP, Landlock, and seccomp operations run only in a short-lived
+//! Irreversible namespace, NNP, Landlock, and seccomp operations run only in a short-lived
 //! child. Missing kernel features are reported as observations, while failures
 //! to fork, exchange a report, or reap the child are probe infrastructure errors.
 
@@ -11,13 +11,13 @@ use std::{fs, io};
 mod assessment;
 pub use assessment::{
     assess, AuditEvent, CapabilityAssessment, CapabilityRequirements, Compensation, Degrade,
-    NetMode, Readiness, ResidualRisk,
+    LandlockMode, NetMode, Readiness, ResidualRisk,
 };
 
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
-mod kernel;
+pub(crate) mod kernel;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeIssue {
@@ -30,6 +30,10 @@ pub struct ProbeIssue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub abi: Option<u32>,
+    /// A child successfully constructed and sealed a user/mount namespace.
+    /// Old serialized reports have no such evidence and fail closed.
+    #[serde(default)]
+    pub namespace_ok: bool,
     pub landlock_ok: bool,
     pub nnp_ok: bool,
     pub seccomp_ok: bool,
@@ -51,8 +55,15 @@ pub struct ProbeReport {
 /// child to this function (no concurrent `waitpid(-1, ...)` / auto-reap handler).
 pub fn probe() -> io::Result<ProbeReport> {
     let kernel = kernel::probe()?;
+    let namespace = crate::enforcement::namespace::probe()?;
     let cgroup = cgroup::probe();
     let mut issues = kernel.issues;
+    if let Err(errno) = namespace {
+        issues.push(ProbeIssue {
+            stage: "namespace".into(),
+            error: io::Error::from_raw_os_error(errno).to_string(),
+        });
+    }
     if let Some(error) = cgroup.error {
         issues.push(ProbeIssue {
             stage: "cgroup".into(),
@@ -94,6 +105,7 @@ pub fn probe() -> io::Result<ProbeReport> {
     };
     Ok(ProbeReport {
         abi: kernel.abi,
+        namespace_ok: namespace.is_ok(),
         landlock_ok: kernel.landlock_ok,
         nnp_ok: kernel.nnp_ok,
         seccomp_ok: kernel.seccomp_ok,
@@ -134,6 +146,7 @@ mod tests {
     fn report_serialization_includes_unavailable_observations() {
         let report = ProbeReport {
             abi: None,
+            namespace_ok: false,
             landlock_ok: false,
             nnp_ok: false,
             seccomp_ok: false,
@@ -151,6 +164,7 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         let expected = [
             "abi",
+            "namespace_ok",
             "landlock_ok",
             "nnp_ok",
             "seccomp_ok",

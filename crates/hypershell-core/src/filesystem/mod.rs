@@ -1,7 +1,7 @@
 //! Parent-side filesystem preparation contracts.
 //!
 //! A prepared filesystem describes the paths that a launch may grant. It does
-//! not install Landlock or prove that a child is confined; the launcher's
+//! not install namespaces or Landlock, or prove that a child is confined; the launcher's
 //! enforcement compilation and setup handshake provide that evidence.
 
 use crate::{

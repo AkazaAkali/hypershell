@@ -1,4 +1,4 @@
-use hypershell_core::capabilities::{Degrade, NetMode};
+use hypershell_core::capabilities::{Degrade, LandlockMode, NetMode};
 use hypershell_core::policy::{
     CompileContext, EnforcementCompilation, FsBackend, PolicyCompiler, PolicySnapshot, TmpMode,
     UnixMode,
@@ -117,6 +117,76 @@ fn capability_only_sources_default_to_empty_fs_and_safe_process() {
     assert_eq!(policy.unix().mode(), UnixMode::Deny);
     assert!(policy.process().clean_env());
     assert!(policy.process().no_new_privs());
+    assert_eq!(policy.requirements().landlock, LandlockMode::Auto);
+}
+
+#[test]
+fn landlock_modes_are_explicit_hashed_and_strictly_parsed() {
+    let f = Fixture::new();
+    let mut hashes = Vec::new();
+    for (text, mode) in [
+        ("auto", LandlockMode::Auto),
+        ("required", LandlockMode::Required),
+        ("off", LandlockMode::Off),
+    ] {
+        let policy = compile(&f, &format!("schema=1\nlandlock='{text}'\nabi_required=3"));
+        assert_eq!(policy.requirements().landlock, mode);
+        assert_eq!(policy.requirements().abi_required, 3);
+        assert_eq!(
+            serde_json::to_value(&policy).unwrap()["requirements"]["landlock"],
+            text
+        );
+        hashes.push(policy.profile_hash().to_owned());
+    }
+    hashes.sort();
+    hashes.dedup();
+    assert_eq!(hashes.len(), 3);
+    for mode in ["disabled", "optional", "AUTO", "", "best_effort"] {
+        assert!(f
+            .compiler()
+            .compile_source(
+                "bad-mode",
+                &format!("schema=1\nlandlock='{mode}'"),
+                &f.context,
+                None
+            )
+            .is_err());
+    }
+}
+
+#[test]
+fn landlock_inheritance_and_overlays_cannot_weaken_the_selected_mode() {
+    let f = Fixture::new();
+    for (parent, child, allowed) in [
+        ("off", "off", true),
+        ("off", "auto", true),
+        ("off", "required", true),
+        ("auto", "off", false),
+        ("auto", "auto", true),
+        ("auto", "required", true),
+        ("required", "off", false),
+        ("required", "auto", false),
+        ("required", "required", true),
+    ] {
+        let mut compiler = PolicyCompiler::new(None);
+        compiler
+            .register_builtin("parent", &format!("schema=1\nlandlock='{parent}'"))
+            .unwrap();
+        compiler
+            .register_builtin(
+                "child",
+                &format!("schema=1\nextends='parent'\nlandlock='{child}'"),
+            )
+            .unwrap();
+        let overlay = format!("schema=1\nlandlock='{child}'");
+        for result in [
+            compiler.compile("child", &f.context, None),
+            compiler.compile("parent", &f.context, Some(&overlay)),
+            compiler.compile_with_overrides("parent", &f.context, None, Some(&overlay)),
+        ] {
+            assert_eq!(result.is_ok(), allowed, "{parent} -> {child}: {result:?}");
+        }
+    }
 }
 
 #[test]

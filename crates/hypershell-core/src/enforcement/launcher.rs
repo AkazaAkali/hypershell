@@ -240,7 +240,7 @@ fn run_plan_inner(
     let allowed = allowed || plan.test_unconfined;
     if !allowed {
         return Err(LaunchError::Unsupported(
-            "Landlock/seccomp enforcement has not been compiled",
+            "namespace/seccomp enforcement has not been compiled",
         ));
     }
     if let Some(reason) = control.stop_reason() {
@@ -275,6 +275,7 @@ fn run_plan_inner(
         argv: &argv,
         envp: &envp,
         keep_fds: &keep_fds,
+        namespace: plan.namespace.as_ref(),
         landlock_fd: plan.landlock_fd.as_ref().map(AsRawFd::as_raw_fd),
         seccomp: &plan.seccomp,
         stdio: output.child_fds(),
@@ -1280,7 +1281,7 @@ mod tests {
     ) -> Option<LaunchPlan> {
         use crate::policy::{CompileContext, PolicyCompiler};
         let probe = crate::capabilities::probe().unwrap();
-        if !probe.landlock_ok || !probe.nnp_ok || !probe.seccomp_ok {
+        if !probe.namespace_ok || !probe.nnp_ok || !probe.seccomp_ok {
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
                 "required kernel confinement unavailable: {probe:?}"
@@ -1358,12 +1359,14 @@ allow=["no_cgroup"]
         let _cleanup = Cleanup(root.clone());
         let marker = root.join("payload-executed");
         let command = format!("touch {}", marker.display());
-        for stage in [Stage::Landlock, Stage::Seccomp] {
+        for stage in [Stage::Namespace, Stage::Landlock, Stage::Seccomp] {
             let Some(mut plan) = real_confined_plan("/bin/sh", &["/bin/sh", "-c", &command], &root)
             else {
                 return;
             };
-            if stage == Stage::Landlock {
+            if stage == Stage::Namespace {
+                plan.namespace = None;
+            } else if stage == Stage::Landlock {
                 plan.landlock_fd = Some(std::fs::File::open("/dev/null").unwrap().into());
             } else {
                 plan.seccomp = vec![libc::sock_filter {
@@ -1411,6 +1414,7 @@ allow=["no_cgroup"]
             Stage::ProcessGroup,
             Stage::Signals,
             Stage::Stdio,
+            Stage::Namespace,
             Stage::Chdir,
             Stage::NoNewPrivs,
             Stage::Landlock,

@@ -34,7 +34,7 @@ Python 模板启动时验证隔离标志、固定环境、cwd、绝对系统导�
 
 ## 固定协议与有界失败
 
-这是模板内部控制协议，独立于公开的 `proto=1` IPC。在固定 `fork_probe` / `shutdown` 基础上，增加 `spare` / `reap`；模板控制通道仍不接收源代码、pickle、模块名、路径、环境值或可调用对象。用户任务单独交给选定 clone 的专用通道：
+这是模板内部控制协议，独立于公开的 `proto=2` IPC。在固定 `fork_probe` / `shutdown` 基础上，增加 `spare` / `reap`；模板控制通道仍不接收源代码、pickle、模块名、路径、环境值或可调用对象。模板握手和控制消息保持 schema 1，用户任务单独交给选定 clone 的专用通道，其约束指令使用 schema 2：
 
 ```json
 {"schema":1,"op":"fork_probe"}
@@ -51,9 +51,13 @@ Rust `Template::info` 提供已验证的启动证明；`fork_probe` 运行固定
 
 `Template::ensure_spares(count)` 将空闲池目标设置为0至32；超出范围的请求直接拒绝。每个 spare 都由干净的单线程模板 `os.fork` 创建，重新设置父死亡信号并核对父 PID；它关闭除自身专用 `SOCK_SEQPACKET` 通道外的全部 FD，检查实际线程数、冻结 GC 和 FD 清单，再发送固定 ready 字节并等待。模板将 Runtime 一侧通道 FD 用 `SCM_RIGHTS` 交给 Rust，随后关闭自己的通道副本。clone 使用一次后立即退出并由模板 wait 回收，永不返回空闲池；controller 按目标补充全新 spare。缩容关闭通道触发等待中的 spare 退出125，并确认其已回收。
 
-`enforcement::ClonePolicy::prepare(snapshot, probe, template_pid)` 只接受可信编译产物 `PolicySnapshot`，复用已有 `LaunchPlan` 的文件系统准备、固定 FD 的 Landlock 规则、ABI3 补偿和 seccomp 编译。它只支持非交互、清理环境策略，并强制要求真实私有委托 cgroup；即使策略允许 `no_cgroup` 降级，clone 路径仍拒绝缺少 cgroup 的执行。内存/pids 限额、控制 FD 与文件系统租约始终由 Rust 持有，不能传给 clone。
+`enforcement::ClonePolicy::prepare(snapshot, probe, template_pid)` 只接受可信编译产物 `PolicySnapshot`，复用已有 `LaunchPlan` 的文件系统准备、固定源 FD 的 namespace 计划、可选 Landlock 规则和 seccomp 编译。namespace 为必需基础层；Landlock 使用相同的 `auto|required|off` 模式，默认 auto，关闭时仍需完整安装 namespace。它只支持非交互、清理环境策略，并强制要求真实私有委托 cgroup；即使策略允许 `no_cgroup` 降级，clone 路径仍拒绝缺少 cgroup 的执行。内存/pids 限额、cgroup 控制 FD 与文件系统租约由 Rust 管理；clone 仅接收安装所需的固定 namespace FD 副本。
 
-消费 spare 时，Rust 先核对策略绑定的模板、实际 `/proc/<pid>/status` 的 PPid，写入独占叶子的 `cgroup.procs`，再从 `/proc/<pid>/cgroup` 回读精确成员身份。只有这些步骤成功后才向该 spare 的私有通道发送 JSON 执行指令和两个 `SCM_RIGHTS` FD：Landlock ruleset 与原生 BPF memfd。BPF 包含既有 Runtime 保护，并增加对模板 PID 的信号保护。memfd 设置 `F_SEAL_WRITE/GROW/SHRINK/SEAL`；clone 检查全部 seals、指令数与精确长度，拒绝截断帧、额外/缺失 FD、重复键、未知字段和不匹配 schema。控制数据最多4096字节，BPF最多4096条指令，无 pickle 或对象反序列化。
+消费 spare 时，Rust 先核对策略绑定的模板、实际 `/proc/<pid>/status` 的 PPid，写入独占叶子的 `cgroup.procs`，再从 `/proc/<pid>/cgroup` 回读精确成员身份。只有这些步骤成功后才向该 spare 的私有通道发送 schema 2 JSON 指令和 `SCM_RIGHTS` FD。指令包括 `op`、`id`、`seccomp_instructions`、`landlock` 布尔值与 `namespace_fds` 数量。FD 前缀依次为：完全 sealed 的 namespace JSON memfd、完全 sealed 的原生 BPF memfd、仅在启用时存在的 Landlock ruleset、namespace staging FD 与各授权源 FD。诊断指令只包含该前缀。
+
+namespace JSON 使用独立 schema 1，包含 uid/gid、mounts（path/writable/directory/device）和标准路径 aliases；固定 FD 按 staging、mount 源的顺序对应。clone 校验严格字段、路径、对象类型、设备身份与 FD 数量，然后建立空 tmpfs 根、挂载授权、断开旧根并放弃 capabilities。限制与 Exec 一致：不暴露宿主 procfs，目录挂载使用 NODEV，只有显式精确 `/dev/null`（1:3）和 `/dev/tty`（5:0）设备挂载可通过例外校验。目录内已有子挂载的 grant 在 Rust 准备阶段拒绝。基础现代挂载 API 不可用时拒绝执行。
+
+BPF 包含既有 Runtime 保护，并增加对模板 PID 的信号保护。memfd 设置 `F_SEAL_WRITE/GROW/SHRINK/SEAL`；clone 检查全部 seals、指令数与精确长度，拒绝截断帧、额外/缺失 FD、重复键、未知字段和不匹配 schema。控制数据最多4096字节，BPF最多4096条指令，无 pickle 或对象反序列化。固定诊断响应保持 schema 1，报告 namespace 已安装及 Landlock 实际启用状态，不能要求 off 模式的 Landlock 字段为 true。
 
 `confine_probe` 不接受源代码，也没有用户模块加载或 callable 分发。它的结果只有在实际子进程正常退出、模板确认 wait 回收、逐任务 cgroup 已清空删除且文件系统资源已释放后才返回。失败路径先杀死并清空逐任务 cgroup，再要求模板回收；任何约束、协议或清理错误均传播并使 controller 失效，随后回收整棵自有模板进程树。
 
@@ -71,11 +75,13 @@ Rust `Runtime` 现在持有可复用的模板池注册表，`ZygoteBackend` 与 
 
 公共 `job.run` 在非空 argv、code、绝对 path、call 中恰选一种。SDK `Executor` 为每次提交注册新的 generation/scratch，并在确认回收后 forget job/policy。code/path 使用 Python 普通 stdout/stderr；call 只接 ASCII `module:qualified_function` 与有限 JSON 对象，按关键字调用，将可 JSON 编码的返回值写入 stdout；导入/调用的 Python print 转到 stderr。用户异常和不能 JSON 编码的返回值是普通非零 Result。`submit` 用 SDK 调度线程返回 Future，`run_async` 用 `asyncio.to_thread`；SDK 只启动 Rust 服务，clone 的 fork 发生在干净模板中。
 
-用户任务发送六个且恰好六个 `SCM_RIGHTS` FD：Landlock ruleset、完全 sealed 的 BPF memfd、完全 sealed 的 JSON payload memfd、stdin、stdout、stderr。payload 来自可信 LaunchPlan，含 cwd、环境、workspace 和任务，UTF-8 JSON 总长最多65,536字节；拒绝重复键、非法值、额外字段、错误 seals/长度和异常 FD 数，不做 pickle 或对象反序列化。模板和 cgroup 控制 FD 不交给用户。
+用户任务在上述 FD 前缀后追加四个 FD：完全 sealed 的 JSON payload memfd、stdin、stdout、stderr。因此准确总数为 `2 + int(landlock) + namespace_fds + 4`，不再固定为六个。payload 来自可信 LaunchPlan，含 cwd、环境、workspace 和任务，UTF-8 JSON 总长最多65,536字节；拒绝重复键、非法值、额外字段、错误 seals/长度和异常 FD 数，不做 pickle 或对象反序列化。模板和 cgroup 控制 FD 不交给用户。
 
-Rust 核对实际父子身份、附着并回读逐任务 cgroup 后，才向选定 spare 发送指令和 FD。clone 为用户任务建立独立进程组，安装 no-new-privileges → Landlock → seccomp，重建被捕获的 stdio、可信环境与 cwd，然后经私有通道发送固定 `C` 标记；Rust 收到后才发送 `G`。clone 验证 G 无附带 FD、关闭控制通道，再执行用户导入、文件读取或代码编译。任何安装/协议故障均退出125，不到达用户内容。恶意用户 stdout 不参与 ready/go，也不能伪造实际退出码或回收状态。
+Rust 核对实际父子身份、附着并回读逐任务 cgroup 后，才向选定 spare 发送指令和 FD。clone 为用户任务建立独立进程组，安装 namespace → no-new-privileges → 可选 Landlock → seccomp，重建被捕获的 stdio、可信环境与 cwd，然后经私有通道发送固定 `C` 标记；Rust 收到后才发送 `G`。clone 验证 G 无附带 FD、关闭控制通道，再执行用户导入、文件读取或代码编译。任何安装/协议故障均退出125，不到达用户内容。恶意用户 stdout 不参与 ready/go，也不能伪造实际退出码或回收状态。
+
+Zygote 不再 exec，因此不能依赖 CLOEXEC 清理。namespace 安装临时 FD 在退出安装函数时关闭；spec/BPF/ruleset/source/staging FD 在用户执行前实际关闭，控制通道只保留到 Go。仅允许模板已验证、只读、与已映射运行库对象身份一致的必要 libffi 运行时 FD；它不能包含宿主目录或外部控制能力。此路径仍需按 [测试交接文档](namespace-testing.md) 在不同 Python/libffi 环境验证。
 
 Runtime 以模板 wait 返回的实际退出状态为准，沿用有界二进制输出、timeout、kill、进程组/收养后代回收与最终 cgroup 事件；确认进程清空后才释放 cgroup 和文件系统租约。输出超限不会被静默截断成成功；关闭 SDK 的自有服务会停止运行和排队任务，等其回收后再关闭池。clone 只支持非交互、清洁环境和真实委托 cgroup，允许 no_cgroup 降级的策略也不能跳过这些条件。
 
-系统解释器固定为 `/usr/bin/python3 -I -S`，不自动使用 SDK virtualenv/site-packages。workspace、cwd 和 path 父目录在安装约束后加入 clone sys.path，文件读取权限仍来自 Landlock。默认 python-code 不授予 workspace 读取，因此路径/用户模块通常需要显式可信 profile。模板中不运行这些导入，也不由 SDK 预读路径代码来绕过权限。
+系统解释器固定为 `/usr/bin/python3 -I -S`，不自动使用 SDK virtualenv/site-packages。workspace、cwd 和 path 父目录在安装约束后加入 clone sys.path，文件读取权限仍受 namespace 与启用的 Landlock 约束。默认 python-code 不授予 workspace 读取，因此路径/用户模块通常需要显式可信 profile。模板中不运行这些导入，也不由 SDK 预读路径代码来绕过权限。
 

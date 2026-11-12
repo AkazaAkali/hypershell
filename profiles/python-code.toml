@@ -2,6 +2,8 @@
 schema = 1
 name = "python-code"
 abi_required = 3
+# Namespace isolation is mandatory. Landlock is an optional additional layer.
+landlock = "auto"
 supervisor_required = false
 
 [fs]

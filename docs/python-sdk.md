@@ -1,6 +1,6 @@
 # Python Sandbox 与 Executor
 
-`Sandbox` 与 `Executor` 是 [proto=2](protocol.md) 的纯 Python 客户端，各自拥有一个包内 `hypershell serve --stdio` 子进程。`Sandbox` 执行命令，`Executor` 通过专用干净模板运行一次性 Python clone。Linux Rust Runtime 负责 Landlock/seccomp、真实资源限额和进程树回收；Executor 仅在 Linux 提供。macOS 26 arm64 的 Sandbox 使用 Seatbelt，只有进程组清理，不提供 memory/pids 硬限额或 Executor/池。SDK 不在应用进程安装隔离，也不提供 PyO3/ctypes 回调或代码到 shell 的替代实现。
+`Sandbox` 与 `Executor` 是 [proto=2](protocol.md) 的纯 Python 客户端，各自拥有一个包内 `hypershell serve --stdio` 子进程。`Sandbox` 执行命令，`Executor` 通过专用干净模板运行一次性 Python clone。Linux Rust Runtime 负责 namespace/可选 Landlock/seccomp、真实资源限额和进程树回收；Executor 仅在 Linux 提供。macOS 26 arm64 的 Sandbox 使用 Seatbelt，只有进程组清理，不提供 memory/pids 硬限额或 Executor/池。SDK 不在应用进程安装隔离，也不提供 PyO3/ctypes 回调或代码到 shell 的替代实现。
 
 ## 本地安装与最小调用
 
@@ -57,7 +57,7 @@ Sandbox.close -> None
 
 同一个 Sandbox 串行处理 run；每次注册新的 generation 和独占 scratch 路径，经执行、wait、确认回收后显式 job.forget/policy.forget。不会在128个注册项后耗尽，也不在同一不可变快照上偷偷换 scratch。载荷默认 cwd 是scratch，stdin为`/dev/null`；私有TMPDIR等沿用W7。没有交互输入或实时输出。并行独立执行可创建不同 Sandbox，当前每个 Runtime 的 launcher 仍串行。
 
-默认 `python-code`（以及继承它的 `default`）还在 profile 中显式授予 `/dev/null` 读写权限，支持 Shell 后台任务、`</dev/null` / `>/dev/null` 和 Python `subprocess.DEVNULL`。这是策略授权，与传入的 stdin FD 不同；SDK 不隐式增加设备权限。scratch 只为有效策略中的精确 `/dev/null` 允许任务根外 writable，Landlock 在实际规则的固定 FD 上验证字符设备 `1:3`；项目 deny 仍可移除授权，其他设备和任务根外写入保持受限。
+默认 `python-code`（以及继承它的 `default`）还在 profile 中显式授予 `/dev/null` 读写权限，支持 Shell 后台任务、`</dev/null` / `>/dev/null` 和 Python `subprocess.DEVNULL`。这是策略授权，与传入的 stdin FD 不同；SDK 不隐式增加设备权限。scratch 只为有效策略中的精确 `/dev/null` 允许任务根外 writable，namespace 与可选 Landlock 在同一固定源 FD 上验证字符设备 `1:3`；项目 deny 仍可移除授权，其他设备和任务根外写入保持受限。
 
 ## Result 与失败
 
@@ -120,9 +120,9 @@ with Executor(workers=2) as executor:
 
 函数返回值编码为一行 JSON 放入 `Result.stdout`，可由调用方 `json.loads(result.stdout)` 读取；导入和函数调用期间的 Python `print` 转到 stderr。code/path 保留普通 stdout/stderr，包括通过二进制流写出的原始字节。`sys.exit`、语法错误、用户异常和不可 JSON 序列化的返回值产生普通 Result；控制/准备/协议/清理错误仍抛 HypershellError。stdout 中的用户内容不能替代可信启动确认或实际退出状态。
 
-每个 Executor 任务重新注册编译 generation 和独占 scratch，完成后依次释放 job/policy。`timeout` 与 Sandbox 一样以秒计，只能收紧策略；stdout/stderr 仍受策略和1MiB传输上限的合计预算约束。Rust 先核对 clone 父身份、附着并回读真实逐任务 cgroup，再通过 `SCM_RIGHTS` 传 ruleset、sealed BPF、sealed JSON payload 和三项 stdio FD。payload 的 cwd/env/workspace/job 总序列化长度最多65,536字节。clone 只在 no-new-privileges、Landlock、seccomp 安装成功后发送私有准备标记；收到 Runtime go 后关闭控制 FD，再导入/读取/编译用户内容。失败退出125且不进入用户代码。Rust 沿用共同 Runtime 状态、限额、timeout、kill、进程组和 adopted child 回收，并以实际 wait 结果确认退出。
+每个 Executor 任务重新注册编译 generation 和独占 scratch，完成后依次释放 job/policy。`timeout` 与 Sandbox 一样以秒计，只能收紧策略；stdout/stderr 仍受策略和1MiB传输上限的合计预算约束。Rust 先核对 clone 父身份、附着并回读真实逐任务 cgroup，再通过 `SCM_RIGHTS` 传 sealed namespace 计划、sealed BPF、可选 ruleset、固定 namespace FD、sealed JSON payload 和三项 stdio FD。payload 的 cwd/env/workspace/job 总序列化长度最多65,536字节。clone 只在 namespace、no-new-privileges、可选 Landlock、seccomp 安装成功后发送私有准备标记；收到 Runtime go 后关闭控制 FD，再导入/读取/编译用户内容。失败退出125且不进入用户代码。Rust 沿用共同 Runtime 状态、限额、timeout、kill、进程组和 adopted child 回收，并以实际 wait 结果确认退出。
 
-Executor 的 `profile` 支持 registry 名称与显式 TOML 路径，路径按与 Sandbox 相同规则读取为可信 source；没有隐式增加权限的选项。默认 python-code 不授予 workspace 文件读取；`run(path=...)` 和用户模块导入通常需要显式可信 profile 授予相应 readonly 路径。`fs_readonly` 等 Sandbox 覆盖不能当作给默认策略增加读取权限的手段。执行时 workspace、cwd 和 path 父目录加入 clone 的 sys.path，但仍受 Landlock 约束。解释器固定为系统 `/usr/bin/python3 -I -S`，不继承 SDK 应用 sys.path/PYTHONPATH，也不自动加载其 virtualenv/site-packages。只支持非交互、清洁环境与真实 cgroup；不接受 no_cgroup 降级替代。
+Executor 的 `profile` 支持 registry 名称与显式 TOML 路径，路径按与 Sandbox 相同规则读取为可信 source；没有隐式增加权限的选项。默认 python-code 不授予 workspace 文件读取；`run(path=...)` 和用户模块导入通常需要显式可信 profile 授予相应 readonly 路径。`fs_readonly` 等 Sandbox 覆盖不能当作给默认策略增加读取权限的手段。执行时 workspace、cwd 和 path 父目录加入 clone 的 sys.path，但仍受 namespace 与可选 Landlock 约束。解释器固定为系统 `/usr/bin/python3 -I -S`，不继承 SDK 应用 sys.path/PYTHONPATH，也不自动加载其 virtualenv/site-packages。只支持非交互、清洁环境与真实 cgroup；不接受 no_cgroup 降级替代。
 
 `submit` 返回 `concurrent.futures.Future`，用最多 workers 个 SDK 调度线程并发提交同一 Runtime；直接多线程调用 run/call 也受同一槽位约束。`run_async` 是 `asyncio.to_thread(self.run, ...)` 薄包装；取消 asyncio 等待本身不表示已杀死沙箱任务，需要停止时关闭 Executor。`close` 幂等，取消尚未开始的 Future，通过服务 shutdown 停止并回收运行/排队任务，随后关闭模板池；普通调用会等调度线程退出，Future 回调内调用 close 避免等待自身。协议/清理失败使自有服务关闭，不重试可能已提交的任务。关闭后不能复用；`session` 仍明确抛 NotImplementedError。
 

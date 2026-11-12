@@ -164,18 +164,44 @@ impl ClonePolicy {
         Ok(())
     }
 
-    /// Transfer only the ruleset and immutable native BPF, never cgroup controls.
-    pub(crate) fn transfer_fds(&self) -> Result<[OwnedFd; 2], LaunchError> {
+    pub(crate) fn namespace_fd_count(&self) -> usize {
+        self.plan
+            .namespace
+            .as_ref()
+            .expect("compiled clone namespace")
+            .spec()
+            .mounts
+            .len()
+            + 1
+    }
+
+    pub(crate) fn confinement_header(&self, operation: &str, id: u64) -> serde_json::Value {
+        serde_json::json!({"schema":2,"op":operation,"id":id,
+            "seccomp_instructions":self.report().seccomp_instructions,
+            "landlock":self.report().landlock_enabled,
+            "namespace_fds":self.namespace_fd_count()})
+    }
+
+    /// Transfer sealed plans and pinned mounts; cgroup controls stay in Runtime.
+    pub(crate) fn transfer_fds(&self) -> Result<Vec<OwnedFd>, LaunchError> {
         if !self.attached {
             return Err(invalid("clone policy transfer requires cgroup attachment"));
         }
-        let ruleset = self
+        let namespace = self
             .plan
-            .landlock_fd
+            .namespace
             .as_ref()
-            .expect("compiled clone ruleset")
-            .try_clone()?;
-        Ok([ruleset, sealed_program(&self.plan.seccomp)?])
+            .expect("compiled clone namespace");
+        let encoded = serde_json::to_vec(namespace.spec()).map_err(io::Error::other)?;
+        if encoded.len() > 65536 || self.namespace_fd_count() > 246 {
+            return Err(invalid("clone namespace plan exceeds transport limits"));
+        }
+        let mut rights = vec![sealed_bytes(&encoded)?, sealed_program(&self.plan.seccomp)?];
+        if let Some(ruleset) = &self.plan.landlock_fd {
+            rights.push(ruleset.try_clone()?);
+        }
+        rights.extend(namespace.transfer_fds()?);
+        Ok(rights)
     }
 
     /// Called after the template confirms clone reaping. Every live descendant

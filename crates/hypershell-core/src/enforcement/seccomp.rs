@@ -51,6 +51,7 @@ const BLOCKED: &[libc::c_long] = &[
     libc::SYS_mount,
     libc::SYS_umount2,
     libc::SYS_pivot_root,
+    libc::SYS_chroot,
     libc::SYS_swapon,
     libc::SYS_swapoff,
     libc::SYS_reboot,
@@ -103,7 +104,7 @@ const BLOCKED: &[libc::c_long] = &[
 
 pub(super) fn compile(
     snapshot: &PolicySnapshot,
-    effective_abi: u32,
+    needs_truncate_compensation: bool,
     interactive: bool,
 ) -> Result<Vec<libc::sock_filter>, LaunchError> {
     if snapshot.net().mode() == NetMode::Restricted {
@@ -121,7 +122,7 @@ pub(super) fn compile(
         Ok(build_with_session(
             snapshot.net().mode(),
             snapshot.unix().mode(),
-            effective_abi,
+            needs_truncate_compensation,
             // SAFETY: getpid is parent-only and cannot fail.
             unsafe { libc::getpid() } as u32,
             // Runtime must retain this process group while jobs are running.
@@ -131,7 +132,7 @@ pub(super) fn compile(
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (effective_abi, interactive);
+        let _ = (needs_truncate_compensation, interactive);
         Err(LaunchError::Unsupported(
             "seccomp execution supports native x86_64 or AArch64",
         ))
@@ -175,7 +176,7 @@ pub(super) fn protect_process(
 fn build_with_session(
     net: NetMode,
     unix: UnixMode,
-    effective_abi: u32,
+    needs_truncate_compensation: bool,
     runtime_pid: u32,
     runtime_pgid: u32,
     interactive: bool,
@@ -207,7 +208,13 @@ fn build_with_session(
     // BPF cannot dereference clone_args. ENOSYS lets libc use the checked
     // legacy clone interface; allowing clone3 would bypass namespace checks.
     deny_syscall(&mut program, libc::SYS_clone3, NO_SYSCALL);
-    if effective_abi < 3 {
+    // Both character (0020000) and block (0060000) device modes carry
+    // S_IFCHR's bit. Ordinary files, FIFOs and socket nodes do not. Keep the
+    // device-creation boundary even when the optional Landlock layer is off.
+    argument_rule(&mut program, libc::SYS_mknodat, 2, HAS_BITS, libc::S_IFCHR);
+    #[cfg(target_arch = "x86_64")]
+    argument_rule(&mut program, libc::SYS_mknod, 1, HAS_BITS, libc::S_IFCHR);
+    if needs_truncate_compensation {
         deny_syscall(&mut program, libc::SYS_truncate, DENY);
         deny_syscall(&mut program, libc::SYS_ftruncate, DENY);
         // Before ABI 3 even O_RDONLY|O_TRUNC changes a read-only file without
@@ -390,7 +397,7 @@ mod tests {
     use super::*;
 
     fn build(net: NetMode, unix: UnixMode, abi: u32, runtime_pid: u32) -> Vec<libc::sock_filter> {
-        build_with_session(net, unix, abi, runtime_pid, 4243, false)
+        build_with_session(net, unix, abi < 3, runtime_pid, 4243, false)
     }
 
     // Interpret precisely the instruction subset emitted above, with actual
@@ -586,7 +593,7 @@ mod tests {
     fn resource_controls_allow_only_self_with_native_integer_semantics() {
         for interactive in [false, true] {
             let program =
-                build_with_session(NetMode::Host, UnixMode::Deny, 3, 4242, 4243, interactive);
+                build_with_session(NetMode::Host, UnixMode::Deny, false, 4242, 4243, interactive);
             for high in [0, 1, u32::MAX] {
                 // All guessed TIDs, whether alive or not, receive the same
                 // denial. High-word aliases follow the kernel's int casts.
@@ -952,7 +959,7 @@ mod tests {
 
     #[test]
     fn interactive_job_control_keeps_session_and_runtime_signal_guards() {
-        let program = build_with_session(NetMode::Host, UnixMode::Deny, 3, 4242, 4243, true);
+        let program = build_with_session(NetMode::Host, UnixMode::Deny, false, 4242, 4243, true);
         assert_eq!(action(&program, libc::SYS_setpgid, [0; 6]), ALLOW);
         assert_eq!(action(&program, libc::SYS_setsid, [0; 6]), DENY);
         for high in [0, 1, u32::MAX] {

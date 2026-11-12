@@ -201,7 +201,8 @@ impl PreparedClone {
                 }
                 rights.push(unsafe { OwnedFd::from_raw_fd(raw) });
             }
-            let header=serde_json::to_vec(&serde_json::json!({"schema":1,"op":"run","id":u64::from(pid),"seccomp_instructions":self.policy.report().seccomp_instructions})).map_err(io::Error::other)?;
+            let header = serde_json::to_vec(&self.policy.confinement_header("run", u64::from(pid)))
+                .map_err(io::Error::other)?;
             let deadline = Instant::now() + Duration::from_secs(3);
             super::zygote_transport::send(spare.channel.as_raw_fd(), &header, &rights, deadline)?;
             drop(rights);

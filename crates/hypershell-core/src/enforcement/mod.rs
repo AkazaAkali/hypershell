@@ -1,6 +1,6 @@
 //! Parent-built launch plans and a dedicated fork/exec launcher.
 //!
-//! Execution requires explicit Landlock/seccomp compilation. Unsupported
+//! Execution requires namespace/seccomp compilation, with optional Landlock. Unsupported
 //! policy features fail closed until their work packages are implemented.
 
 mod capture;
@@ -14,6 +14,8 @@ mod input;
 pub use command::LaunchSpec;
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "linux")]
+pub(crate) mod namespace;
 #[cfg(target_os = "linux")]
 mod launcher;
 #[cfg(target_os = "linux")]
@@ -85,6 +87,7 @@ pub enum Stage {
     Signals,
     ProcessGroup,
     Stdio,
+    Namespace,
 }
 
 #[cfg(target_os = "linux")]
@@ -106,6 +109,7 @@ impl Stage {
             13 => Self::Signals,
             14 => Self::ProcessGroup,
             15 => Self::Stdio,
+            16 => Self::Namespace,
             _ => return None,
         })
     }

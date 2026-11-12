@@ -40,7 +40,7 @@ extends = "python-code"
 # ]
 ```
 
-**所有观测到的增量权限均为注释。** 文件不会自动注册、复制到 profile 目录、修改项目配置或激活。即使显式把未经修改的草稿作为 profile 加载，生效的也只有现有 `python-code` 基线：ABI3、scratch/private tmp、`network=none`、Unix deny 和原有限额。观测到的网络请求不会自动放行。
+**所有观测到的增量权限均为注释。** 文件不会自动注册、复制到 profile 目录、修改项目配置或激活。即使显式把未经修改的草稿作为 profile 加载，生效的也只有现有 `python-code` 基线：namespace、Landlock auto（增强要求 ABI3）、scratch/private tmp、`network=none`、Unix deny 和原有限额。观测到的网络请求不会自动放行。
 
 不保存原始 trace、完整命令 argv 或环境值到草稿；临时 trace 在收尾时删除。**这不保证草稿不含秘密**：路径名、Unix socket 名和端点本身可能敏感，命令输出也会回放到调用者终端或日志。分享前应审阅内容。
 
@@ -87,6 +87,6 @@ hypershell check --profile "$draft" --json
 hypershell run --profile "$draft" -- /usr/bin/python3 -I -S -c 'print("hello")'
 ```
 
-人工编辑时应合并保留基线需要的 readonly/writable 项，不要机械取消整段注释：profile 的列表合并规则和 scratch 写入范围仍由编译器检查，外部写路径也不会因被观测而变合法。`{job_scratch}`、`/dev/null` 和 private tmp 的语义见[策略](policy.md)与[文件系统](filesystem.md)。不要把精确文件观测扩为 `/`、HOME 或整个 workspace。网络注释不是可以直接取消注释的规则；ABI3 默认契约下不支持精细 TCP 限制，现有网络边界见[网络文档](network.md)。
+人工编辑时应合并保留基线需要的 readonly/writable 项，不要机械取消整段注释：profile 的列表合并规则和 scratch 写入范围仍由编译器检查，外部写路径也不会因被观测而变合法。`{job_scratch}`、`/dev/null` 和 private tmp 的语义见[策略](policy.md)与[文件系统](filesystem.md)。不要把精确文件观测扩为 `/`、HOME 或整个 workspace。网络注释不是可以直接取消注释的规则；当前执行契约不支持精细 TCP 限制，现有网络边界见[网络文档](network.md)。
 
 `profile validate` 只检查逻辑策略，`check` 只准备并释放资源，二者均不运行业务，也不证明兼容性。项目 `hypershell.toml` 仍是强制收紧 overlay。只有显式受限执行和真实正负向业务回归，才能评估人工修改后的策略是否适合该用途；这仍不是自动生产认证。

@@ -7,16 +7,18 @@ Hypershell is an extensible sandboxing framework designed for AI agents and thei
 - **CLI** — launch and isolate whole agent applications (JiuwenSwarm, Hermes, OpenClaw and others).
 - **Python SDK** — run high-risk tool calls and AI-generated code in isolated environments.
 
-Backends cover Linux (Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt) and MicroVM (firecracker). See [architecture](docs/architecture-current.md) and [security boundaries](SECURITY.md).
+Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups) and macOS 26 arm64 (Seatbelt); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture-current.md) and [security boundaries](SECURITY.md).
 
 ## Platform support
 
 | Platform | Enforcement |
 |---|---|
-| Linux AArch64 / x86_64 | Landlock, seccomp, cgroup v2; static musl runtime |
+| Linux AArch64 / x86_64 | User/mount namespaces, optional Landlock, seccomp, cgroup v2; static musl runtime |
 | macOS 26 arm64 | Native Seatbelt runtime |
 
 Unsupported policy requirements fail closed. See [security boundaries](SECURITY.md) and [enforcement](docs/enforcement.md).
+
+Linux uses namespace filesystem isolation in every mode. `landlock = "auto"` adds Landlock when available; `required` requires it and `off` disables only that additional layer. See [policy modes](docs/policy.md) and the [pending namespace test plan](docs/namespace-testing.md).
 
 On macOS, spawned tasks currently raise `CleanupError` because complete descendant cleanup cannot be confirmed. When an execution result was observed, inspect `error.details["result"]` for the exit reason and bounded output; cleanup remains unconfirmed and scratch is retained.
 

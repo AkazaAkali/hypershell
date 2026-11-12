@@ -85,11 +85,12 @@ pub(super) fn send(
     deadline: Instant,
 ) -> io::Result<()> {
     let descriptors: Vec<RawFd> = rights.iter().map(AsRawFd::as_raw_fd).collect();
-    let mut control = [0usize; 32];
+    // Linux SCM_MAX_FD is 253. Keep aligned ancillary storage for that bound.
+    let mut control = [0usize; 132];
     let rights_len = std::mem::size_of_val(descriptors.as_slice());
     // SAFETY: CMSG_SPACE computes storage size without dereferencing pointers.
     let space = unsafe { libc::CMSG_SPACE(rights_len as u32) } as usize;
-    if space > std::mem::size_of_val(&control) {
+    if descriptors.len() > 253 || space > std::mem::size_of_val(&control) {
         return Err(invalid("too many clone descriptors"));
     }
     loop {

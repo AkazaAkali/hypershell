@@ -1,4 +1,4 @@
-//! Pure capability gating and ABI compensation requirements (design §6.2).
+//! Pure capability gating for namespace isolation and optional Landlock.
 //!
 //! PolicySnapshot supplies this projection of its requirements. This
 //! module neither selects profiles nor compiles/applies an execution policy.
@@ -22,11 +22,24 @@ pub enum Degrade {
     NoCgroup,
 }
 
+/// Optional defence in depth on top of the mandatory namespace sandbox.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandlockMode {
+    #[default]
+    Auto,
+    Required,
+    Off,
+}
+
 /// Minimum capabilities requested by a policy, not a complete PolicySnapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityRequirements {
+    /// Minimum ABI for the optional Landlock layer, not for namespace isolation.
     pub abi_required: u32,
+    #[serde(default)]
+    pub landlock: LandlockMode,
     pub net_mode: NetMode,
     pub supervisor_required: bool,
     pub degrade_allow: Vec<Degrade>,
@@ -58,6 +71,10 @@ pub enum ResidualRisk {
     /// ABI<7 has no Landlock audit flags. Seccomp telemetry cannot turn
     /// predicted filesystem denials into observed facts.
     NoLandlockAudit,
+    /// The optional Landlock layer was unavailable or below the requested ABI.
+    LandlockUnavailable,
+    /// The caller explicitly selected namespace isolation without Landlock.
+    LandlockDisabled,
     /// Host networking can reach IMDS, localhost, and private networks.
     HostNetworkUnrestricted,
     /// Explicitly accepted absence of cgroup hard memory/pids limits.
@@ -88,7 +105,8 @@ pub struct CapabilityAssessment {
 
 /// Evaluate requirements without mutating the probe or performing syscalls.
 /// Hard failures take precedence over any allowed relaxation. In particular,
-/// no_cgroup cannot bypass Landlock, NNP, seccomp, network, or listener needs.
+/// no_cgroup cannot bypass namespaces, NNP, seccomp, required Landlock,
+/// network, or listener needs.
 #[cfg(not(target_os = "macos"))]
 pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> CapabilityAssessment {
     let mut result = CapabilityAssessment {
@@ -113,11 +131,11 @@ pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> Capabilit
             "PR_SET_NO_NEW_PRIVS could not be installed",
         ));
     }
-    if !probe.landlock_ok || probe.abi.is_none_or(|abi| abi == 0) {
+    if !probe.namespace_ok {
         result.blockers.push(blocker(
             probe,
-            "landlock",
-            "Landlock ABI and successful restrict_self are required",
+            "namespace",
+            "user and mount namespace filesystem isolation is required",
         ));
     }
     if !probe.seccomp_ok {
@@ -127,35 +145,42 @@ pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> Capabilit
             "a working kernel seccomp filter is required, including kernel-only mode",
         ));
     }
-    if let Some(abi) = probe.abi.filter(|abi| *abi > 0) {
-        if abi < policy.abi_required {
+    let landlock_available = probe.landlock_ok
+        && probe
+            .abi
+            .is_some_and(|abi| abi > 0 && abi.min(3) >= policy.abi_required);
+    match policy.landlock {
+        LandlockMode::Required if !landlock_available => {
             result.blockers.push(ProbeIssue {
-                stage: "abi_required".into(),
+                stage: "landlock".into(),
                 error: format!(
-                    "Landlock ABI {abi} is below policy abi_required={}",
-                    policy.abi_required
+                    "landlock=required needs ABI >= {} and successful restrict_self; observed ABI {:?}, available={}; implementation supports filesystem rules through ABI 3",
+                    policy.abi_required, probe.abi, probe.landlock_ok
                 ),
             });
         }
-        if abi < 3 {
+        LandlockMode::Auto if !landlock_available => {
             result
-                .required_compensations
-                .push(Compensation::SeccompDenyTruncate);
+                .residual_risks
+                .push(ResidualRisk::LandlockUnavailable);
         }
-        if abi < 6 {
-            result
-                .required_compensations
-                .push(Compensation::SeccompSignalGuards);
-            result.residual_risks.push(ResidualRisk::SiblingSignals);
-        }
-        if abi < 7 {
-            result.residual_risks.push(ResidualRisk::NoLandlockAudit);
-        }
+        LandlockMode::Off => result.residual_risks.push(ResidualRisk::LandlockDisabled),
+        _ => {}
     }
-    if policy.net_mode == NetMode::Restricted && probe.abi.is_none_or(|abi| abi < 4) {
+    // Read-only mounts enforce truncation without the legacy ABI1/2 global
+    // truncate ban. Signal guards remain mandatory: the current Landlock
+    // compiler only installs filesystem rights through ABI3, irrespective of
+    // the host's newer ABI. A higher probe ABI is not evidence of installed
+    // scope or audit rules.
+    result
+        .required_compensations
+        .push(Compensation::SeccompSignalGuards);
+    result.residual_risks.push(ResidualRisk::SiblingSignals);
+    result.residual_risks.push(ResidualRisk::NoLandlockAudit);
+    if policy.net_mode == NetMode::Restricted {
         result.blockers.push(ProbeIssue {
             stage: "network".into(),
-            error: "network=restricted requires Landlock ABI >= 4 for TCP port rules; host fallback is forbidden".into(),
+            error: "network=restricted enforcement is not implemented; optional Landlock filesystem rules cannot provide restricted egress".into(),
         });
     }
     if policy.net_mode == NetMode::Host {
@@ -240,6 +265,7 @@ pub fn assess(probe: &ProbeReport, policy: &CapabilityRequirements) -> Capabilit
         result.blockers = probe.issues.clone();
     }
     if policy.abi_required != 1
+        || policy.landlock != LandlockMode::Auto
         || policy.supervisor_required
         || policy.net_mode != NetMode::None
         || !policy.degrade_allow.is_empty()

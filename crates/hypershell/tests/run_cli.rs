@@ -32,7 +32,7 @@ fn kernel() -> Option<&'static ProbeReport> {
             let report = capabilities::probe().expect("probe CLI test kernel");
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
                 "required kernel enforcement is unavailable: {report:?}"
             );
             assert!(
@@ -40,10 +40,10 @@ fn kernel() -> Option<&'static ProbeReport> {
                     || report.cgroup_writable,
                 "required CLI delegated run has no writable cgroup"
             );
-            if report.landlock_ok && report.nnp_ok && report.seccomp_ok {
+            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
                 Some(report)
             } else {
-                eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={report:?}");
+                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
                 None
             }
         })

@@ -103,15 +103,15 @@
   <text x="146" y="840" class="bd">用于 Agent Guard 与 Sandbox.run</text>
   <rect x="770" y="778" width="650" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
   <text x="786" y="802" class="bt">ZygoteBackend（Linux）</text>
-  <text x="786" y="823" class="bd">python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + Landlock/seccomp 收窄</text>
+  <text x="786" y="823" class="bd">python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + namespace/可选 Landlock/seccomp 收窄</text>
   <text x="786" y="840" class="bd">用于 Executor.run(code / path / call)</text>
 
   <!-- Band 5: kernel enforcement -->
   <rect x="24" y="890" width="1452" height="120" rx="10" fill="#FEF2F2" stroke="#C0504D"/>
   <text x="40" y="912" class="bl">内核强制层（Linux；macOS 走 Seatbelt）</text>
   <rect x="60" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
-  <text x="76" y="952" class="bt">Landlock 路径域</text>
-  <text x="76" y="973" class="bd">默认 ABI3 上限</text>
+  <text x="76" y="952" class="bt">Namespace 文件视图</text>
+  <text x="76" y="973" class="bd">Landlock 可选，最高 ABI3</text>
   <rect x="410" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
   <text x="426" y="952" class="bt">seccomp BPF</text>
   <text x="426" y="973" class="bd">默认 deny 列表</text>
@@ -126,7 +126,7 @@
   <rect x="24" y="1040" width="1452" height="90" rx="10" fill="#EEF1F4" stroke="#607D8B"/>
   <text x="40" y="1062" class="bl">OS 内核 / 宿主</text>
   <rect x="100" y="1076" width="1300" height="40" rx="8" fill="#ECEFF1" stroke="#607D8B" stroke-width="1.5"/>
-  <text x="750" y="1101" text-anchor="middle" class="bd">Linux Kernel（Landlock · seccomp · cgroup v2 · namespaces 可选）　/　macOS XNU（Seatbelt）</text>
+  <text x="750" y="1101" text-anchor="middle" class="bd">Linux Kernel（namespaces 必需 · Landlock 可选 · seccomp · cgroup v2）　/　macOS XNU（Seatbelt）</text>
 
   <!-- Arrows: entry -> binary -->
   <line x1="214" y1="214" x2="214" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>

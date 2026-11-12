@@ -1088,8 +1088,8 @@ mod tests {
 
     fn test_backend_and_snapshot() -> Option<(ExecBackend, Arc<PolicySnapshot>)> {
         let probe = crate::capabilities::probe().unwrap();
-        if !probe.landlock_ok || !probe.nnp_ok || !probe.seccomp_ok {
-            eprintln!("SKIP reason=lifecycle ownership test requires Landlock/NNP/seccomp");
+        if !probe.namespace_ok || !probe.nnp_ok || !probe.seccomp_ok {
+            eprintln!("SKIP reason=lifecycle ownership test requires namespace/NNP/seccomp");
             return None;
         }
         let snapshot = crate::policy::PolicyCompiler::new(None)

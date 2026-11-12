@@ -1,5 +1,5 @@
 use super::{invalid, FsBackend, PolicyError, TmpMode, UnixMode};
-use crate::capabilities::{Degrade, NetMode};
+use crate::capabilities::{Degrade, LandlockMode, NetMode};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -9,6 +9,7 @@ pub(super) struct Document {
     pub name: Option<String>,
     pub extends: Option<String>,
     pub abi_required: Option<u32>,
+    pub landlock: Option<LandlockMode>,
     pub supervisor_required: Option<bool>,
     pub fs: Option<Fs>,
     pub net: Option<Net>,

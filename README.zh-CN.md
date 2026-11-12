@@ -7,16 +7,18 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 - **CLI：** 启动并隔离整个 Agent 应用（JiuwenSwarm、Hermes、OpenClaw 等）。
 - **Python SDK：** 在隔离环境中执行工具调用、AI 生成代码等高风险操作。
 
-后端覆盖 Linux（Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 MicroVM（firecracker）。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
+后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）与 macOS 26 arm64（Seatbelt）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
 
 ## 平台支持
 
 | 平台 | 强制机制 |
 |---|---|
-| Linux AArch64 / x86_64 | Landlock、seccomp、cgroup v2；静态 musl Runtime |
+| Linux AArch64 / x86_64 | user/mount namespace、可选 Landlock、seccomp、cgroup v2；静态 musl Runtime |
 | macOS 26 arm64 | 原生 Seatbelt Runtime |
 
 不支持的要求会失败关闭。详见[安全边界](SECURITY.md)与[隔离机制](docs/enforcement.md)。
+
+Linux 始终使用 namespace 文件系统隔离；`landlock = "auto"` 默认在可用时叠加 Landlock，`required` 要求该增强层可用，`off` 仅关闭增强层。详见[策略模式](docs/policy.md)和[待执行的 namespace 测试计划](docs/namespace-testing.md)。
 
 在 macOS 上，已启动的任务目前会因无法确认完整后代清理而抛出 `CleanupError`。若已观察到执行结果，可从 `error.details["result"]` 查看退出原因及有界输出；清理仍未确认，scratch 会保留。
 

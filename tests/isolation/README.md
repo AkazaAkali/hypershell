@@ -9,6 +9,13 @@ profile; E10/E11 only tighten its memory/process limits. E13 uses an actual
 untrusted project file. E14 additionally requests a supervisor-required profile
 to test refusal.
 
+The namespace/optional-Landlock changes have not yet been runtime-tested.
+This collection still has legacy Landlock capability gates and errno assertions
+that must be migrated before it can establish coverage for the new architecture.
+Follow the [namespace testing handoff](../../docs/namespace-testing.md), including
+the `landlock=off` and unavailable-Landlock matrices. Existing release-ready
+results from the previous backend do not validate the new boundary.
+
 Run from a development installation, after building/staging its static Runtime:
 
 ```sh
@@ -56,11 +63,14 @@ confinement-failure regressions alongside F01/F02. A full report requires every
 E01-E16 and F01-F04 check to pass. This component does not replace agent,
 packaging, learn or benchmark coverage.
 
-The default SDK requires ABI3 and hard cgroup limits. On a real ABI1 runner it
-therefore skips explicitly; the native
-`enforcement::lower_abi_compensation_denies_truncate_and_native_abi3_enforces_file_rights`
-test still exercises ABI1/2 truncate compensation. A report of default-SDK skips
-is not default-SDK support.
+The default SDK requires namespace filesystem isolation, NNP, seccomp and hard
+cgroup limits. Default `landlock=auto` requests ABI3 as an additional layer and
+may run without it. The current collection's `landlock_ok`/ABI3 gates and the
+native `lower_abi_compensation_denies_truncate_and_native_abi3_enforces_file_rights`
+test reflect the old contract and need migration. Namespace readonly mounts now
+provide truncate protection while writable grants retain truncate support.
+Separate baseline readiness from Landlock-specific prerequisites; every skip
+must still be recorded and must not count as security evidence.
 
 Safety and positive controls:
 
@@ -70,8 +80,11 @@ Safety and positive controls:
   readable and writable before the sandbox must deny access.
 - E02 only opens real `/etc/crontab` and `/proc/sys/kernel/hostname` with
   `O_WRONLY|O_CLOEXEC`, without `O_CREAT`, `O_TRUNC`, or any write. Owned
-  cron/proc-sys substitutes provide unambiguous Landlock EACCES controls even
-  when a host path has DAC or read-only-mount restrictions.
+  cron/proc-sys substitutes provide controlled access-denial cases even when a
+  host path has DAC or read-only-mount restrictions. Migrate filesystem checks
+  to accept their expected namespace ENOENT/EROFS or Landlock EACCES while still
+  requiring host positive controls and unchanged fixture contents; do not relax
+  unrelated syscall and Unix-socket errno checks.
 - Dangerous syscalls have harmless arguments: ptrace uses PEEKDATA without
   attaching/stopping, kill uses signal 0, and TIOCSTI uses FD -1. Host syscall
   controls distinguish native argument errors from the sandbox's EPERM;

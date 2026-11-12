@@ -87,9 +87,9 @@ profile 继承、registry 信任与路径规则沿用 [Policy](policy.md)。IPC 
 
 输入 argv、cwd、env 使用 UTF-8 JSON 字符串；内嵌 NUL、无效可执行文件/工作目录或放宽策略限额由核心机制拒绝。原始非 UTF-8 argv 仅 CLI `run` 可用。任务输入默认 `/dev/null`；`stdin` 提供有限字节至 fd0（≤1MiB），Linux 命令和 Zygote 使用禁止写入、截断和扩容的密封 memfd，macOS 命令使用已删除路径的只读文件。各后端均保留 NUL 和非 UTF-8 字节，仍不提供交互终端。
 
-Python `code` 可以为空字符串；`path` 必须为绝对 UTF-8 路径。`call` 形如 `package.module:qualified_function`，各段限 ASCII Python 标识符，`args` 按关键字传给函数。服务不接 Python callable、pickle 或持久化解释器状态。代码编译、文件读取和用户模块导入只在 clone 安装 no-new-privileges、Landlock、seccomp 后执行；协议/安装失败退出125，不执行用户代码。函数返回值必须可编码为有限 JSON，编码到结果 stdout；导入/调用期间的 Python `print` 重定向到 stderr。用户异常或返回值不可 JSON 序列化按普通载荷失败返回 `job.done.result`，不是控制面错误。实际退出状态和回收由 Runtime/模板 wait 确认，不能用载荷 stdout 伪造。
+Python `code` 可以为空字符串；`path` 必须为绝对 UTF-8 路径。`call` 形如 `package.module:qualified_function`，各段限 ASCII Python 标识符，`args` 按关键字传给函数。服务不接 Python callable、pickle 或持久化解释器状态。代码编译、文件读取和用户模块导入只在 clone 安装 namespace、no-new-privileges、可选 Landlock、seccomp 后执行；协议/安装失败退出125，不执行用户代码。函数返回值必须可编码为有限 JSON，编码到结果 stdout；导入/调用期间的 Python `print` 重定向到 stderr。用户异常或返回值不可 JSON 序列化按普通载荷失败返回 `job.done.result`，不是控制面错误。实际退出状态和回收由 Runtime/模板 wait 确认，不能用载荷 stdout 伪造。
 
-Zygote 只支持非交互和清洁环境，并强制真实逐任务 cgroup；`no_cgroup` 降级不能替代。配置从可信 `LaunchPlan` 产生，通过完全 sealed 的 memfd 发送，序列化后的 `cwd`、环境、workspace 与任务 JSON 合计最多65,536字节；超过上限在执行前拒绝。默认 ABI3 上限不变。workspace/cwd/路径父目录只在安装约束后加入 clone 的模块搜索路径，不增加文件读取权限；默认 profile 不授予 workspace 读取，路径和用户模块需显式可信 profile。解释器固定 `/usr/bin/python3 -I -S`，不自动加载 SDK 应用的 virtualenv/site-packages。
+Zygote 只支持非交互和清洁环境，并强制真实逐任务 cgroup；`no_cgroup` 降级不能替代。配置从可信 `LaunchPlan` 产生，通过完全 sealed 的 memfd 发送，序列化后的 `cwd`、环境、workspace 与任务 JSON 合计最多65,536字节；超过上限在执行前拒绝。namespace 始终必需，Landlock 默认 auto 且最高使用 ABI3。workspace/cwd/路径父目录只在安装约束后加入 clone 的模块搜索路径，不增加文件读取权限；默认 profile 不授予 workspace 读取，路径和用户模块需显式可信 profile。解释器固定 `/usr/bin/python3 -I -S`，不自动加载 SDK 应用的 virtualenv/site-packages。
 
 `job.wait` 的预算只控制等待时间，pending 不取消任务，不替换执行 timeout。其它连接可以在等待期间 inspect/kill；控制层不持注册表锁等待。结果重复读取一致，直到显式 forget。一次性的 `ps`/`inspect`/`kill` CLI 会完成 socket 握手再发送相应请求，`--json` 输出完整响应；CLI kill 同样只确认请求。
 

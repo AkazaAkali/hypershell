@@ -34,7 +34,7 @@ fn observed_kernel() -> &'static ProbeReport {
         PROBE.get_or_init(|| capabilities::probe().expect("probe clone-confinement kernel"));
     assert!(
         std::env::var_os("HYPERSHELL_REQUIRE_ZYGOTE_CONFINEMENT").is_none()
-            || (report.landlock_ok && report.nnp_ok && report.seccomp_ok),
+            || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
         "required zygote confinement is unavailable: {report:?}"
     );
     report
@@ -42,11 +42,11 @@ fn observed_kernel() -> &'static ProbeReport {
 
 fn delegated_kernel() -> Option<&'static ProbeReport> {
     let report = observed_kernel();
-    if report.landlock_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
+    if report.namespace_ok && report.nnp_ok && report.seccomp_ok && report.cgroup_writable {
         return Some(report);
     }
     let reason = format!(
-        "clone confinement needs Landlock/NNP/seccomp and actual user delegation; report={report:?}"
+        "clone confinement needs namespaces/NNP/seccomp and actual user delegation; report={report:?}"
     );
     assert!(
         std::env::var_os(REQUIRE).is_none()
@@ -219,9 +219,10 @@ fn assert_prepared_limits(policy: &ClonePolicy) -> PathBuf {
 
 fn assert_confined(probe: &ConfinedProbe, expected_leaf: &Path, kernel: &ProbeReport) {
     assert!(probe.no_new_privs);
-    assert!(probe.landlock);
+    assert!(probe.namespace);
+    assert_eq!(probe.landlock, probe.enforcement_report.landlock_enabled);
     assert!(probe.seccomp);
-    assert!(probe.filesystem_denied, "Landlock must deny /etc/shadow");
+    assert!(probe.filesystem_denied, "namespace sandbox must hide /etc/shadow");
     assert!(probe.seccomp_denied, "seccomp must deny setsid");
     assert!(
         probe.template_protected,
@@ -238,7 +239,7 @@ fn assert_confined(probe: &ConfinedProbe, expected_leaf: &Path, kernel: &ProbeRe
         probe
             .enforcement_report
             .observed_abi
-            .min(kernel.abi.unwrap())
+            .min(kernel.abi.unwrap_or(0))
             .min(3)
     );
     assert_reaped(probe.pid);
@@ -384,7 +385,7 @@ fn an_unsubmitted_policy_cleans_its_empty_leaf_without_changing_the_template() {
 #[test]
 fn no_cgroup_degradation_and_fabricated_probe_claims_cannot_launch_a_clone() {
     let kernel = observed_kernel();
-    if kernel.cgroup_writable || !kernel.landlock_ok || !kernel.nnp_ok || !kernel.seccomp_ok {
+    if kernel.cgroup_writable || !kernel.namespace_ok || !kernel.nnp_ok || !kernel.seccomp_ok {
         eprintln!(
             "SKIP reason=clone missing-delegation regression needs confinement without delegation"
         );

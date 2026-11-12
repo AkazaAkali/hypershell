@@ -30,13 +30,13 @@ fn kernel() -> Option<&'static ProbeReport> {
     let probe = PROBE.get_or_init(|| capabilities::probe().expect("probe audit test kernel"));
     assert!(
         std::env::var_os("HYPERSHELL_REQUIRE_AUDIT_CGROUP").is_none()
-            || (probe.landlock_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable),
+            || (probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable),
         "required audit test lacks mandatory isolation or actual cgroup delegation: {probe:?}"
     );
-    if probe.landlock_ok && probe.nnp_ok && probe.seccomp_ok {
+    if probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok {
         Some(probe)
     } else {
-        eprintln!("SKIP reason=Landlock/NNP/seccomp unavailable; report={probe:?}");
+        eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={probe:?}");
         None
     }
 }

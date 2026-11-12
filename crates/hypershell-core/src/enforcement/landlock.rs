@@ -6,8 +6,8 @@
 //! creation. New character/block device nodes remain denied even with root's
 //! CAP_MKNOD; explicit access to existing devices is a caller-granted capability.
 
+use super::namespace::NamespacePlan;
 use super::LaunchError;
-use crate::filesystem::PreparedFilesystem;
 use std::{
     ffi::CString,
     io,
@@ -44,10 +44,7 @@ struct PathBeneathAttr {
     parent_fd: i32,
 }
 
-pub(super) fn compile(
-    filesystem: &PreparedFilesystem,
-    actual_abi: u32,
-) -> Result<OwnedFd, LaunchError> {
+pub(super) fn compile(namespace: &NamespacePlan, actual_abi: u32) -> Result<OwnedFd, LaunchError> {
     let handled = handled_access(actual_abi)?;
     let attributes = RulesetAttr {
         handled_access_fs: handled,
@@ -66,55 +63,44 @@ pub(super) fn compile(
     }
     // SAFETY: successful create_ruleset returns a fresh owned descriptor.
     let ruleset = super::internal_fd(unsafe { OwnedFd::from_raw_fd(fd as i32) })?;
-    for (paths, writable) in [
-        (filesystem.readonly(), false),
-        (filesystem.writable(), true),
-    ] {
-        for path in paths {
-            let opened = match filesystem.pin_scratch_grant(path)? {
-                Some(opened) => opened,
-                None => open_path(path).map_err(|error| {
-                    LaunchError::InvalidPlan(format!(
-                        "cannot open Landlock path {} without symlinks: {error}",
-                        path.display()
-                    ))
-                })?,
-            };
-            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: the path fd is live and stat points to writable storage.
-            if unsafe { libc::fstat(opened.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            // SAFETY: successful fstat initialized all fields.
-            let stat = unsafe { stat.assume_init() };
-            if path == Path::new("/dev/null") {
-                validate_null_device(&stat).map_err(|error| {
-                    LaunchError::InvalidPlan(format!("invalid /dev/null capability: {error}"))
-                })?;
-            }
-            let directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
-            let attributes = PathBeneathAttr {
-                allowed_access: allowed_access(handled, writable, directory),
-                parent_fd: opened.as_raw_fd(),
-            };
-            // SAFETY: the packed attribute contains a live O_PATH descriptor;
-            // the ruleset keeps its own object reference after this call.
-            if unsafe {
-                libc::syscall(
-                    libc::SYS_landlock_add_rule,
-                    ruleset.as_raw_fd(),
-                    RULE_PATH_BENEATH,
-                    &attributes,
-                    0,
-                )
-            } < 0
-            {
-                return Err(LaunchError::InvalidPlan(format!(
-                    "cannot add Landlock path {}: {}",
-                    path.display(),
-                    io::Error::last_os_error()
-                )));
-            }
+    // Both layers must refer to the same pinned objects. Reopening policy
+    // paths here could attach Landlock to a replacement after namespace
+    // preparation, making the two compiled permission sets disagree.
+    for (path, writable, opened) in namespace.grants() {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the path fd is live and stat points to writable storage.
+        if unsafe { libc::fstat(opened, stat.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: successful fstat initialized all fields.
+        let stat = unsafe { stat.assume_init() };
+        if path == Path::new("/dev/null") {
+            validate_null_device(&stat).map_err(|error| {
+                LaunchError::InvalidPlan(format!("invalid /dev/null capability: {error}"))
+            })?;
+        }
+        let directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let attributes = PathBeneathAttr {
+            allowed_access: allowed_access(handled, writable, directory),
+            parent_fd: opened,
+        };
+        // SAFETY: the packed attribute contains a live O_PATH descriptor;
+        // the ruleset keeps its own object reference after this call.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset.as_raw_fd(),
+                RULE_PATH_BENEATH,
+                &attributes,
+                0,
+            )
+        } < 0
+        {
+            return Err(LaunchError::InvalidPlan(format!(
+                "cannot add Landlock path {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            )));
         }
     }
     Ok(ruleset)
@@ -165,7 +151,7 @@ fn allowed_access(handled: u64, writable: bool, directory: bool) -> u64 {
 /// compilation. A concurrent symlink replacement therefore fails closed.
 /// Landlock grants attach to these opened objects, including across renames;
 /// this does not promise immutable names in a concurrently modified hierarchy.
-fn open_path(path: &Path) -> io::Result<OwnedFd> {
+pub(super) fn open_path(path: &Path) -> io::Result<OwnedFd> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -363,7 +349,8 @@ tmp = "host"
             .unwrap();
         let filesystem = crate::filesystem::prepare(&snapshot).unwrap();
         for abi in 1..=(actual_abi as u32).min(3) {
-            let ruleset = compile(&filesystem, abi).unwrap();
+            let namespace = NamespacePlan::prepare(&filesystem).unwrap();
+            let ruleset = compile(&namespace, abi).unwrap();
             assert!(ruleset.as_raw_fd() >= 3);
             // SAFETY: the ruleset descriptor is live; F_GETFD has no argument.
             let flags = unsafe { libc::fcntl(ruleset.as_raw_fd(), libc::F_GETFD) };
@@ -374,7 +361,8 @@ tmp = "host"
         }
         fs::remove_file(root.join("read-file")).unwrap();
         assert!(matches!(
-            compile(&filesystem, actual_abi as u32),
+            NamespacePlan::prepare(&filesystem)
+                .and_then(|namespace| compile(&namespace, actual_abi as u32)),
             Err(LaunchError::InvalidPlan(_))
         ));
         fs::remove_dir_all(root).unwrap();

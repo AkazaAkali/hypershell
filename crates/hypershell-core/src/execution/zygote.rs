@@ -92,6 +92,7 @@ pub struct ConfinedProbe {
     pub id: u64,
     pub pid: u32,
     pub no_new_privs: bool,
+    pub namespace: bool,
     pub landlock: bool,
     pub seccomp: bool,
     pub filesystem_denied: bool,
@@ -113,6 +114,7 @@ struct ConfinedReply {
     id: u64,
     pid: u32,
     no_new_privs: bool,
+    namespace: bool,
     landlock: bool,
     seccomp: bool,
     filesystem_denied: bool,
@@ -616,9 +618,7 @@ impl TemplateProcess {
         let result = (|| {
             policy.attach(pid).map_err(io::Error::other)?;
             let rights = policy.transfer_fds().map_err(io::Error::other)?;
-            let packet = serde_json::to_vec(
-                &serde_json::json!({"schema":1,"op":"confine_probe","id":id,"seccomp_instructions":enforcement_report.seccomp_instructions}),
-            )?;
+            let packet = serde_json::to_vec(&policy.confinement_header("confine_probe", id))?;
             let deadline = Instant::now() + TIMEOUT;
             zygote_transport::send(spare.channel.as_raw_fd(), &packet, &rights, deadline)?;
             let (bytes, received) =
@@ -633,7 +633,8 @@ impl TemplateProcess {
                 || reply.id != id
                 || reply.pid != pid
                 || !reply.no_new_privs
-                || !reply.landlock
+                || !reply.namespace
+                || reply.landlock != enforcement_report.landlock_enabled
                 || !reply.seccomp
             {
                 return Err(invalid("invalid clone confinement proof"));
@@ -685,6 +686,7 @@ impl TemplateProcess {
             id,
             pid,
             no_new_privs: reply.no_new_privs,
+            namespace: reply.namespace,
             landlock: reply.landlock,
             seccomp: reply.seccomp,
             filesystem_denied: reply.filesystem_denied,
@@ -1046,7 +1048,7 @@ mod tests {
         };
         use std::{fs::File, sync::Arc};
         let probe = capabilities::probe().unwrap();
-        if !(probe.landlock_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable) {
+        if !(probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable) {
             assert!(
                 std::env::var_os("HYPERSHELL_REQUIRE_CGROUP_TESTS").is_none()
                     && std::env::var_os("HYPERSHELL_REQUIRE_ZYGOTE_CONFINEMENT").is_none(),
@@ -1119,11 +1121,7 @@ max_processes=4
                         .into(),
                 );
             }
-            let header = serde_json::to_vec(&serde_json::json!({
-                "schema":1,"op":"run","id":1,
-                "seccomp_instructions":policy.report().seccomp_instructions
-            }))
-            .unwrap();
+            let header = serde_json::to_vec(&policy.confinement_header("run", 1)).unwrap();
             let deadline = Instant::now() + TIMEOUT;
             zygote_transport::send(spare.channel.as_raw_fd(), &header, &rights, deadline).unwrap();
             drop(rights);
@@ -1212,8 +1210,8 @@ max_processes=4
                 format!(
                     "import time\n{}",
                     patch(
-                        "_install_confinement(descriptors[0], program)",
-                        "_install_confinement(descriptors[0], program)\n        time.sleep(30)"
+                        "_install_confinement(ruleset_fd, program)",
+                        "_install_confinement(ruleset_fd, program)\n        time.sleep(30)"
                     )
                 )
             } else {

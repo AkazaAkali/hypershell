@@ -2,27 +2,37 @@
 
 ## 当前状态
 
-Linux 的 `filesystem::prepare` 直接分派 plain/scratch；没有 PlainBackend/WorkspaceBackend 类型。workspace 策略值仍返回 Unsupported。macOS 当前仅支持其 Seatbelt scratch/private 组合，不继承下文 Linux Landlock 保证。两平台副本与逐文件 commit/discard 的设计、独占前提及部分恢复语义尚未实现。
+Linux 的 `filesystem::prepare` 直接分派 plain/scratch；没有 PlainBackend/WorkspaceBackend 类型。workspace 策略值仍返回 Unsupported。plain/scratch 管理目录来源与生命周期；Linux 的隔离机制统一为 user/mount namespace，并按 `landlock=auto|required|off` 选择附加限制。macOS 当前仅支持其 Seatbelt scratch/private 组合，不继承下文 Linux namespace 保证。两平台副本与逐文件 commit/discard 的设计、独占前提及部分恢复语义尚未实现。
 
 ## 接口与 plain
 
-`filesystem::prepare` 在不受限制的父进程中生成 `PreparedFilesystem`，保存有效只读/可写授权根和工作根。字段私有，只提供 getter；准备成功不是已安装隔离的证明。`LaunchPlan::compile_enforcement` 调用后端，再以其授权根实际构建 Landlock ruleset，子进程仍须完成安装和 ready/go 握手。
+`filesystem::prepare` 在不受限制的父进程中生成 `PreparedFilesystem`，保存有效只读/可写授权根和工作根。字段私有，只提供 getter；准备成功不是已安装隔离的证明。`LaunchPlan::compile_enforcement` 调用后端，再固定授权对象、构建 namespace 挂载计划、按模式构建可选的 Landlock ruleset；子进程仍须完成安装和 ready/go 握手。namespace 不能建立时拒绝执行，不回退为仅有 Landlock 的路径。
 
-`PlainBackend` 保留 snapshot 的原始路径与目录所有权，不创建或删除调用方工作目录。`WorkspaceBackend` 与策略值 `fs.backend="workspace"` 留作占位，执行明确返回 `Unsupported`。scratch/private tmp 仍拒绝执行。
+plain 保留 snapshot 的原始路径与目录所有权，不创建或删除调用方工作目录。`fs.backend="workspace"` 留作占位，执行明确返回 `Unsupported`。scratch/private tmp 已接入目录生命周期与隔离计划。
 
 ## scratch 生命周期
 
 CompileContext 的 `job_scratch` 作为规范化 `job_scratch_root` 保存在不可变 snapshot 并纳入 hash。调用方为每个并行任务选择不同的、尚不存在的目录，父目录必须存在。ScratchBackend 只独占 mkdir(0700)，已存在的文件、目录或 symlink 一律拒绝且不接管/删除。相同 snapshot 可以在上次清理完成后顺序重用；并行准备同一路径拒绝。
 
-scratch 的 writable 授权必须位于任务根内，唯一的标准设备例外是有效策略中显式声明的精确路径 `/dev/null`；其他任务根外的 writable 仍被拒绝，readonly 系统路径按策略保留。该例外不隐式增加授权、不允许 `/dev` 宽授权，项目 deny 仍可移除 `/dev/null`。Landlock 构造规则时在实际授权的固定 FD 上校验字符设备及设备号 `1:3`，校验失败则拒绝执行，见 [内核执行规则](enforcement.md)。默认 cwd 是 scratch 根。准备后的计划拥有目录 lease：未提交或编译失败时删除；fork 后标记 Active，只有进程树确认回收后才允许显式清理。回收失败保留目录并报告错误，不在后代仍可能运行时递归删除。
+scratch 的 writable 授权必须位于任务根内，唯一的标准设备例外是有效策略中显式声明的精确路径 `/dev/null`；其他任务根外的 writable 仍被拒绝，readonly 系统路径按策略保留。该例外不隐式增加授权、不允许 `/dev` 宽授权，项目 deny 仍可移除 `/dev/null`。namespace 准备时在实际授权的固定 FD 上校验设备类型与设备号，校验失败则拒绝执行；启用 Landlock 时仍使用相同授权对象，见 [内核执行规则](enforcement.md)。默认 cwd 是 scratch 根。准备后的计划拥有目录 lease：未提交或编译失败时删除；fork 后标记 Active，只有进程树确认回收后才允许显式清理。回收失败保留目录并报告错误，不在后代仍可能运行时递归删除。
 
-Landlock 对 scratch 内授权从 lease 固定的根 FD 相对打开，不按可替换的完整名字重新绑定。删除同样以 parent/root FD 与 dev/ino/uid 校验为基础，迭代遍历并用 unlinkat 删除，不跟随 symlink、不 chmod 普通文件，不递归越过设备/owner 边界。根重命名或替换会报告错误且保留替换目标。必要时用 fchmodat2(AT_EMPTY_PATH) 恢复已固定目录的 owner 权限；生产 6.6 支持该操作，旧内核/外层 filter 无法恢复时明确报告清理失败。
+隔离计划对 scratch 内授权从 lease 固定的根 FD 相对打开，不按可替换的完整名字重新绑定。删除同样以 parent/root FD 与 dev/ino/uid 校验为基础，迭代遍历并用 unlinkat 删除，不跟随 symlink、不 chmod 普通文件，不递归越过设备/owner 边界。根重命名或替换会报告错误且保留替换目标。必要时用 fchmodat2(AT_EMPTY_PATH) 恢复已固定目录的 owner 权限；生产 6.6 支持该操作，旧内核/外层 filter 无法恢复时明确报告清理失败。
 
 ## private tmp
 
 `tmp=private` 在任务根下创建 `tmp`（0700），三个环境变量 `TMPDIR`/`TMP`/`TEMP` 在合并调用方环境后强制指向该目录。两种后端都要求该路径已被 snapshot 的 writable 授权覆盖，准备过程不额外增加授权。plain/private 同样持有独占任务根，但默认 cwd 仍是宿主 workspace，退出后保留 workspace。
 
-这是 ABI3/rootless 的目录与 Landlock 隔离，不使用 mount/user namespace，不把硬编码 `/tmp` 重定向。宿主 `/tmp`、`/var/tmp`、`/dev/shm` 根及其祖先的 readonly/writable 宽授权被拒绝，包含 canonical symlink 别名；显式授权的 workspace 子树保持原有权限，即使位于 `/tmp` 下。未获授权的宿主临时文件访问被 Landlock 拒绝。private tmp 的对象 FD 与身份也会固定，路径置换不重新授权到替换目标。
+private tmp 仍不把硬编码 `/tmp` 重定向；载荷应使用上述环境变量。宿主 `/tmp`、`/var/tmp`、`/dev/shm` 根及其祖先的 readonly/writable 宽授权被拒绝，包含 canonical symlink 别名；显式授权的 workspace 子树保持原有权限，即使位于 `/tmp` 下。namespace 只暴露授权对象及必要的空路径骨架，未授权宿主临时文件在新根下不可达。private tmp 的对象 FD 与身份也会固定，路径置换不重新授权到替换目标。`landlock="off"` 不改变这些基础限制。
+
+## namespace 文件系统视图
+
+子进程建立独立 user/mount namespace，在空根中挂载固定的授权对象，切换根并断开旧根。只读授权用只读挂载实现，可写授权保留受允许对象的写入能力；空目录骨架不授予宿主同名目录的内容访问权。目录授权覆盖其内容，宿主侧修改仍可通过这些共享对象被载荷观察到，这不是文件系统快照。
+
+基础边界同时依赖挂载权限、放弃 capabilities、`no_new_privs`、seccomp 和执行前关闭外部文件描述符。实现拒绝无法安全表达的 grant，不允许依靠可选 Landlock 补救 namespace 漏出的路径。完整安装步骤与限制见 [enforcement](enforcement.md)，待执行的兼容性与越界检查见 [测试交接文档](namespace-testing.md)。
+
+授权路径必须是 UTF-8 绝对规范路径；拒绝 `/`、`/proc`、`/sys` 及其子路径和危险伪文件系统。对象限目录、普通文件及身份正确的精确 `/dev/null`、`/dev/tty`；scratch 的可写范围仍受前述独立约束。最多支持 245 个授权根。目录 grant 内已存在子挂载时拒绝准备，典型宿主的宽 `/dev` 授权因此不能安装。普通目录授权使用 NODEV，即使包含设备节点也不授予设备打开能力；仅精确校验过的两个标准设备挂载例外。源挂载以非递归方式克隆，避免后来新增的子挂载进入视图；这是明确的兼容性限制，不声称透明复制宿主所有挂载布局。
+
+嵌套授权按父路径优先挂载，后续目标必须在已挂载父对象内真实存在且不经过 symlink；目标缺失或变化会失败，不在宿主授权源内创建路径。`/bin`、`/sbin`、`/lib`、`/lib64` 只在宿主存在标准链接且其目标或目标下的对象已被授权时合成，链接本身不额外暴露宿主对象。namespace 的 staging 使用自有且权限精确为 0700 的空目录，释放时校验对象身份并非递归删除；它与任务 scratch 是不同的资源。不支持 real/effective UID 或 GID 不同的 setuid 包装启动；删除 owner 权限位的异常 umask 也会使 staging 准备失败。
 
 
 ## macOS scratch 清理

@@ -29,7 +29,7 @@ struct LandlockRulesetAttr {
 type WireReport = [i32; 7];
 const WIRE_SIZE: usize = size_of::<WireReport>();
 
-pub(super) struct KernelProbe {
+pub(crate) struct KernelProbe {
     pub abi: Option<u32>,
     pub nnp_ok: bool,
     pub landlock_ok: bool,
@@ -39,7 +39,7 @@ pub(super) struct KernelProbe {
     pub issues: Vec<ProbeIssue>,
 }
 
-pub(super) fn probe() -> io::Result<KernelProbe> {
+pub(crate) fn probe() -> io::Result<KernelProbe> {
     let wire = isolated(child_probe, Duration::from_secs(3))?;
     Ok(decode_report(wire))
 }
