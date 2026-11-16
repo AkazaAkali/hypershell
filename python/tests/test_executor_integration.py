@@ -171,8 +171,10 @@ def test_runtime_installs_policy_before_user_code(executor_environment):
         " try: socket.socket(family,socket.SOCK_STREAM)\n"
         " except OSError as error: assert error.errno in (errno.EACCES,errno.EPERM)\n"
         " else: raise AssertionError('network allowed')\n"
+        # The mount namespace exposes only granted paths, so an ungranted host
+        # file is absent (ENOENT); a granted-but-protected one is still EACCES.
         "try: open('/etc/shadow').read()\n"
-        "except PermissionError: pass\n"
+        "except (PermissionError, FileNotFoundError): pass\n"
         "else: raise AssertionError('protected file readable')\n"
         "print('isolated')\n"
     )

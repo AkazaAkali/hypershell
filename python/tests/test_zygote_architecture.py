@@ -31,9 +31,23 @@ def test_native_diagnostic_uses_its_own_syscall_numbers(machine, numbers):
         "g['_SYSCALL'] = denied\n"
         "g['_PRCTL'] = lambda operation, *arguments: {39: 1, 21: 2}[operation]\n"
         "g['os'].open = unreadable\n"
-        "report = t['_fixed_confinement_diagnostic'](12345)\n"
+        "report = t['_fixed_confinement_diagnostic'](\n"
+        "    12345, namespace_installed=True, landlock=True)\n"
         "assert all(report.values()), report\n"
-        "print(json.dumps({'selected': selected, 'calls': calls}))\n"
+        "native_calls = list(calls)\n"
+        # Landlock is optional: the report states the selected mode as given.
+        "report = t['_fixed_confinement_diagnostic'](\n"
+        "    12345, namespace_installed=True, landlock=False)\n"
+        "assert report.pop('landlock') is False and all(report.values()), report\n"
+        # The namespace is mandatory: a missing one is never a valid report.
+        "try:\n"
+        "    t['_fixed_confinement_diagnostic'](\n"
+        "        12345, namespace_installed=False, landlock=True)\n"
+        "except t['TemplateError'] as error:\n"
+        "    assert str(error) == 'confinement_diagnostic_failed'\n"
+        "else:\n"
+        "    raise AssertionError('diagnostic accepted a missing namespace')\n"
+        "print(json.dumps({'selected': selected, 'calls': native_calls}))\n"
     )
     assert stderr == b""
     assert json.loads(stdout) == {"selected": numbers, "calls": numbers[1:]}

@@ -1,4 +1,8 @@
-"""Private job protocol: genuine install, sealed JSON, stdio, and go barrier."""
+"""Private job protocol: genuine install, sealed JSON, stdio, and go barrier.
+
+Every job installs the mandatory mount namespace from a sealed plan. Landlock
+is the optional second layer, so the positive paths run with and without it.
+"""
 
 from contextlib import contextmanager
 import array
@@ -6,6 +10,8 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import struct
+import sysconfig
 import tempfile
 import socket
 
@@ -20,9 +26,16 @@ from test_zygote_confinement import (
 )
 from test_zygote_template import RUNTIME_FD_SOURCE, SOURCE, run_helper
 
+LANDLOCK_MODES = pytest.mark.parametrize(
+    "landlock", [False, True], ids=["namespace", "namespace+landlock"])
 
-def _ruleset():
-    """A genuine read-root ruleset; full policy denial tests live in Rust/SDK."""
+
+def _ruleset(parents):
+    """A genuine ruleset that keeps file reads inside the pinned grants.
+
+    The rules use the namespace plan's own source descriptors, as the Runtime
+    does; full policy denial tests live in Rust/SDK.
+    """
     if os.uname().machine not in ("x86_64", "aarch64"):
         pytest.fail("native confinement requires x86_64 or AArch64")
     libc = ctypes.CDLL(None, use_errno=True)
@@ -31,24 +44,22 @@ def _ruleset():
     descriptor = libc.syscall(ctypes.c_long(444), ctypes.byref(handled),
                               ctypes.c_size_t(8), ctypes.c_uint(0))
     if descriptor < 0:
-        pytest.fail(f"Landlock create_ruleset unavailable: errno={ctypes.get_errno()}")
+        reason = f"Landlock create_ruleset unavailable: errno={ctypes.get_errno()}"
+        if os.environ.get("HYPERSHELL_REQUIRE_ZYGOTE_CONFINEMENT"):
+            pytest.fail(reason)
+        pytest.skip(reason)
 
-    class PathRule(ctypes.Structure):
-        _pack_ = 1
-        _fields_ = [("allowed", ctypes.c_uint64), ("parent", ctypes.c_int32)]
-
-    parent = os.open("/", os.O_PATH | os.O_CLOEXEC)
     try:
-        rule = PathRule(handled.value, parent)
-        result = libc.syscall(ctypes.c_long(445), ctypes.c_int(descriptor),
-                              ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint(0))
-        assert result == 0, ctypes.get_errno()
+        for parent in parents:
+            # struct landlock_path_beneath_attr is packed: u64 access, s32 fd.
+            rule = ctypes.create_string_buffer(struct.pack("=Qi", handled.value, parent))
+            result = libc.syscall(ctypes.c_long(445), ctypes.c_int(descriptor),
+                                  ctypes.c_int(1), rule, ctypes.c_uint(0))
+            assert result == 0, ctypes.get_errno()
         return descriptor
     except BaseException:
         os.close(descriptor)
         raise
-    finally:
-        os.close(parent)
 
 
 def _payload(job, *, cwd="/", env=None, workspace=None):
@@ -63,22 +74,64 @@ def _sealed(data, *, sealed=True):
     return _bpf(data, sealed=sealed)
 
 
+def _grant(path, *, writable=False):
+    return {"path": os.path.realpath(path), "writable": writable,
+            "directory": True, "device": False}
+
+
+def _mounts(grants=()):
+    """The job's whole filesystem: the interpreter library plus test grants.
+
+    The library roots are granted read-only and explicitly, like the Runtime's
+    own profile does; nothing else of the host is visible to the job.
+    """
+    library = {os.path.realpath(sysconfig.get_path(name)) for name in ("stdlib", "platstdlib")}
+    mounts = [_grant(path) for path in library] + list(grants)
+    # The plan lists parents before children.
+    return sorted(mounts, key=lambda mount: (mount["path"].count("/"), mount["path"]))
+
+
 @contextmanager
-def _job(template, payload, *, stdin=b"", sealed=True, invalid_ruleset=False,
-         descriptor_count=6):
+def _job(template, payload, *, stdin=b"", sealed=True, grants=(), landlock=False,
+         invalid_ruleset=False, plan_sealed=True, descriptor_count=None):
+    """Send one schema 2 run request.
+
+    The descriptor prefix is ``[sealed namespace plan, sealed BPF, optional
+    Landlock ruleset, staging directory, one pinned source per mount]``; a run
+    appends ``[sealed job, stdin, stdout, stderr]``. ``descriptor_count`` maps
+    that exact count to a wrong one.
+    """
     process, channel = template
     pid, job_channel = _spare(process, channel)
     streams = [tempfile.TemporaryFile() for _ in range(3)]
     streams[0].write(stdin)
     streams[0].seek(0)
     encoded = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-    descriptors = [os.open("/dev/null", os.O_RDONLY) if invalid_ruleset else _ruleset(),
-                   _bpf(), _sealed(encoded, sealed=sealed)]
+    mounts = _mounts(grants)
+    plan = {"schema": 1, "uid": os.getuid(), "gid": os.getgid(),
+            "mounts": mounts, "aliases": []}
+    # The installer mounts the synthetic root here, inside its own namespace.
+    staging = tempfile.mkdtemp(prefix="hypershell-zygote-staging-")
+    descriptors = []
     try:
-        rights = descriptors + [stream.fileno() for stream in streams]
-        rights = (rights + rights)[:descriptor_count]
-        _packet(job_channel, {"schema": 1, "op": "run", "id": 42,
-                              "seccomp_instructions": 1}, rights)
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        sources = [os.open(path, flags)
+                   for path in [staging] + [mount["path"] for mount in mounts]]
+        descriptors.extend(sources)
+        prefix = [_sealed(json.dumps(plan).encode(), sealed=plan_sealed), _bpf()]
+        descriptors.extend(prefix)
+        if landlock:
+            prefix.append(os.open("/dev/null", os.O_RDONLY) if invalid_ruleset
+                          else _ruleset(sources[1:]))
+            descriptors.append(prefix[-1])
+        job = _sealed(encoded, sealed=sealed)
+        descriptors.append(job)
+        rights = prefix + sources + [job] + [stream.fileno() for stream in streams]
+        if descriptor_count is not None:
+            rights = (rights + rights)[:descriptor_count(len(rights))]
+        _packet(job_channel, {"schema": 2, "op": "run", "id": 42,
+                              "seccomp_instructions": 1, "landlock": landlock,
+                              "namespace_fds": len(sources)}, rights)
         yield process, channel, pid, job_channel, streams
     finally:
         for descriptor in descriptors:
@@ -86,6 +139,8 @@ def _job(template, payload, *, stdin=b"", sealed=True, invalid_ruleset=False,
         job_channel.close()
         for stream in streams:
             stream.close()
+        # Fails if the installer created anything in the host directory.
+        os.rmdir(staging)
 
 
 def _output(streams):
@@ -106,16 +161,22 @@ def _finish(job, expected_exit=0):
     return _output(streams)
 
 
+@LANDLOCK_MODES
 @pytest.mark.parametrize("spare_template", [SOURCE, RUNTIME_FD_SOURCE], indirect=True)
-def test_code_gets_binary_stdio_and_no_private_descriptors(spare_template):
+def test_code_gets_binary_stdio_and_no_private_descriptors(spare_template, landlock):
     runtime_fds = {int(fd) for fd in os.listdir(f"/proc/{spare_template[0].pid}/fd") if int(fd) > 2}
+    visible = sorted({mount["path"].split("/")[1] for mount in _mounts()})
     code = (
         "import os, sys\n"
         "assert os.getpgrp() == os.getpid()\n"
+        # The new root holds the granted paths only: no /proc, no host tree.
+        f"assert sorted(os.listdir('/')) == {visible!r}, os.listdir('/')\n"
+        # Without /proc, probe every descriptor number the process may hold.
         "fds = []\n"
-        "for name in os.listdir('/proc/self/fd'):\n"
-        "    try: os.fstat(int(name)); fds.append(int(name))\n"
-        "    except OSError: pass\n"
+        "for fd in range(os.sysconf('SC_OPEN_MAX')):\n"
+        "    try: os.fstat(fd)\n"
+        "    except OSError: continue\n"
+        "    fds.append(fd)\n"
         f"assert set(fds) == {{0, 1, 2}} | {runtime_fds!r}, fds\n"
         # Allocate enough callbacks to require new libffi trampoline tables;
         # its import-owned backing FD must remain valid in the disposable child.
@@ -127,13 +188,15 @@ def test_code_gets_binary_stdio_and_no_private_descriptors(spare_template):
         "sys.stderr.buffer.write(b'err\\x00\\xff')\n"
     )
     with _job(spare_template, _payload({"kind": "code", "code": code}),
-              stdin=b"in\x00\xff\n") as job:
+              stdin=b"in\x00\xff\n", landlock=landlock) as job:
         assert job[3].recv(4096) == b"C"
         job[3].send(b"G")
         assert _finish(job) == (b"\n\xff\x00ni", b"err\x00\xff")
 
 
-def test_job_environment_cwd_and_imports_are_prepared_after_install(spare_template, tmp_path):
+@LANDLOCK_MODES
+def test_job_environment_cwd_and_imports_are_prepared_after_install(spare_template, tmp_path,
+                                                                    landlock):
     workspace = tmp_path / "workspace"
     scratch = tmp_path / "scratch"
     workspace.mkdir()
@@ -144,9 +207,12 @@ def test_job_environment_cwd_and_imports_are_prepared_after_install(spare_templa
         "import json, os, tempfile, job_module\n"
         "print(json.dumps([dict(os.environ), os.getcwd(), tempfile.gettempdir(), job_module.answer]))\n"
     )
+    # A read-only workspace and a writable scratch: temporary files need the latter.
+    grants = [_grant(workspace), _grant(scratch, writable=True)]
     with _job(spare_template, _payload({"kind": "code", "code": code},
                                      cwd=str(scratch), env=environment,
-                                     workspace=str(workspace))) as job:
+                                     workspace=str(workspace)),
+              grants=grants, landlock=landlock) as job:
         assert job[3].recv(4096) == b"C"
         job[3].send(b"G")
         stdout, stderr = _finish(job)
@@ -154,19 +220,22 @@ def test_job_environment_cwd_and_imports_are_prepared_after_install(spare_templa
         assert json.loads(stdout) == [environment, str(scratch), str(scratch), 42]
 
 
-def test_path_executes_main_and_imports_script_siblings(spare_template, tmp_path):
+@LANDLOCK_MODES
+def test_path_executes_main_and_imports_script_siblings(spare_template, tmp_path, landlock):
     (tmp_path / "script_sibling.py").write_text("value = 73\n", encoding="utf-8")
     script = tmp_path / "script.py"
     script.write_text("import script_sibling, sys\n"
                       "assert __name__ == '__main__'\n"
                       "print(script_sibling.value, sys.argv[0])\n", encoding="utf-8")
-    with _job(spare_template, _payload({"kind": "path", "path": str(script)})) as job:
+    with _job(spare_template, _payload({"kind": "path", "path": str(script)}),
+              grants=[_grant(tmp_path)], landlock=landlock) as job:
         assert job[3].recv(4096) == b"C"
         job[3].send(b"G")
         assert _finish(job) == (f"73 {script}\n".encode(), b"")
 
 
-def test_call_json_and_prints_use_separate_streams(spare_template, tmp_path):
+@LANDLOCK_MODES
+def test_call_json_and_prints_use_separate_streams(spare_template, tmp_path, landlock):
     (tmp_path / "call_module.py").write_text(
         "print('import message')\n"
         "class Functions:\n"
@@ -176,7 +245,7 @@ def test_call_json_and_prints_use_separate_streams(spare_template, tmp_path):
         "        return {'result': value, 'ok': True}\n", encoding="utf-8")
     payload = _payload({"kind": "call", "function": "call_module:Functions.answer",
                         "args": {"value": [1, None, "中文"]}}, cwd=str(tmp_path))
-    with _job(spare_template, payload) as job:
+    with _job(spare_template, payload, grants=[_grant(tmp_path)], landlock=landlock) as job:
         assert job[3].recv(4096) == b"C"
         job[3].send(b"G")
         stdout, stderr = _finish(job)
@@ -205,7 +274,8 @@ def test_user_failures_have_real_exit_status(spare_template, code, expected_exit
 def test_go_barrier_prevents_any_user_code(spare_template, tmp_path, go):
     marker = tmp_path / "must-not-exist"
     payload = _payload({"kind": "code", "code": f"open({str(marker)!r}, 'w').write('ran')"})
-    with _job(spare_template, payload) as job:
+    # Writable on purpose: the marker would reach the host if the job ever ran.
+    with _job(spare_template, payload, grants=[_grant(tmp_path, writable=True)]) as job:
         assert job[3].recv(4096) == b"C"
         assert not marker.exists()
         if go:
@@ -218,7 +288,7 @@ def test_go_barrier_prevents_any_user_code(spare_template, tmp_path, go):
 
 def test_bad_landlock_never_exposes_job_readiness_or_output(spare_template):
     payload = _payload({"kind": "code", "code": "print('must not run')"})
-    with _job(spare_template, payload, invalid_ruleset=True) as job:
+    with _job(spare_template, payload, landlock=True, invalid_ruleset=True) as job:
         process, channel, pid, job_channel, streams = job
         _failed_child(process, channel, pid, job_channel)
         assert _output(streams) == (b"", b"")
@@ -227,7 +297,7 @@ def test_bad_landlock_never_exposes_job_readiness_or_output(spare_template):
 def test_go_rejects_ancillary_descriptors(spare_template, tmp_path):
     marker = tmp_path / "must-not-exist"
     payload = _payload({"kind": "code", "code": f"open({str(marker)!r}, 'w').write('ran')"})
-    with _job(spare_template, payload) as job:
+    with _job(spare_template, payload, grants=[_grant(tmp_path, writable=True)]) as job:
         assert job[3].recv(4096) == b"C"
         job[3].sendmsg([b"G"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                 array.array("i", [job[4][0].fileno()]))])
@@ -235,10 +305,13 @@ def test_go_rejects_ancillary_descriptors(spare_template, tmp_path):
         assert not marker.exists()
 
 
-@pytest.mark.parametrize("count", [0, 2, 5, 7])
-def test_job_requires_exactly_six_descriptors(spare_template, count):
+@pytest.mark.parametrize("landlock", [False, True])
+@pytest.mark.parametrize("count", [
+    lambda exact: 0, lambda exact: 2, lambda exact: exact - 1, lambda exact: exact + 1,
+], ids=["none", "two", "one-missing", "one-extra"])
+def test_job_requires_the_exact_descriptor_count(spare_template, count, landlock):
     with _job(spare_template, _payload({"kind": "code", "code": "pass"}),
-              descriptor_count=count) as job:
+              landlock=landlock, descriptor_count=count) as job:
         _failed_child(*job[:4])
         assert _output(job[4]) == (b"", b"")
 
@@ -276,14 +349,25 @@ def test_job_memfd_must_have_all_seals(spare_template):
         assert _output(job[4]) == (b"", b"")
 
 
-def test_invalid_job_receive_closes_all_six_transferred_descriptors():
+def test_namespace_plan_memfd_must_have_all_seals(spare_template):
+    with _job(spare_template, _payload({"kind": "code", "code": "pass"}),
+              plan_sealed=False) as job:
+        _failed_child(*job[:4])
+        assert _output(job[4]) == (b"", b"")
+
+
+def test_invalid_job_receive_closes_all_transferred_descriptors():
+    # A well-formed run request with the exact count for one namespace
+    # descriptor: plan, BPF, staging, job and three stdio descriptors. It is
+    # refused only when the descriptors themselves are inspected.
     stdout, stderr = run_helper(
         "import array, os, socket\n"
         "parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
         "held = os.open('/dev/null', os.O_RDONLY)\n"
         "before = t['_open_fds']()\n"
-        "packet = b'{\"schema\":1,\"op\":\"run\",\"id\":1,\"seccomp_instructions\":1}'\n"
-        "parent.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [held]*6))])\n"
+        "packet = (b'{\"schema\":2,\"op\":\"run\",\"id\":1,\"seccomp_instructions\":1,'\n"
+        "          b'\"landlock\":false,\"namespace_fds\":1}')\n"
+        "parent.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [held]*7))])\n"
         "try:\n    t['_receive_confinement'](child)\n"
         "except (t['TemplateError'], OSError):\n    pass\n"
         "else:\n    raise AssertionError('invalid descriptors accepted')\n"
