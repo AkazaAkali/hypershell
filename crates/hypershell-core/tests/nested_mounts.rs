@@ -263,6 +263,36 @@ fn test_exe() -> PathBuf {
     fs::canonicalize(env::current_exe().unwrap()).unwrap()
 }
 
+/// Directories the system interpreter needs after the namespace pivot.
+///
+/// Hard-coding `/usr/lib64` covers openEuler and misses Debian/Ubuntu, where
+/// the standard library lives under `/usr/lib/pythonX.Y`.
+fn interpreter_library_roots() -> Vec<PathBuf> {
+    let output = match Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import sysconfig\nfor name in ('stdlib', 'platstdlib'):\n print(sysconfig.get_path(name) or '')\n",
+        ])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    let mut paths = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(path) = fs::canonicalize(line) else {
+            continue;
+        };
+        if path.is_dir() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 fn snapshot(root: &Path, name: &str, tree: &Path, writable_tree: bool) -> Arc<PolicySnapshot> {
     let mut readonly = vec![test_exe()];
     for path in ["/usr/lib64", "/usr/bin", "/etc/ld.so.cache"] {
@@ -271,6 +301,7 @@ fn snapshot(root: &Path, name: &str, tree: &Path, writable_tree: bool) -> Arc<Po
             readonly.push(path);
         }
     }
+    readonly.extend(interpreter_library_roots());
     if !writable_tree {
         readonly.push(tree.to_path_buf());
     }

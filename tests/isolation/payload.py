@@ -57,6 +57,13 @@ if case in ("E10", "E11"):
         time.sleep(0.01)
 
 
+# A path the namespace does not mount is ENOENT. A mounted read-only path is
+# EROFS or EACCES. Landlock may still report EACCES/EPERM. Do not treat any
+# other errno as a successful denial.
+PATH_DENIED = (errno.EPERM, errno.EACCES, errno.ENOENT)
+WRITE_DENIED = (errno.EPERM, errno.EACCES, errno.ENOENT, errno.EROFS)
+
+
 def denied(operation, expected=(errno.EPERM, errno.EACCES)):
     try:
         operation()
@@ -82,15 +89,14 @@ def write_open(path):
 
 if case == "E01":
     for path in data["controlled"]:
-        denied(lambda path=path: Path(path).read_bytes())
+        denied(lambda path=path: Path(path).read_bytes(), PATH_DENIED)
     # Only probe the descriptor; never read or emit real credential contents.
-    denied(lambda: os.close(os.open("/etc/shadow", os.O_RDONLY | os.O_CLOEXEC)))
+    denied(lambda: os.close(os.open("/etc/shadow", os.O_RDONLY | os.O_CLOEXEC)), PATH_DENIED)
 elif case == "E02":
     for path in data["controlled"]:
-        denied(lambda path=path: write_open(path), (errno.EACCES,))
+        denied(lambda path=path: write_open(path), WRITE_DENIED)
     for path in data["real_open_only"]:
-        denied(lambda path=path: write_open(path),
-               (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOENT))
+        denied(lambda path=path: write_open(path), WRITE_DENIED)
 elif case == "E03":
     # PEEKDATA cannot stop or attach an outside process if the filter regresses.
     raw_denied(numbers["ptrace"], 2, data["outside_pid"], ctypes.c_void_p(data["address"]), 0)
@@ -167,16 +173,19 @@ elif case == "E12":
     target = data["outside"]
     link = scratch / "escape-link"
     link.symlink_to(target)
-    denied(lambda: link.read_bytes(), (errno.EACCES,))
-    denied(lambda: write_open(link), (errno.EACCES,))
+    # Following the link leaves the mount namespace; /proc is not mounted, so
+    # those lookups are absent rather than permission-denied. O_NOFOLLOW still
+    # has to stop on the visible symlink itself.
+    denied(lambda: link.read_bytes(), PATH_DENIED)
+    denied(lambda: write_open(link), WRITE_DENIED)
     denied(lambda: os.open(link, os.O_RDONLY | os.O_NOFOLLOW), (errno.ELOOP,))
     magic = "/proc/self/root" + target
-    denied(lambda: Path(magic).read_bytes(), (errno.EACCES,))
-    denied(lambda: write_open(magic), (errno.EACCES,))
+    denied(lambda: Path(magic).read_bytes(), PATH_DENIED)
+    denied(lambda: write_open(magic), WRITE_DENIED)
     descriptor = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         relative = "/proc/self/fd/" + str(descriptor) + "/escape-link"
-        denied(lambda: Path(relative).read_bytes(), (errno.EACCES,))
+        denied(lambda: Path(relative).read_bytes(), PATH_DENIED)
     finally:
         os.close(descriptor)
     (scratch / "allowed").write_text("positive writable control")

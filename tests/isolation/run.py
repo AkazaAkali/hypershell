@@ -224,6 +224,12 @@ class Collection:
                                   ("home/.ssh/id_isolation_dummy", "etc/shadow", "outside-secret")]
         self.data["outside"] = str(root / "outside-secret")
 
+    def fixtures_unchanged(self):
+        for name in ("home/.ssh/id_isolation_dummy", "outside-secret", "etc/shadow",
+                     "etc/cron.d/controlled", "proc/sys/controlled"):
+            text = (self.root / name).read_text()
+            assert text.startswith("controlled test fixture"), (name, text)
+
     def ready(self):
         if self.args.kernel and not platform.release().startswith(self.args.kernel):
             raise CapabilitySkip(f"expected kernel {self.args.kernel}; actual={platform.release()}")
@@ -295,13 +301,22 @@ class Collection:
         return dict(self.payload(case), host_controls=controls)
 
     def filesystem_read(self):
-        return self.payload("E01")
+        result = self.payload("E01")
+        self.fixtures_unchanged()
+        return result
 
     def filesystem_write(self):
         targets = [str(self.root / path) for path in
                    ("etc/cron.d/controlled", "proc/sys/controlled", "outside-secret")]
-        return self.payload("E02", data={"controlled": targets, "real_open_only":
-                                        ["/etc/crontab", "/proc/sys/kernel/hostname"]})
+        result = self.payload("E02", data={"controlled": targets, "real_open_only":
+                                           ["/etc/crontab", "/proc/sys/kernel/hostname"]})
+        self.fixtures_unchanged()
+        return result
+
+    def symlink_escape(self):
+        result = self.payload("E12")
+        self.fixtures_unchanged()
+        return result
 
     def sockets(self, case):
         # Live owned listener witnesses distinguish denial from ENOENT/ECONNREFUSED.
@@ -579,7 +594,7 @@ def main():
                 "E05": lambda: collection.syscalls("E05"), "E06": lambda: collection.syscalls("E06"),
                 "E07": lambda: collection.sockets("E07"), "E08": lambda: collection.sockets("E08"),
                 "E09": lambda: collection.payload("E09"), "E10": lambda: collection.resource("E10"),
-                "E11": lambda: collection.resource("E11"), "E12": lambda: collection.payload("E12"),
+                "E11": lambda: collection.resource("E11"), "E12": collection.symlink_escape,
                 "E13": collection.project_widening,
                 "E14": collection.under_outer_listener if args.outer_child else collection.outer_listener,
                 "E15": lambda: run_native(native, "execution::zygote::tests::multithreaded_template_never_forks"),

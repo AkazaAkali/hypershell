@@ -361,6 +361,34 @@ def direct_children():
         raise LearnError("procfs child inventory unavailable") from error
 
 
+def _kill_owned_child(pid):
+    """Signal one process that was just listed as a direct child.
+
+    pidfd pins the process, so a recycled PID cannot receive the signal.
+    Interpreters built without ``os.pidfd_open`` recheck ``/proc`` and then
+    signal the numeric PID. That check-to-signal window can observe a reused
+    PID; it is weaker than pidfd and matches the runtime's documented fallback.
+    """
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return
+        try:
+            if pid in direct_children():
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(fd)
+        return
+    if pid in direct_children():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def cleanup(process):
     if process.poll() is None:
         # The tracer is the session leader and --kill-on-exit also kills tracees
@@ -373,19 +401,7 @@ def cleanup(process):
     while True:
         process.poll()
         for pid in direct_children():
-            try:
-                fd = os.pidfd_open(pid, 0)
-            except ProcessLookupError:
-                continue
-            try:
-                # Recheck ownership after pinning identity; never signal a
-                # reused PID that is no longer an owned direct child.
-                if pid in direct_children():
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            finally:
-                os.close(fd)
+            _kill_owned_child(pid)
         while True:
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
