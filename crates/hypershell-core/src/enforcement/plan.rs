@@ -70,11 +70,23 @@ pub struct LandlockRuleSpec {
     pub writable: bool,
 }
 
+/// One directory grant after nested-mount screening.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryGrantReport {
+    pub path: String,
+    /// Submounts present under this grant at preparation, excluding the grant itself.
+    pub nested_mount_count: usize,
+}
+
 /// Parent compilation evidence, not proof that a child has installed it.
 /// Actual restrict/filter installation errors are reported before exec.
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelEnforcementReport {
     pub filesystem_isolation: &'static str,
+    /// Directory grants clone and tighten their mounted subtree. Always true
+    /// for a compiled Linux namespace plan.
+    pub directory_grants_recursive: bool,
+    pub directory_grants: Vec<DirectoryGrantReport>,
     pub landlock_mode: LandlockMode,
     pub landlock_enabled: bool,
     pub landlock_reason: Option<String>,
@@ -287,8 +299,21 @@ impl LaunchPlan {
         };
         // Namespace read-only mounts enforce truncation in every mode.
         let program = super::seccomp::compile(&self.snapshot, false, self.terminal.is_some())?;
+        let directory_grants = self
+            .namespace
+            .as_ref()
+            .expect("compiled namespace")
+            .directory_grant_counts()
+            .into_iter()
+            .map(|(path, nested_mount_count)| DirectoryGrantReport {
+                path,
+                nested_mount_count,
+            })
+            .collect();
         self.enforcement_report = Some(KernelEnforcementReport {
             filesystem_isolation: "namespace",
+            directory_grants_recursive: true,
+            directory_grants,
             landlock_mode: mode,
             landlock_enabled: enable_landlock,
             landlock_reason,

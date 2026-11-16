@@ -52,46 +52,6 @@ fn delegated_kernel() -> Option<&'static ProbeReport> {
     }
 }
 
-fn shipped_usr_has_nested_mount() -> bool {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    mounts.lines().any(|line| {
-        line.split_whitespace()
-            .nth(4)
-            .is_some_and(|path| path.starts_with("/usr/"))
-    })
-}
-
-/// The shipped profile grants all of `/usr`. A nested mount under that tree is
-/// refused before any payload runs; that refusal is not a successful isolation
-/// execution.
-fn shipped_profile_refused_for_nested_mount(report: &ProbeReport, fixture: &Fixture) -> bool {
-    if !shipped_usr_has_nested_mount() {
-        return false;
-    }
-    let runtime = Runtime::new(report.clone()).unwrap();
-    let error = runtime
-        .prepare(&JobSpec::new(
-            fixture.snapshot("python-code", "nested-usr"),
-            ["/bin/true"],
-        ))
-        .expect_err("a /usr grant containing a nested mount must fail closed");
-    assert!(
-        error.to_string().contains("nested mount"),
-        "unexpected refusal: {error}"
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.0.join("workspace/keep")).unwrap(),
-        "original workspace"
-    );
-    runtime.shutdown().unwrap();
-    eprintln!(
-        "VERIFIED REFUSAL: shipped /usr grant was rejected before execution because a nested mount is present"
-    );
-    true
-}
-
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -172,16 +132,18 @@ fn assert_enforced(result: &JobResult) {
         assert_eq!(result.enforcement.enforced_abi, 3);
     } else {
         assert_eq!(result.enforcement.enforced_abi, 0);
-        assert!(result
-            .enforcement
-            .assessment
-            .residual_risks
-            .contains(&ResidualRisk::LandlockUnavailable)
-            || result
+        assert!(
+            result
                 .enforcement
                 .assessment
                 .residual_risks
-                .contains(&ResidualRisk::LandlockDisabled));
+                .contains(&ResidualRisk::LandlockUnavailable)
+                || result
+                    .enforcement
+                    .assessment
+                    .residual_risks
+                    .contains(&ResidualRisk::LandlockDisabled)
+        );
     }
     assert!(result.cgroup_stats.is_some());
     assert!(result.enforcement.resource_limits_enforced);
@@ -284,9 +246,6 @@ fn shipped_default_profiles_run_echo_and_false_with_real_cgroup_enforcement() {
         return;
     };
     let fixture = Fixture::new();
-    if shipped_profile_refused_for_nested_mount(report, &fixture) {
-        return;
-    }
     let runtime = Runtime::new(report.clone()).unwrap();
     for selector in ["python-code", "default"] {
         for (suffix, argv, code, output) in [
@@ -321,9 +280,6 @@ fn shipped_default_profiles_run_shell_background_tasks_and_devnull_redirections(
         return;
     };
     let fixture = Fixture::new();
-    if shipped_profile_refused_for_nested_mount(report, &fixture) {
-        return;
-    }
     let runtime = Runtime::new(report.clone()).unwrap();
     for selector in ["python-code", "default"] {
         let result = runtime
@@ -368,9 +324,6 @@ fn project_deny_devnull_is_enforced_by_the_default_runtime() {
         return;
     }
     let fixture = Fixture::new();
-    if shipped_profile_refused_for_nested_mount(report, &fixture) {
-        return;
-    }
     let snapshot = fixture
         .compile(
             "default",
@@ -423,9 +376,6 @@ fn actual_python_uses_private_tmp_and_cannot_create_inet_or_unix_sockets() {
         return;
     }
     let fixture = Fixture::new();
-    if shipped_profile_refused_for_nested_mount(report, &fixture) {
-        return;
-    }
     let runtime = Runtime::new(report.clone()).unwrap();
     let mut job = JobSpec::new(
         fixture.snapshot("default", "python"),

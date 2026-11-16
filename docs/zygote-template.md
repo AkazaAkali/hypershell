@@ -55,7 +55,7 @@ Rust `Template::info` 提供已验证的启动证明；`fork_probe` 运行固定
 
 消费 spare 时，Rust 先核对策略绑定的模板、实际 `/proc/<pid>/status` 的 PPid，写入独占叶子的 `cgroup.procs`，再从 `/proc/<pid>/cgroup` 回读精确成员身份。只有这些步骤成功后才向该 spare 的私有通道发送 schema 2 JSON 指令和 `SCM_RIGHTS` FD。指令包括 `op`、`id`、`seccomp_instructions`、`landlock` 布尔值与 `namespace_fds` 数量。FD 前缀依次为：完全 sealed 的 namespace JSON memfd、完全 sealed 的原生 BPF memfd、仅在启用时存在的 Landlock ruleset、namespace staging FD 与各授权源 FD。诊断指令只包含该前缀。
 
-namespace JSON 使用独立 schema 1，包含 uid/gid、mounts（path/writable/directory/device）和标准路径 aliases；固定 FD 按 staging、mount 源的顺序对应。clone 校验严格字段、路径、对象类型、设备身份与 FD 数量，然后建立空 tmpfs 根、挂载授权、断开旧根并放弃 capabilities。限制与 Exec 一致：不暴露宿主 procfs，目录挂载使用 NODEV，只有显式精确 `/dev/null`（1:3）和 `/dev/tty`（5:0）设备挂载可通过例外校验。目录内已有子挂载的 grant 在 Rust 准备阶段拒绝。基础现代挂载 API 不可用时拒绝执行。
+namespace JSON 使用独立 schema 1，包含 uid/gid、mounts（path/writable/directory/device）和标准路径 aliases；固定 FD 按 staging、mount 源的顺序对应。`directory` 表示该挂载按子树递归克隆。clone 校验严格字段、路径、对象类型、设备身份与 FD 数量，然后建立空 tmpfs 根、挂载授权、断开旧根并放弃 capabilities。限制与 Exec 一致：不暴露宿主 procfs。Rust 准备阶段对目录 grant 根及其子挂载做同一伪文件系统黑名单筛查，模板不得放宽。目录挂载使用 `open_tree` / `mount_setattr` 的 `AT_RECURSIVE`，并设置 NODEV；可写目录不额外设置 RDONLY，宿主上可写的子挂载保持可写。只有显式精确 `/dev/null`（1:3）和 `/dev/tty`（5:0）设备挂载可通过例外校验，且不使用递归标志。基础现代挂载 API 不可用时拒绝执行，不降级为非递归克隆。
 
 BPF 包含既有 Runtime 保护，并增加对模板 PID 的信号保护。memfd 设置 `F_SEAL_WRITE/GROW/SHRINK/SEAL`；clone 检查全部 seals、指令数与精确长度，拒绝截断帧、额外/缺失 FD、重复键、未知字段和不匹配 schema。控制数据最多4096字节，BPF最多4096条指令，无 pickle 或对象反序列化。固定诊断响应保持 schema 1，报告 namespace 已安装及 Landlock 实际启用状态，不能要求 off 模式的 Landlock 字段为 true。
 

@@ -43,18 +43,6 @@ fn kernel() -> Option<&'static ProbeReport> {
         .as_ref()
 }
 
-fn shipped_usr_has_nested_mount() -> bool {
-    fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .is_some_and(|mounts| {
-            mounts.lines().any(|line| {
-                line.split_whitespace()
-                    .nth(4)
-                    .is_some_and(|path| path.starts_with("/usr/"))
-            })
-        })
-}
-
 struct Fixture {
     root: PathBuf,
     profile: PathBuf,
@@ -467,17 +455,7 @@ fn builtin_default_profile_runs_with_delegation_and_fails_closed_without_it() {
     );
     let response = server.client().request(json!({"type":"job.run",
         "generation":registered["generation"], "argv":["/bin/echo", "ok"]}));
-    if probe.cgroup_writable && shipped_usr_has_nested_mount() {
-        expect_error(&response, "execution_failed");
-        assert_eq!(response["exit_code"], 126);
-        assert!(
-            response["message"].as_str().unwrap_or("").contains("nested mount"),
-            "{response}"
-        );
-        eprintln!(
-            "VERIFIED REFUSAL: shipped default profile rejected before echo because /usr contains a nested mount"
-        );
-    } else if probe.cgroup_writable {
+    if probe.cgroup_writable {
         expect_type(&response, "job.started");
         let result = done(server.client(), response["job_id"].as_str().unwrap());
         assert_eq!(result["exit_code"], 0);

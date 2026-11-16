@@ -23,7 +23,10 @@ use std::{
 
 use hypershell_core::capabilities::{self, ProbeReport};
 
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/support/time.rs"
+));
 
 fn kernel() -> Option<&'static ProbeReport> {
     static PROBE: OnceLock<Option<ProbeReport>> = OnceLock::new();
@@ -388,18 +391,6 @@ fn project_overlay_cannot_broaden_policy_or_start_a_workload() {
     fixture.no_automatic_scratch();
 }
 
-fn shipped_usr_has_nested_mount() -> bool {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .is_some_and(|mounts| {
-            mounts.lines().any(|line| {
-                line.split_whitespace()
-                    .nth(4)
-                    .is_some_and(|path| path.starts_with("/usr/"))
-            })
-        })
-}
-
 #[test]
 fn default_profile_fails_closed_without_cgroup_and_runs_echo_with_delegation() {
     let Some(probe) = kernel() else { return };
@@ -411,18 +402,7 @@ fn default_profile_fails_closed_without_cgroup_and_runs_echo_with_delegation() {
             command.args(["--profile", profile]);
         }
         let output = command.args(["--", "/bin/echo", "ok"]).output().unwrap();
-        if probe.cgroup_writable && shipped_usr_has_nested_mount() {
-            code(&output, 126);
-            assert!(output.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("nested mount"),
-                "stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            eprintln!(
-                "VERIFIED REFUSAL: shipped profile rejected before echo because /usr contains a nested mount"
-            );
-        } else if probe.cgroup_writable {
+        if probe.cgroup_writable {
             code(&output, 0);
             assert_eq!(output.stdout, b"ok\n");
         } else {
@@ -449,20 +429,6 @@ fn default_python_profile_executes_python_in_real_delegation() {
         "delegated CLI test requires Python"
     );
     let output = fixture.command().args(["run", "--profile", "python-code", "--", "/usr/bin/python3", "-c", "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"]).output().unwrap();
-    if shipped_usr_has_nested_mount() {
-        code(&output, 126);
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("nested mount"),
-            "stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        eprintln!(
-            "VERIFIED REFUSAL: shipped python-code profile rejected before Python because /usr contains a nested mount"
-        );
-        fixture.no_automatic_scratch();
-        return;
-    }
     code(&output, 0);
     assert_eq!(output.stdout, b"python-ok\n");
     fixture.no_automatic_scratch();
@@ -653,7 +619,10 @@ fn interrupted_exit(child: &mut ManagedChild, signal: i32) {
             // Always reap the CLI before failing this regression assertion.
             child.0.kill().unwrap();
             child.0.wait().unwrap();
-            panic!("CLI did not interrupt its blocked output within {:?}", test_timeout(2));
+            panic!(
+                "CLI did not interrupt its blocked output within {:?}",
+                test_timeout(2)
+            );
         }
         std::thread::sleep(Duration::from_millis(5));
     };

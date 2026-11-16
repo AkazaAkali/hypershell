@@ -424,7 +424,9 @@ fn denied_host(path: &Path) {
     );
     assert!(
         matches!(
-            fs::write(path, "must be denied").unwrap_err().raw_os_error(),
+            fs::write(path, "must be denied")
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ENOENT | libc::EROFS | libc::EACCES | libc::EPERM)
         ),
         "hidden host path {} must not be writable",

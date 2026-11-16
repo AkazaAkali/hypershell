@@ -424,7 +424,10 @@ fn forged_probe_fields_do_not_select_landlock_or_waive_namespace() {
             .compile_enforcement(&forged)
             .expect("auto mode re-probes optional Landlock instead of trusting the report");
         let report = plan.enforcement_report().unwrap();
-        assert_eq!(report.landlock_enabled, probe.landlock_ok && probe.abi.unwrap_or(0) >= 1);
+        assert_eq!(
+            report.landlock_enabled,
+            probe.landlock_ok && probe.abi.unwrap_or(0) >= 1
+        );
         assert_eq!(report.filesystem_isolation, "namespace");
     }
     let mut no_namespace = probe.clone();

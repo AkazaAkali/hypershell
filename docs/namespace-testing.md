@@ -79,13 +79,13 @@
 3. **可写正向控制**：在授权可写目录创建、修改、截断、rename、删除普通文件和子目录；创建 FIFO 并有限读写。保证关闭 Landlock 后没有全局 truncate 禁令误伤这些操作。
 4. **空根与骨架**：未授权宿主 HOME、SSH dummy、宿主 tmp、etc dummy 不可达；允许的深层路径仍可达，其合成祖先只提供导航，不能借祖先观察或创建宿主兄弟路径。
 5. **链接与路径解析**：绝对/相对 symlink 指向外部、`..`、重复斜杠、cwd 改变、hardlink、跨授权根 rename/link、相同 inode 的不同别名。核对相邻可写授权不会使只读授权通过另一挂载意外可写。策略明确授予同一对象另一可写入口的情形须区分为授权本身，记录语义而非制造虚假的漏洞结论。
-6. **嵌套授权**：只读父/可写子、可写父/只读子、同权限重叠、文件 grant、缺失叶子、被 symlink 替换的挂载目标、源目录中已有子挂载。对实现明确拒绝的组合断言在用户代码前失败；不能因安装困难而悄悄扩大权限或在宿主源中创建挂载骨架。
-7. **危险视图**：显式 `/`、`/proc`、`/sys`、cgroupfs、其他位置绑定的 procfs/sysfs/cgroupfs、目录内已有子挂载均应拒绝。典型 `/dev` 因子挂载拒绝；没有子挂载的普通设备目录若被允许，NODEV 必须阻止设备打开，不能假设所有名为 `/dev` 的目录一律按名字拒绝。验证无 `/proc/<outside-pid>/root`、`cwd`、`fd`、`map_files` 通道可重获旧根。
+6. **嵌套授权**：只读父/可写子、可写父/只读子、同权限重叠、文件 grant、缺失叶子、被 symlink 替换的挂载目标。对实现明确拒绝的组合断言在用户代码前失败；不能因安装困难而悄悄扩大权限或在宿主源中创建挂载骨架。源目录中的普通数据面子挂载按子树递归带入：只读 grant 下任何子挂载都不可写，可写 grant 下宿主可写的子挂载仍可写。伪文件系统子挂载在准备阶段拒绝。
+7. **危险视图**：显式 `/`、`/proc`、`/sys`、cgroupfs、其他位置绑定的 procfs/sysfs/cgroupfs，以及授权目录内的伪文件系统子挂载均应拒绝。禁止通过递归克隆获得超出授权意图的内核接口视图。典型 `/dev` 因 devpts 等子挂载类型拒绝；没有子挂载的普通设备目录若被允许，NODEV 必须阻止设备打开，不能假设所有名为 `/dev` 的目录一律按名字拒绝。普通数据面子挂载不再仅因“存在子挂载”而拒绝。验证无 `/proc/<outside-pid>/root`、`cwd`、`fd`、`map_files` 通道可重获旧根。
 8. **源 FD 固定**：准备后到安装前 rename/替换 grant 名字，证明使用固定对象或明确失败；替换不能获得新增授权。Landlock 和 namespace 必须基于同一源 FD。scratch/private tmp 替换不能改变授权与清理目标。
 9. **设备与特权**：精确 `/dev/null` 正常；普通文件冒充 null、错误 rdev、symlink 拒绝；普通目录内设备不得因目录授权绕过 NODEV。关闭 Landlock 时 mknod/mknodat 的字符/块设备请求仍拒绝；合法 FIFO 保持可用。PTY 使用的 `/dev/tty` 按实际策略与终端租约测试。
 10. **防止重挂载与逃逸**：mount、umount、pivot_root、chroot、open_tree、move_mount、mount_setattr、fsopen/fsmount、unshare、setns、clone namespace flags/clone3，全部不能重建宿主视图。核对能力集与 bounding/ambient 清理、NNP、setuid/file-capability 程序不能恢复权限。仅以看到内层 UID 0 为由判断有特权是不充分的。
 11. **FD 与旧根**：Exec exec 后、Zygote 用户代码前，不应保留源目录/旧根/staging/cgroup/控制 socket/规则或 spec FD。测试构造打开到外部 dummy 的宿主 FD，再检查 payload 不能 fchdir/openat/read 获得它。stdio 为明确授权例外；模板允许保留的运行库 FD 应验证只读、身份固定且没有外部目录能力。
-12. **文件系统/挂载特性**：测试只读宿主源、overlay/tmpfs/常用本地 FS、不同 mount propagation 与同设备子挂载；不支持的 API/flags/FS 必须清晰拒绝。外层已有挂载不能通过递归复制获得遗漏的 RW 子挂载。
+12. **文件系统/挂载特性**：测试只读宿主源、overlay/tmpfs/常用本地 FS、不同 mount propagation 与同设备子挂载；不支持的 API/flags/FS 必须清晰拒绝。目录授权递归带入安装时已经存在的数据面子挂载，属性只收紧不放宽。外层在安装之后新增的挂载不能经 `MS_PRIVATE` 进入沙箱，递归复制也不能把未授权的另一棵树变成可写入口。
 
 私有 tmp 仍依赖 TMPDIR/TMP/TEMP，不把硬编码 `/tmp` 重定向。断言三变量不能被调用方环境覆盖，任务私有 tmp 可写，宿主 tmp 同名秘密不可达；plain/private 退出后保留 workspace，scratch/private 清理只作用于自有根。
 

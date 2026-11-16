@@ -23,7 +23,7 @@ let result = Launcher::new()?.execute(plan)?;
 
 Linux 使用原生 user/mount namespace，不依赖外部 `bwrap` 二进制。可用条件包括创建 user namespace、建立 UID/GID 映射、私有化 mount propagation、建立隔离根以及使用现代挂载 API；只允许 Landlock 的容器仍不足以运行这个后端。内核支持某项 syscall 不代表外层 seccomp、LSM 或 namespace 配额允许它；任一步失败都停止执行。`namespace_ok` 反映独立子进程探测结果，真正执行仍必须完成安装。
 
-父进程固定授权源 FD。子进程在空根中安装对应授权挂载，切换根并断开旧根，保留只读路径骨架、只读授权和明确可写授权。`openat2`、`open_tree`、`fsopen/fsconfig/fsmount`、`move_mount`、`mount_setattr` 与 `pivot_root` 是基础安装所需 API，不提供绕过这些步骤的降级路径。执行用户内容前锁定 securebits、清除 ambient/bounding/有效等 capabilities，随后由 NNP、seccomp 和 FD 清理阻止重新建立挂载、改变根或借保留的宿主描述符越界。
+父进程固定授权源 FD。子进程在空根中安装对应授权挂载，切换根并断开旧根，保留只读路径骨架、只读授权和明确可写授权。`openat2`、`open_tree`、`fsopen/fsconfig/fsmount`、`move_mount`、`mount_setattr` 与 `pivot_root` 是基础安装所需 API，不提供绕过这些步骤的降级路径。目录授权在私有化之后用带 `AT_RECURSIVE` 的 `open_tree` 克隆整棵子树，再用递归 `mount_setattr` 只收紧属性：只读授权设置 `RDONLY|NOSUID|NODEV`，可写授权只设置 `NOSUID|NODEV`，`attr_clr` 为 0，不放宽宿主已有的只读子挂载。文件和精确设备授权不使用递归标志。准备阶段用 mountinfo 与 `fstatfs` 拒绝伪文件系统子挂载；枚举、类型检查或递归属性失败都失败关闭，不忽略 `EACCES`，也不降级为非递归。`MS_PRIVATE|MS_REC` 保持不变，避免安装之后的宿主挂载进入沙箱。执行报告的 `directory_grants_recursive` 为真，每个目录 grant 带有 `nested_mount_count`；类型拒绝的错误包含违规路径和 `f_type`。执行用户内容前锁定 securebits、清除 ambient/bounding/有效等 capabilities，随后由 NNP、seccomp 和 FD 清理阻止重新建立挂载、改变根或借保留的宿主描述符越界。
 
 `readonly` 由只读挂载限制内容和元数据修改；可写授权独立保持其允许的写操作。拒绝无法满足边界的 root、procfs/sysfs/cgroup 或危险设备授权。没有 PID namespace，不把宿主 `/proc` 暴露给载荷；父进程在宿主侧完成进程树与 cgroup 管理。具体 grant 限制见 [文件系统](filesystem.md)。
 

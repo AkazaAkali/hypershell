@@ -43,18 +43,6 @@ fn kernel() -> Option<&'static ProbeReport> {
         .as_ref()
 }
 
-fn shipped_usr_has_nested_mount() -> bool {
-    fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .is_some_and(|mounts| {
-            mounts.lines().any(|line| {
-                line.split_whitespace()
-                    .nth(4)
-                    .is_some_and(|path| path.starts_with("/usr/"))
-            })
-        })
-}
-
 struct Fixture {
     root: PathBuf,
     profile: PathBuf,
@@ -140,22 +128,6 @@ allow = ["no_cgroup"]
             .arg(case)
             .output()
             .unwrap();
-        if builtin && shipped_usr_has_nested_mount() {
-            assert_ne!(output.status.code(), Some(0));
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                text.contains("nested mount"),
-                "shipped agent-base must fail closed before bash: {text}"
-            );
-            eprintln!(
-                "VERIFIED REFUSAL: shipped agent-base profile rejected before bash because /usr contains a nested mount"
-            );
-            return;
-        }
         assert_code(&output, 0);
         self.no_scratch();
     }

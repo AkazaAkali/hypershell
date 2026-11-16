@@ -222,7 +222,10 @@ fn assert_confined(probe: &ConfinedProbe, expected_leaf: &Path, kernel: &ProbeRe
     assert!(probe.namespace);
     assert_eq!(probe.landlock, probe.enforcement_report.landlock_enabled);
     assert!(probe.seccomp);
-    assert!(probe.filesystem_denied, "namespace sandbox must hide /etc/shadow");
+    assert!(
+        probe.filesystem_denied,
+        "namespace sandbox must hide /etc/shadow"
+    );
     assert!(probe.seccomp_denied, "seccomp must deny setsid");
     assert!(
         probe.template_protected,

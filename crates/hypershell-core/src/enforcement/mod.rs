@@ -15,9 +15,9 @@ pub use command::LaunchSpec;
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
-pub(crate) mod namespace;
-#[cfg(target_os = "linux")]
 mod launcher;
+#[cfg(target_os = "linux")]
+pub(crate) mod namespace;
 #[cfg(target_os = "linux")]
 pub(crate) mod output;
 #[cfg(target_os = "linux")]
@@ -37,7 +37,9 @@ pub use control::{LaunchControl, LaunchStopReason, DEFAULT_MAX_OUTPUT_BYTES};
 #[cfg(target_os = "linux")]
 pub use launcher::Launcher;
 #[cfg(target_os = "linux")]
-pub use plan::{CgroupTarget, KernelEnforcementReport, LandlockRuleSpec, LaunchPlan};
+pub use plan::{
+    CgroupTarget, DirectoryGrantReport, KernelEnforcementReport, LandlockRuleSpec, LaunchPlan,
+};
 #[cfg(target_os = "linux")]
 pub use terminal::TerminalIo;
 #[cfg(target_os = "linux")]

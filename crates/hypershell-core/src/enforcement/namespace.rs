@@ -1,8 +1,10 @@
 //! Mandatory Linux filesystem boundary, independent of Landlock.
 //!
-//! Parent preparation pins every source. The fork child builds a detached,
-//! empty tmpfs, attaches only those sources, pivots away from the old root, and
-//! drops all namespace capabilities. Nothing on the post-fork path allocates.
+//! Parent preparation pins every source and rejects pseudo-filesystem roots and
+//! submounts. The fork child builds a detached, empty tmpfs, attaches those
+//! sources — directories as recursive subtrees — pivots away from the old
+//! root, and drops all namespace capabilities. Nothing on the post-fork path
+//! allocates.
 
 use super::LaunchError;
 use crate::filesystem::PreparedFilesystem;
@@ -20,6 +22,8 @@ use std::{
 };
 
 const AT_EMPTY_PATH: u32 = 0x1000;
+/// `linux/fcntl.h` `AT_RECURSIVE`. Directory clones and attribute updates use it.
+const AT_RECURSIVE: u32 = 0x8000;
 const OPEN_TREE_CLONE: u32 = 1;
 const MOVE_MOUNT_EMPTY: u32 = 0x44;
 const MOUNT_ATTR_RDONLY: u64 = 1;
@@ -62,6 +66,9 @@ struct Grant {
     writable: bool,
     directory: bool,
     device: bool,
+    /// Submounts under this directory at preparation, excluding the grant root.
+    /// File and device grants stay at zero.
+    nested_mount_count: usize,
 }
 
 #[derive(Debug)]
@@ -143,47 +150,20 @@ impl NamespacePlan {
                         path.display()
                     )));
                 }
-                let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-                // SAFETY: source owns a live descriptor and info is writable.
-                if unsafe { libc::fstatfs(source.as_raw_fd(), info.as_mut_ptr()) } < 0 {
-                    return Err(io::Error::last_os_error().into());
-                }
+                let kind = filesystem_type(source.as_raw_fd())
+                    .map_err(|error| screening_failed(path, error))?;
                 // Pseudo-filesystems expose authority beyond ordinary files.
-                let kind = unsafe { info.assume_init() }.f_type as u64;
-                if matches!(
-                    kind,
-                    0x9fa0
-                        | 0x6265_6572
-                        | 0x27e0_eb
-                        | 0x6367_7270
-                        | 0x6462_6720
-                        | 0x7472_6163
-                        | 0x7363_6673
-                        | 0xf97c_ff8c
-                        | 0xde5e_81e4
-                        | 0xcafe_4a11
-                        | 0x1cd1
-                        | 0x6e73_6673
-                        | 0x534f_434b
-                        | 0x5049_5045
-                        | 0x0904_1934
-                        | 0x1980_0202
-                ) {
-                    return Err(invalid(format!(
-                        "pseudo-filesystem grant is unsupported: {}",
-                        path.display()
-                    )));
-                }
-                if directory
-                    && mountpoints
-                        .iter()
-                        .any(|mount| mount != path && mount.starts_with(path))
-                {
-                    return Err(invalid(format!(
-                        "namespace directory grant contains a nested mount: {}",
-                        path.display()
-                    )));
-                }
+                // The same blacklist applies to every submount, not only the root.
+                reject_pseudo(path, kind)?;
+                let nested_mount_count = if directory {
+                    let nested = nested_mounts(path, &mountpoints);
+                    for mount in &nested {
+                        screen_mount(mount)?;
+                    }
+                    nested.len()
+                } else {
+                    0
+                };
                 grants.push(Grant {
                     path: path.to_path_buf(),
                     host_path: CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -197,6 +177,7 @@ impl NamespacePlan {
                     writable,
                     directory,
                     device,
+                    nested_mount_count,
                 });
             }
         }
@@ -313,6 +294,23 @@ impl NamespacePlan {
         Ok(result)
     }
 
+    pub(crate) fn directory_grant_counts(&self) -> Vec<(String, usize)> {
+        self.grants
+            .iter()
+            .filter(|grant| grant.directory)
+            .map(|grant| {
+                (
+                    grant
+                        .path
+                        .to_str()
+                        .expect("namespace directory grant is UTF-8")
+                        .to_owned(),
+                    grant.nested_mount_count,
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn grants(&self) -> impl Iterator<Item = (&Path, bool, RawFd)> {
         self.grants.iter().map(|grant| {
             (
@@ -371,11 +369,18 @@ impl NamespacePlan {
                 if current.st_dev != pinned.st_dev || current.st_ino != pinned.st_ino {
                     return Err(libc::EXDEV);
                 }
+                // Directory grants capture the submounts still attached to this
+                // tree. File and device grants have no subtree. A missing
+                // AT_RECURSIVE is a hard failure, not a non-recursive fallback.
+                let mut clone_flags = OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH;
+                if grant.directory {
+                    clone_flags |= AT_RECURSIVE;
+                }
                 detached[index] = cvt(libc::syscall(
                     libc::SYS_open_tree,
                     reopened,
                     c"".as_ptr(),
-                    OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH,
+                    clone_flags,
                 ))? as RawFd;
                 libc::close(reopened);
             }
@@ -458,13 +463,21 @@ impl NamespacePlan {
                 MOVE_MOUNT_EMPTY,
             ))?;
             for (index, grant) in self.grants.iter().enumerate() {
-                // The private clone is nonrecursive, so a later host submount
-                // cannot add grants absent from the compiled plan.
+                // Private propagation was set above, so mounts created on the
+                // host after this clone cannot appear in the sandbox. Directory
+                // clones already contain the submounts screened at preparation.
+                // Attributes only tighten: attr_clr stays 0, so a read-only
+                // submount under a writable grant stays read-only.
                 let tree = detached[index];
                 let attributes = MOUNT_ATTR_NOSUID
                     | if grant.device { 0 } else { MOUNT_ATTR_NODEV }
                     | if grant.writable { 0 } else { MOUNT_ATTR_RDONLY };
-                set_attributes(tree, attributes)?;
+                let attr_flags = if grant.directory {
+                    AT_EMPTY_PATH | AT_RECURSIVE
+                } else {
+                    AT_EMPTY_PATH
+                };
+                set_attributes(tree, attributes, attr_flags)?;
                 let how = OpenHow {
                     flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
                     mode: 0,
@@ -491,9 +504,12 @@ impl NamespacePlan {
             // Seal only the scaffold mount. Dot/dot pivot needs no temporary
             // directory and cannot collide with a policy grant such as /old.
             // Explicit writable mounts keep the attributes set above.
+            // Non-recursive: this must not reapply RDONLY to grants already moved
+            // onto the scaffold, including writable directory trees.
             set_attributes(
                 root,
                 MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+                AT_EMPTY_PATH,
             )?;
             // root is the fsmount descriptor for the new tmpfs. Enter it
             // directly so the cutover stays bound to that mount even if the
@@ -522,7 +538,7 @@ impl NamespacePlan {
     }
 }
 
-unsafe fn set_attributes(fd: RawFd, attributes: u64) -> Result<(), i32> {
+unsafe fn set_attributes(fd: RawFd, attributes: u64, flags: u32) -> Result<(), i32> {
     let attr = MountAttr {
         attr_set: attributes,
         attr_clr: 0,
@@ -534,7 +550,7 @@ unsafe fn set_attributes(fd: RawFd, attributes: u64) -> Result<(), i32> {
             libc::SYS_mount_setattr,
             fd,
             c"".as_ptr(),
-            AT_EMPTY_PATH,
+            flags,
             &attr,
             std::mem::size_of::<MountAttr>(),
         ))
@@ -676,40 +692,138 @@ unsafe fn cvt(result: libc::c_long) -> Result<libc::c_long, i32> {
     }
 }
 
+fn filesystem_type(fd: RawFd) -> io::Result<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fd is live and info is writable storage.
+    if unsafe { libc::fstatfs(fd, info.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Kernel magics above 0x7fffffff are sign-extended into the signed f_type.
+    Ok(unsafe { info.assume_init() }.f_type as u64)
+}
+
+fn pseudo_filesystem(kind: u64) -> Option<&'static str> {
+    match kind & 0xffff_ffff {
+        0x9fa0 => Some("procfs"),
+        0x6265_6572 => Some("sysfs"),
+        0x27e0_eb => Some("cgroup"),
+        0x6367_7270 => Some("cgroup2"),
+        0x6462_6720 => Some("debugfs"),
+        0x7472_6163 => Some("tracefs"),
+        0x7363_6673 => Some("securityfs"),
+        0xf97c_ff8c => Some("selinuxfs"),
+        0xde5e_81e4 => Some("efivarfs"),
+        0xcafe_4a11 => Some("bpf"),
+        0x1cd1 => Some("devpts"),
+        0x6e73_6673 => Some("nsfs"),
+        0x534f_434b => Some("sockfs"),
+        0x5049_5045 => Some("pipefs"),
+        0x0904_1934 => Some("anon_inode"),
+        0x1980_0202 => Some("mqueue"),
+        _ => None,
+    }
+}
+
+fn reject_pseudo(path: &Path, kind: u64) -> Result<(), LaunchError> {
+    let Some(name) = pseudo_filesystem(kind) else {
+        return Ok(());
+    };
+    let magic = kind & 0xffff_ffff;
+    Err(invalid(format!(
+        "namespace grant contains unsupported pseudo-filesystem at {}: {name} (f_type=0x{magic:x})",
+        path.display()
+    )))
+}
+
+fn screening_failed(path: &Path, error: io::Error) -> LaunchError {
+    invalid(format!(
+        "namespace grant mount screening failed at {}: {error}",
+        path.display()
+    ))
+}
+
+fn is_directory_nofollow(path: &Path) -> Result<bool, LaunchError> {
+    let name = cstring(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } < 0
+    {
+        return Err(screening_failed(path, io::Error::last_os_error()));
+    }
+    Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
+/// Open a mountpoint the way preparation screens it: `O_PATH|O_NOFOLLOW`, and
+/// `O_DIRECTORY` when the mountpoint itself is a directory. Failure refuses
+/// the whole grant.
+fn screen_mount(path: &Path) -> Result<(), LaunchError> {
+    let mut flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if is_directory_nofollow(path)? {
+        flags |= libc::O_DIRECTORY;
+    }
+    let name = cstring(path.as_os_str().as_bytes())?;
+    let fd = unsafe { libc::open(name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(screening_failed(path, io::Error::last_os_error()));
+    }
+    // SAFETY: open returned a fresh descriptor, released when this scope ends.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let kind = filesystem_type(fd.as_raw_fd()).map_err(|error| screening_failed(path, error))?;
+    reject_pseudo(path, kind)
+}
+
+fn nested_mounts<'a>(grant: &Path, mounts: &'a [PathBuf]) -> Vec<&'a Path> {
+    mounts
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|mount| *mount != grant && mount.starts_with(grant))
+        .collect()
+}
+
 fn mountpoints() -> Result<Vec<PathBuf>, LaunchError> {
     let mut result = Vec::new();
     for line in fs::read_to_string("/proc/self/mountinfo")?.lines() {
         let encoded = line
             .split_whitespace()
             .nth(4)
-            .ok_or_else(|| invalid("malformed namespace mountinfo"))?
-            .as_bytes();
-        let mut decoded = Vec::new();
-        let mut offset = 0;
-        while offset < encoded.len() {
-            if encoded[offset] == b'\\' {
-                let digits = encoded
-                    .get(offset + 1..offset + 4)
-                    .ok_or_else(|| invalid("invalid mountinfo escape"))?;
-                if digits.iter().any(|byte| !(b'0'..=b'7').contains(byte)) {
-                    return Err(invalid("invalid mountinfo escape"));
-                }
-                let byte = (digits[0] - b'0') as u16 * 64
-                    + (digits[1] - b'0') as u16 * 8
-                    + (digits[2] - b'0') as u16;
-                if byte == 0 || byte > 255 {
-                    return Err(invalid("invalid mountinfo byte"));
-                }
-                decoded.push(byte as u8);
-                offset += 4;
-            } else {
-                decoded.push(encoded[offset]);
-                offset += 1;
-            }
-        }
-        result.push(PathBuf::from(OsString::from_vec(decoded)));
+            .ok_or_else(|| invalid("malformed namespace mountinfo"))?;
+        result.push(decode_mount_path(encoded)?);
     }
     Ok(result)
+}
+
+fn decode_mount_path(encoded: &str) -> Result<PathBuf, LaunchError> {
+    let encoded = encoded.as_bytes();
+    let mut decoded = Vec::new();
+    let mut offset = 0;
+    while offset < encoded.len() {
+        if encoded[offset] == b'\\' {
+            let digits = encoded
+                .get(offset + 1..offset + 4)
+                .ok_or_else(|| invalid("invalid mountinfo escape"))?;
+            if digits.iter().any(|byte| !(b'0'..=b'7').contains(byte)) {
+                return Err(invalid("invalid mountinfo escape"));
+            }
+            let byte = (digits[0] - b'0') as u16 * 64
+                + (digits[1] - b'0') as u16 * 8
+                + (digits[2] - b'0') as u16;
+            if byte == 0 || byte > 255 {
+                return Err(invalid("invalid mountinfo byte"));
+            }
+            decoded.push(byte as u8);
+            offset += 4;
+        } else {
+            decoded.push(encoded[offset]);
+            offset += 1;
+        }
+    }
+    Ok(PathBuf::from(OsString::from_vec(decoded)))
 }
 
 /// Parent-owned empty mountpoint. Cleanup never traverses payload-controlled
@@ -828,6 +942,7 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
         writable: false,
         directory: false,
         device: true,
+        nested_mount_count: 0,
     }])
     .map_err(io::Error::other)?;
     let mut pipe = [-1; 2];
@@ -976,5 +1091,194 @@ impl Drop for ProbeChild {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        filesystem,
+        policy::{CompileContext, PolicyCompiler},
+    };
+
+    #[test]
+    fn mountinfo_decodes_octal_escapes_and_rejects_bad_ones() {
+        assert_eq!(
+            decode_mount_path("/usr/lib").unwrap(),
+            PathBuf::from("/usr/lib")
+        );
+        assert_eq!(
+            decode_mount_path("/tmp/a\\040b").unwrap(),
+            PathBuf::from("/tmp/a b")
+        );
+        assert!(decode_mount_path("/tmp/\\04").is_err());
+        assert!(decode_mount_path("/tmp/\\048").is_err());
+        assert!(decode_mount_path("/tmp/\\000").is_err());
+    }
+
+    #[test]
+    fn nested_mounts_are_descendants_only() {
+        let mounts =
+            ["/usr", "/usr/lib", "/usr/lib/wsl/drivers", "/usr2", "/var"].map(PathBuf::from);
+        let nested = nested_mounts(Path::new("/usr"), &mounts);
+        assert_eq!(
+            nested,
+            vec![Path::new("/usr/lib"), Path::new("/usr/lib/wsl/drivers")]
+        );
+    }
+
+    #[test]
+    fn pseudo_filesystem_names_cover_sign_extended_magics() {
+        assert_eq!(pseudo_filesystem(0x9fa0), Some("procfs"));
+        assert_eq!(pseudo_filesystem(0xffff_ffff_f97c_ff8c), Some("selinuxfs"));
+        assert_eq!(pseudo_filesystem(0xf97c_ff8c), Some("selinuxfs"));
+        assert_eq!(pseudo_filesystem(0xde5e_81e4), Some("efivarfs"));
+        assert_eq!(pseudo_filesystem(0xcafe_4a11), Some("bpf"));
+        assert_eq!(pseudo_filesystem(0x1cd1), Some("devpts"));
+        assert_eq!(pseudo_filesystem(0xef53), None);
+    }
+
+    #[test]
+    fn proc_and_devpts_fail_pseudo_screening() {
+        let proc = screen_mount(Path::new("/proc")).unwrap_err().to_string();
+        assert!(proc.contains("/proc"), "{proc}");
+        assert!(proc.contains("procfs"), "{proc}");
+        assert!(proc.contains("f_type=0x9fa0"), "{proc}");
+        if Path::new("/dev/pts").is_dir() {
+            let pts = screen_mount(Path::new("/dev/pts")).unwrap_err().to_string();
+            assert!(pts.contains("/dev/pts"), "{pts}");
+            assert!(pts.contains("devpts"), "{pts}");
+            assert!(pts.contains("f_type=0x1cd1"), "{pts}");
+        }
+    }
+
+    #[test]
+    fn usr_data_submounts_prepare_instead_of_a_nested_mount_refusal() {
+        let mounts = mountpoints().unwrap();
+        let nested = nested_mounts(Path::new("/usr"), &mounts);
+        if nested.is_empty() {
+            eprintln!("SKIP reason=/usr has no nested mounts on this host");
+            return;
+        }
+        for mount in &nested {
+            if let Err(error) = screen_mount(mount) {
+                let text = error.to_string();
+                assert!(
+                    text.contains("unsupported pseudo-filesystem"),
+                    "unexpected screening failure: {text}"
+                );
+                eprintln!("SKIP reason=/usr contains a pseudo-filesystem submount: {text}");
+                return;
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-ns-usr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("workspace")).unwrap();
+        fs::create_dir_all(root.join("scratch")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let context = CompileContext {
+            workspace: root.join("workspace"),
+            job_scratch: root.join("scratch"),
+            home: root.join("home"),
+            uid: unsafe { libc::getuid() },
+        };
+        let source = format!(
+            r#"schema = 1
+name = "usr-submounts"
+abi_required = 1
+landlock = "off"
+supervisor_required = false
+[fs]
+backend = "plain"
+tmp = "host"
+readonly = ["/usr"]
+writable = [{scratch:?}]
+[net]
+mode = "none"
+[unix]
+mode = "deny"
+[process]
+clean_env = true
+no_new_privs = true
+interactive = false
+[degrade]
+allow = ["no_cgroup"]
+"#,
+            scratch = root.join("scratch"),
+        );
+        let snapshot = PolicyCompiler::new(None)
+            .compile_source("usr-submounts", &source, &context, None)
+            .unwrap();
+        let filesystem = filesystem::prepare(&snapshot).unwrap();
+        let plan = NamespacePlan::prepare(&filesystem).unwrap_or_else(|error| {
+            panic!("data submounts under /usr must prepare: {error}");
+        });
+        let counts = plan.directory_grant_counts();
+        let (_, count) = counts
+            .iter()
+            .find(|(path, _)| path == "/usr")
+            .expect("missing /usr directory grant");
+        assert_eq!(*count, nested.len(), "counts={counts:?}");
+        drop(plan);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shipped_python_code_profile_prepares_usr_subtree() {
+        let mounts = mountpoints().unwrap();
+        let nested = nested_mounts(Path::new("/usr"), &mounts);
+        if nested.is_empty() {
+            eprintln!("SKIP reason=/usr has no nested mounts on this host");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-ns-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("workspace")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let scratch = root.join("job");
+        let mut source = include_str!("../../../../profiles/python-code.toml").to_owned();
+        if cfg!(target_arch = "aarch64") {
+            source = source.replace(", \"/lib64\"", "");
+        }
+        let mut compiler = PolicyCompiler::new(None);
+        compiler.register_builtin("python-code", &source).unwrap();
+        let snapshot = compiler
+            .compile(
+                "python-code",
+                &CompileContext {
+                    workspace: root.join("workspace"),
+                    job_scratch: scratch,
+                    home: root.join("home"),
+                    uid: unsafe { libc::geteuid() },
+                },
+                None,
+            )
+            .unwrap();
+        let filesystem = filesystem::prepare(&snapshot).unwrap();
+        let plan = NamespacePlan::prepare(&filesystem).unwrap_or_else(|error| {
+            panic!("shipped python-code must prepare despite /usr submounts: {error}");
+        });
+        let counts = plan.directory_grant_counts();
+        let (_, count) = counts
+            .iter()
+            .find(|(path, _)| path == "/usr")
+            .expect("shipped profile did not keep the /usr directory grant");
+        assert_eq!(*count, nested.len(), "counts={counts:?}");
+        drop(plan);
+        drop(filesystem);
+        let _ = fs::remove_dir_all(&root);
     }
 }

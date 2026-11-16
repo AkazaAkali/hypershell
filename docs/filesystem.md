@@ -30,7 +30,7 @@ private tmp 仍不把硬编码 `/tmp` 重定向；载荷应使用上述环境变
 
 基础边界同时依赖挂载权限、放弃 capabilities、`no_new_privs`、seccomp 和执行前关闭外部文件描述符。实现拒绝无法安全表达的 grant，不允许依靠可选 Landlock 补救 namespace 漏出的路径。完整安装步骤与限制见 [enforcement](enforcement.md)，待执行的兼容性与越界检查见 [测试交接文档](namespace-testing.md)。
 
-授权路径必须是 UTF-8 绝对规范路径；拒绝 `/`、`/proc`、`/sys` 及其子路径和危险伪文件系统。对象限目录、普通文件及身份正确的精确 `/dev/null`、`/dev/tty`；scratch 的可写范围仍受前述独立约束。最多支持 245 个授权根。目录 grant 内已存在子挂载时拒绝准备，典型宿主的宽 `/dev` 授权因此不能安装。普通目录授权使用 NODEV，即使包含设备节点也不授予设备打开能力；仅精确校验过的两个标准设备挂载例外。源挂载以非递归方式克隆，避免后来新增的子挂载进入视图；这是明确的兼容性限制，不声称透明复制宿主所有挂载布局。
+授权路径必须是 UTF-8 绝对规范路径；拒绝 `/`、`/proc`、`/sys` 及其子路径。对象限目录、普通文件及身份正确的精确 `/dev/null`、`/dev/tty`；scratch 的可写范围仍受前述独立约束。最多支持 245 个授权根。目录授权是安装时该路径下的整棵可见子树：准备阶段读取宿主 mountinfo，对 grant 根和每个子挂载做伪文件系统筛查（procfs、sysfs、cgroup、devpts 等）。命中或无法打开、无法 `fstatfs` 则拒绝该 grant，错误包含违规路径和文件系统类型。普通数据面子挂载递归带入。只读 grant 对克隆树递归设置 `RDONLY|NOSUID|NODEV`；可写 grant 只递归设置 `NOSUID|NODEV`，不清除宿主已有的只读标志，因此宿主上可写的子挂载在沙箱中仍可写，宿主上只读的子挂载仍只读。宽 `/dev` 在典型宿主上因 devpts 等子挂载类型被拒绝，而不是因为“存在任意子挂载”。没有子挂载的普通设备目录若被允许，仍使用 `NODEV` 阻止打开设备节点；仅精确校验过的 `/dev/null` 与 `/dev/tty` 例外，且不使用递归标志。安装对目录使用 `open_tree(OPEN_TREE_CLONE|AT_RECURSIVE)` 和递归 `mount_setattr`；文件与设备 grant 不传 `AT_RECURSIVE`。传播保持 `MS_PRIVATE|MS_REC`，宿主在安装之后新增的挂载不会进入沙箱。这不是文件系统快照，也不复制宿主挂载传播关系。筛查、递归克隆或属性设置失败都拒绝，不忽略 `EACCES`，不降级为非递归。
 
 嵌套授权按父路径优先挂载，后续目标必须在已挂载父对象内真实存在且不经过 symlink；目标缺失或变化会失败，不在宿主授权源内创建路径。`/bin`、`/sbin`、`/lib`、`/lib64` 只在宿主存在标准链接且其目标或目标下的对象已被授权时合成，链接本身不额外暴露宿主对象。namespace 的 staging 使用自有且权限精确为 0700 的空目录，释放时校验对象身份并非递归删除；它与任务 scratch 是不同的资源。不支持 real/effective UID 或 GID 不同的 setuid 包装启动；删除 owner 权限位的异常 umask 也会使 staging 准备失败。
 

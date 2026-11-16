@@ -529,10 +529,12 @@ def _namespace_target(root, path):
         ctypes.c_size_t(ctypes.sizeof(how)))
 
 
-def _namespace_attributes(descriptor, attributes):
+def _namespace_attributes(descriptor, attributes, flags=0x1000):
+    # flags stays AT_EMPTY_PATH for the scaffold. Directory grants also pass
+    # AT_RECURSIVE (0x8000) so submounts receive the same tightened attributes.
     value = _MountAttr(attributes, 0, 0, 0)
     _namespace_syscall(442, ctypes.c_int(descriptor), ctypes.c_char_p(b""),
-                       ctypes.c_uint(0x1000), ctypes.byref(value),
+                       ctypes.c_uint(flags), ctypes.byref(value),
                        ctypes.c_size_t(ctypes.sizeof(value)))
 
 
@@ -592,9 +594,14 @@ def _install_namespace(plan, descriptors):
             pinned = os.fstat(descriptor)
             if current.st_dev != pinned.st_dev or current.st_ino != pinned.st_ino:
                 raise TemplateError("invalid_namespace_descriptor")
+            # Directory grants use AT_RECURSIVE. File and device grants do not.
+            # Rust preparation already rejected pseudo-filesystem submounts.
+            clone_flags = 1 | os.O_CLOEXEC | 0x1000
+            if mount["directory"]:
+                clone_flags |= 0x8000
             clones.append(_namespace_syscall(
                 428, ctypes.c_int(reopened), ctypes.c_char_p(b""),
-                ctypes.c_uint(1 | os.O_CLOEXEC | 0x1000)))
+                ctypes.c_uint(clone_flags)))
         finally:
             os.close(reopened)
     context = root = -1
@@ -639,10 +646,12 @@ def _install_namespace(plan, descriptors):
             for clone, mount in zip(clones, plan["mounts"]):
                 target = -1
                 try:
-                    # These private, nonrecursive clones contain only the
-                    # grants represented in the sealed plan.
+                    # Directory clones already contain screened submounts.
+                    # Attributes only add restrictions, so a host-writable
+                    # submount under a writable grant stays writable.
                     attributes = 2 | (0 if mount["device"] else 4) | (0 if mount["writable"] else 1)
-                    _namespace_attributes(clone, attributes)
+                    attribute_flags = 0x1000 | (0x8000 if mount["directory"] else 0)
+                    _namespace_attributes(clone, attributes, attribute_flags)
                     target = _namespace_target(root, mount["path"])
                     _namespace_move(clone, target)
                 finally:

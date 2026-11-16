@@ -592,8 +592,14 @@ mod tests {
     #[test]
     fn resource_controls_allow_only_self_with_native_integer_semantics() {
         for interactive in [false, true] {
-            let program =
-                build_with_session(NetMode::Host, UnixMode::Deny, false, 4242, 4243, interactive);
+            let program = build_with_session(
+                NetMode::Host,
+                UnixMode::Deny,
+                false,
+                4242,
+                4243,
+                interactive,
+            );
             for high in [0, 1, u32::MAX] {
                 // All guessed TIDs, whether alive or not, receive the same
                 // denial. High-word aliases follow the kernel's int casts.

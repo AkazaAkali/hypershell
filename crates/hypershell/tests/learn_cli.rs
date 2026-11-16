@@ -20,7 +20,10 @@ use std::{
 
 use serde_json::Value;
 
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/support/time.rs"
+));
 
 struct Fixture {
     root: PathBuf,
@@ -147,13 +150,19 @@ fn quoted_strings(text: &str) -> BTreeSet<String> {
 fn wait_for_file(child: &mut Child, path: &Path) {
     let deadline = Instant::now() + test_timeout(8);
     while !fs::read_to_string(path).is_ok_and(|value| {
-        value.ends_with('\n') && value.split_whitespace().count() == 3
-            && value.split_whitespace().all(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0))
+        value.ends_with('\n')
+            && value.split_whitespace().count() == 3
+            && value
+                .split_whitespace()
+                .all(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0))
     }) {
         if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
             let _ = child.kill();
             let status = child.wait().unwrap();
-            panic!("collector did not publish complete tracee PIDs within {:?}: {status}", test_timeout(8));
+            panic!(
+                "collector did not publish complete tracee PIDs within {:?}: {status}",
+                test_timeout(8)
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -444,7 +453,11 @@ fn timeout_kills_and_reaps_double_forked_tracees_that_leave_the_process_group() 
     // before any descendant existed. Reserve the readiness budget, then require
     // actual double-forked PIDs before checking timeout-driven cleanup.
     let mut child = fixture
-        .python("timeout.toml", DETACHED, test_timeout(8).as_secs() as u32 + 1)
+        .python(
+            "timeout.toml",
+            DETACHED,
+            test_timeout(8).as_secs() as u32 + 1,
+        )
         .arg(&marker)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -466,7 +479,11 @@ fn terminating_the_cli_cleans_up_detached_tracees_and_publishes_no_draft() {
     let fixture = Fixture::new();
     let marker = fixture.root.join("tracees");
     let mut child = fixture
-        .python("interrupted.toml", DETACHED, test_timeout(30).as_secs() as u32)
+        .python(
+            "interrupted.toml",
+            DETACHED,
+            test_timeout(30).as_secs() as u32,
+        )
         .arg(&marker)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

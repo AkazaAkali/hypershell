@@ -61,8 +61,7 @@ impl Fixture {
             uid: unsafe { libc::geteuid() },
         };
         // Exact fixture paths; shipped profiles are provided separately.
-        // Grant the real interpreter directories. A whole-/usr grant is refused
-        // when that tree contains a nested mount, and merged-/usr aliases are
+        // Grant the real interpreter directories. merged-/usr aliases are
         // synthesized from these directories.
         let libraries = if cfg!(target_arch = "x86_64") {
             "/usr/lib64"
@@ -239,7 +238,11 @@ fn code_path_and_call_use_disposable_clones_without_cross_job_state() {
     assert!(first.reaped && first.enforcement.resource_limits_enforced);
     assert_eq!(
         first.enforcement.enforced_abi,
-        if first.enforcement.landlock_enabled { 3 } else { 0 }
+        if first.enforcement.landlock_enabled {
+            3
+        } else {
+            0
+        }
     );
     let mut consumed = std::collections::BTreeSet::from([first.pid.unwrap()]);
     assert_reaped(first.pid.unwrap());
@@ -263,7 +266,11 @@ fn code_path_and_call_use_disposable_clones_without_cross_job_state() {
         assert!(result.reaped && result.enforcement.resource_limits_enforced);
         assert_eq!(
             result.enforcement.enforced_abi,
-            if result.enforcement.landlock_enabled { 3 } else { 0 }
+            if result.enforcement.landlock_enabled {
+                3
+            } else {
+                0
+            }
         );
         let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(value["clean"], true);

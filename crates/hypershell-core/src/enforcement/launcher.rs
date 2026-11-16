@@ -1115,7 +1115,10 @@ fn read_ready(fd: RawFd) -> io::Result<ReadyRead> {
 
 #[cfg(test)]
 mod tests {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/support/time.rs"));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/time.rs"
+    ));
     use super::*;
     use std::{
         alloc::{GlobalAlloc, Layout, System},
@@ -1341,10 +1344,7 @@ allow=["no_cgroup"]
 
     #[test]
     fn real_confined_exec_uses_the_zero_heap_child_path() {
-        let dir = std::env::temp_dir().join(format!(
-            "hypershell-confined-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hypershell-confined-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let Some(plan) = real_confined_plan("/bin/true", &[], &dir) else {
             let _ = std::fs::remove_dir_all(&dir);

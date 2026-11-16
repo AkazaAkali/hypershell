@@ -133,7 +133,8 @@ fn run_exec(fixture: &Fixture, mode: &str, abi: u32, strict: bool) -> io::Result
     ]);
     spec.cwd = Some(fixture.scratch.clone());
     spec.env.insert(CASE.into(), "boundary".into());
-    spec.env.insert(ROOT.into(), fixture.root.clone().into_os_string());
+    spec.env
+        .insert(ROOT.into(), fixture.root.clone().into_os_string());
     if strict {
         spec.env.insert(STRICT.into(), "1".into());
     }
@@ -194,17 +195,25 @@ fn run_exec(fixture: &Fixture, mode: &str, abi: u32, strict: bool) -> io::Result
 fn expect_success(mode: &str, abi: u32, strict: bool) {
     let _probe = kernel();
     let fixture = Fixture::new();
-    assert_eq!(fs::read_to_string(fixture.root.join("secret")).unwrap(), "do-not-leak");
-    let reason = run_exec(&fixture, mode, abi, strict).unwrap_or_else(|error| {
-        panic!("{mode}/{abi} failed before a successful payload: {error}")
-    });
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("secret")).unwrap(),
+        "do-not-leak"
+    );
+    let reason = run_exec(&fixture, mode, abi, strict)
+        .unwrap_or_else(|error| panic!("{mode}/{abi} failed before a successful payload: {error}"));
     assert_eq!(reason, LaunchReason::Exited { code: 0 }, "{mode}/{abi}");
     assert_eq!(
         fs::read_to_string(fixture.scratch.join("created")).unwrap(),
         "created"
     );
-    assert_eq!(fs::read_to_string(fixture.workspace.join("readable.txt")).unwrap(), "readable");
-    assert_eq!(fs::read_to_string(fixture.root.join("secret")).unwrap(), "do-not-leak");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("readable.txt")).unwrap(),
+        "readable"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("secret")).unwrap(),
+        "do-not-leak"
+    );
     assert!(fixture.scratch.join("fifo-data").is_file());
 }
 
@@ -220,7 +229,10 @@ fn expect_refusal(mode: &str, abi: u32) {
         "refusal did not name the failed boundary: {message}"
     );
     assert!(!fixture.scratch.join("payload-ran").exists(), "{message}");
-    assert_eq!(fs::read_to_string(fixture.root.join("secret")).unwrap(), "do-not-leak");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("secret")).unwrap(),
+        "do-not-leak"
+    );
 }
 
 fn reexec(test_name: &str, filter: &str) {
@@ -246,14 +258,24 @@ fn install_errno_filter(syscalls: &[u32], errno_value: i32) {
     let deny = 0x0005_0000u32 | (errno_value as u32 & 0xffff);
     let allow = 0x7fff_0000u32;
     let mut program = vec![
-        libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: 4 },
+        libc::sock_filter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        },
         libc::sock_filter {
             code: 0x15,
             jt: 0,
             jf: (syscalls.len() as u8) + 1,
             k: AUDIT_ARCH,
         },
-        libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: 0 },
+        libc::sock_filter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
     ];
     for (index, number) in syscalls.iter().copied().enumerate() {
         program.push(libc::sock_filter {
@@ -263,8 +285,18 @@ fn install_errno_filter(syscalls: &[u32], errno_value: i32) {
             k: number,
         });
     }
-    program.push(libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: allow });
-    program.push(libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: deny });
+    program.push(libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: allow,
+    });
+    program.push(libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: deny,
+    });
     assert_eq!(
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
         0,
@@ -376,7 +408,10 @@ fn namespace_failure_refuses_every_landlock_mode() {
         if env::var(FILTER).ok().as_deref() == Some(name) {
             install_errno_filter(&[libc::SYS_unshare as u32], libc::ENOSYS);
             let probe = capabilities::probe().unwrap();
-            assert!(!probe.namespace_ok, "unshare denial did not fail the namespace probe: {probe:?}");
+            assert!(
+                !probe.namespace_ok,
+                "unshare denial did not fail the namespace probe: {probe:?}"
+            );
             expect_refusal(mode, 1);
             return;
         }
@@ -450,7 +485,9 @@ allow = []
         job.python = Some(PythonJob::Code { code });
         job.pool = Some(format!("ns-matrix-{mode}"));
         let runtime = Runtime::new(probe.clone()).unwrap();
-        let result = runtime.run(job).unwrap_or_else(|error| panic!("{mode} zygote: {error}"));
+        let result = runtime
+            .run(job)
+            .unwrap_or_else(|error| panic!("{mode} zygote: {error}"));
         eprintln!(
             "NS_EVIDENCE backend=zygote mode={mode} landlock_enabled={} enforced_abi={} risks={:?} stderr={}",
             result.enforcement.landlock_enabled,
@@ -458,9 +495,16 @@ allow = []
             result.enforcement.assessment.residual_risks,
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(result.reason, TerminationReason::Exited { code: 0 }, "{mode}");
+        assert_eq!(
+            result.reason,
+            TerminationReason::Exited { code: 0 },
+            "{mode}"
+        );
         assert_eq!(result.stdout, b"zygote-ok\n");
-        assert_eq!(fs::read_to_string(fixture.scratch.join("zygote-created")).unwrap(), "ok");
+        assert_eq!(
+            fs::read_to_string(fixture.scratch.join("zygote-created")).unwrap(),
+            "ok"
+        );
         assert_eq!(fs::read_to_string(&secret).unwrap(), "do-not-leak");
         if mode == "required" {
             assert!(result.enforcement.landlock_enabled);
@@ -515,19 +559,35 @@ fn namespace_matrix_payload() {
     let path = std::ffi::CString::new(created.as_os_str().as_encoded_bytes()).unwrap();
     unsafe {
         assert_eq!(libc::syscall(libc::SYS_truncate, path.as_ptr(), 4_i64), 0);
-        assert_eq!(libc::syscall(libc::SYS_ftruncate, file.as_raw_fd(), 7_i64), 0);
+        assert_eq!(
+            libc::syscall(libc::SYS_ftruncate, file.as_raw_fd(), 7_i64),
+            0
+        );
     }
     fs::write(&created, "created").unwrap();
-    let fifo = std::ffi::CString::new(root.join("scratch/payload.fifo").as_os_str().as_encoded_bytes()).unwrap();
+    let fifo = std::ffi::CString::new(
+        root.join("scratch/payload.fifo")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     let fifo_fd = unsafe { libc::open(fifo.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     assert!(fifo_fd >= 0, "fifo open: {}", io::Error::last_os_error());
     let bytes = b"fifo";
-    assert_eq!(unsafe { libc::write(fifo_fd, bytes.as_ptr().cast(), bytes.len()) }, 4);
+    assert_eq!(
+        unsafe { libc::write(fifo_fd, bytes.as_ptr().cast(), bytes.len()) },
+        4
+    );
     let mut got = [0u8; 4];
-    assert_eq!(unsafe { libc::read(fifo_fd, got.as_mut_ptr().cast(), got.len()) }, 4);
+    assert_eq!(
+        unsafe { libc::read(fifo_fd, got.as_mut_ptr().cast(), got.len()) },
+        4
+    );
     assert_eq!(&got, b"fifo");
-    unsafe { libc::close(fifo_fd); }
+    unsafe {
+        libc::close(fifo_fd);
+    }
     fs::write(root.join("scratch/fifo-data"), "fifo").unwrap();
     let device = std::ffi::CString::new(
         root.join("scratch/not-a-device")

@@ -61,7 +61,7 @@ JSON 保留 `scope="policy_check"`、`policy_compiled=true` 和逻辑快照的 `
 | 字段 | 含义 |
 |---|---|
 | `execution_policy_compiled` | 已获得实际计划的内核编译报告；准备失败为 false |
-| `execution_enforcement` | 独立的 `KernelEnforcementReport`，包括 filesystem_isolation、Landlock 模式/实际启用状态/原因和实际 ABI3 上限；未成功为 null |
+| `execution_enforcement` | 独立的 `KernelEnforcementReport`，包括 filesystem_isolation、`directory_grants_recursive`、每个目录 grant 的 `nested_mount_count`、Landlock 模式/实际启用状态/原因和实际 ABI3 上限；未成功为 null |
 | `enforcement_installed` / `workload_executed` | 均为 false |
 | `preparation_error` | 准备或释放失败的 stage/error/exit_code；无错误为 null |
 | `assessment` | 实际准备结果的判定；清理失败也为 FailClosed |

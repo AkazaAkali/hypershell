@@ -416,7 +416,9 @@ extern "C" fn payload_entry() {
             ));
             assert!(
                 matches!(
-                    fs::write(root.join("outside-secret"), "must fail").unwrap_err().raw_os_error(),
+                    fs::write(root.join("outside-secret"), "must fail")
+                        .unwrap_err()
+                        .raw_os_error(),
                     Some(libc::EROFS | libc::EACCES | libc::EPERM)
                 ),
                 "synthetic ancestor must reject a new sibling"
