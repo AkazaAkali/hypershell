@@ -90,7 +90,9 @@ def test_runtime_and_ancestor_symlinks_are_rejected(runtime_copy):
         with verified_runtime(link, VERSION):
             pass
     assert str(link) in str(caught.value)
-    assert "mode=0777" in str(caught.value)
+    # The label describes the link itself. Linux links are always 0777, while
+    # macOS applies the umask to them, so compare with the link's own lstat.
+    assert f"mode={link.lstat().st_mode & 0o7777:04o}" in str(caught.value)
     assert f"uid={link.lstat().st_uid}" in str(caught.value)
     directory = runtime_copy.parent / "directory-link"
     directory.symlink_to(runtime_copy.parent, target_is_directory=True)
