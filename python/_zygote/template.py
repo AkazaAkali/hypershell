@@ -578,10 +578,9 @@ def _install_namespace(plan, descriptors):
     _write_id_map("/proc/self/gid_map", f'{plan["gid"]} {plan["gid"]} 1\n'.encode("ascii"))
     if _MOUNT(None, b"/", None, (1 << 18) | (1 << 14), None) != 0:  # PRIVATE | REC
         raise TemplateError("namespace_propagation_failed")
-    # Clone only after this namespace is private. A clone taken beforehand
-    # belongs to the host peer group and move_mount publishes it on the host.
-    # The pre-unshare O_PATH fd cannot be cloned after CLONE_NEWNS, so reopen
-    # the same inode by path.
+    # Clone after privatizing this namespace so the clones cannot retain host
+    # shared-mount propagation relationships. The source must belong to the
+    # current mount namespace: reopen it and check the pinned inode identity.
     clones = []
     for descriptor, mount in zip(descriptors[1:], plan["mounts"]):
         flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -640,8 +639,8 @@ def _install_namespace(plan, descriptors):
             for clone, mount in zip(clones, plan["mounts"]):
                 target = -1
                 try:
-                    # The pre-unshare clone is nonrecursive, so imported submounts
-                    # cannot add grants that are absent from the sealed plan.
+                    # These private, nonrecursive clones contain only the
+                    # grants represented in the sealed plan.
                     attributes = 2 | (0 if mount["device"] else 4) | (0 if mount["writable"] else 1)
                     _namespace_attributes(clone, attributes)
                     target = _namespace_target(root, mount["path"])
@@ -650,15 +649,17 @@ def _install_namespace(plan, descriptors):
                     for descriptor in (target, clone):
                         if descriptor >= 0:
                             os.close(descriptor)
-            os.chdir(staging_path)
-            os.mkdir("old", 0o700)
-            _namespace_syscall(pivot_root, ctypes.c_char_p(b"."), ctypes.c_char_p(b"old"))
-            if _UMOUNT(b"old", 2) != 0:  # MNT_DETACH
-                raise TemplateError("namespace_detach_failed")
-            os.rmdir("old")
             # Seal only the scaffold tmpfs. Explicit writable mounts keep the
-            # attributes applied before this pivot.
+            # attributes applied above.
             _namespace_attributes(root, 1 | 2 | 4)
+            # fsmount's root FD identifies the new mount after attachment.
+            # Enter it directly so a staging-path rename cannot redirect cwd.
+            os.fchdir(root)
+            # Stacking the old root at "." avoids reserving a pathname that
+            # could collide with a legitimate grant, such as /old.
+            _namespace_syscall(pivot_root, ctypes.c_char_p(b"."), ctypes.c_char_p(b"."))
+            if _UMOUNT(b".", 2) != 0:  # MNT_DETACH
+                raise TemplateError("namespace_detach_failed")
             os.chdir("/")
         finally:
             os.close(attached)

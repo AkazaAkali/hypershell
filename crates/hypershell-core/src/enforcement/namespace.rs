@@ -54,8 +54,8 @@ struct AliasSpec {
 struct Grant {
     path: PathBuf,
     /// Absolute host path, built before fork. The child reopens this path
-    /// after its mount namespace is private; the pre-unshare descriptor is
-    /// only an identity check.
+    /// after its mount namespace is private and compares against the pinned
+    /// descriptor also used to construct optional Landlock rules.
     host_path: CString,
     relative: CString,
     source: OwnedFd,
@@ -111,12 +111,9 @@ impl NamespacePlan {
             (filesystem.writable(), true),
         ] {
             for path in paths {
-                // /bin, /sbin, /lib and /lib64 are symlinks into /usr on
-                // merged-usr systems. Mount the real directory and let the
-                // alias pass recreate the standard name. Following any other
-                // symlink would grant a different object than the policy named.
-                let resolved = resolve_standard_alias(path)?;
-                let path = resolved.as_path();
+                // Policy compilation already resolved aliases and applied
+                // deny rules. Pin that exact path without following replacement
+                // symlinks, so preparation cannot change the snapshot's grants.
                 validate_path(path)?;
                 let source = match filesystem.pin_scratch_grant(path)? {
                     Some(fd) => fd,
@@ -203,7 +200,6 @@ impl NamespacePlan {
                 });
             }
         }
-        grants = dedup_grants(grants);
         // Parent mounts first. Opening a later nested target uses NO_SYMLINKS
         // beneath the already mounted parent; missing targets fail closed.
         grants.sort_by(|left, right| {
@@ -351,12 +347,11 @@ impl NamespacePlan {
                 libc::MS_PRIVATE | libc::MS_REC,
                 std::ptr::null(),
             ) as libc::c_long)?;
-            // Clone only after the new mount namespace is private. A clone
-            // taken in the host namespace stays in that shared peer group, and
-            // moving it then publishes the mount back to the host. The
-            // pre-unshare O_PATH fd itself cannot be cloned after CLONE_NEWNS
-            // (EINVAL); reopen the same inode by path and fail closed if it
-            // was replaced.
+            // Clone after making the new mount namespace private, so sources
+            // do not retain shared peer relationships with host mounts. The
+            // pre-unshare O_PATH fd belongs to the old mount namespace and
+            // cannot be cloned here (EINVAL). Reopen the compiled path in this
+            // namespace and require the same pinned inode.
             for (index, grant) in self.grants.iter().enumerate() {
                 let mut flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
                 if grant.directory {
@@ -463,8 +458,8 @@ impl NamespacePlan {
                 MOVE_MOUNT_EMPTY,
             ))?;
             for (index, grant) in self.grants.iter().enumerate() {
-                // The detached clone was taken before unshare and does not
-                // include submounts, so a later host mount cannot appear here.
+                // The private clone is nonrecursive, so a later host submount
+                // cannot add grants absent from the compiled plan.
                 let tree = detached[index];
                 let attributes = MOUNT_ATTR_NOSUID
                     | if grant.device { 0 } else { MOUNT_ATTR_NODEV }
@@ -493,25 +488,24 @@ impl NamespacePlan {
                 libc::close(target);
                 libc::close(tree);
             }
-            // fchdir on the pre-mount fd stays on the underlying directory, so
-            // enter the new mount with a path lookup.
-            cvt(libc::chdir(self.staging.path.as_ptr()) as libc::c_long)?;
-            cvt(libc::mkdir(c"old".as_ptr(), 0o700) as libc::c_long)?;
-            cvt(libc::syscall(
-                libc::SYS_pivot_root,
-                c".".as_ptr(),
-                c"old".as_ptr(),
-            ))?;
-            cvt(libc::umount2(c"old".as_ptr(), libc::MNT_DETACH) as libc::c_long)?;
-            cvt(
-                libc::unlinkat(libc::AT_FDCWD, c"old".as_ptr(), libc::AT_REMOVEDIR) as libc::c_long,
-            )?;
-            // Seal only the scaffold mount after the pivot directory is gone.
+            // Seal only the scaffold mount. Dot/dot pivot needs no temporary
+            // directory and cannot collide with a policy grant such as /old.
             // Explicit writable mounts keep the attributes set above.
             set_attributes(
                 root,
                 MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
             )?;
+            // root is the fsmount descriptor for the new tmpfs. Enter it
+            // directly so the cutover stays bound to that mount even if the
+            // staging name changes after attachment.
+            cvt(libc::fchdir(root) as libc::c_long)?;
+            cvt(libc::syscall(
+                libc::SYS_pivot_root,
+                c".".as_ptr(),
+                c".".as_ptr(),
+            ))?;
+            // The old root is now stacked above the current directory.
+            cvt(libc::umount2(c".".as_ptr(), libc::MNT_DETACH) as libc::c_long)?;
             cvt(libc::chdir(c"/".as_ptr()) as libc::c_long)?;
             libc::close(attached);
             libc::close(root);
@@ -621,40 +615,6 @@ unsafe fn drop_capabilities() -> Result<(), i32> {
         cvt(libc::syscall(libc::SYS_capset, &header, data.as_ptr()))?;
         Ok(())
     }
-}
-
-fn resolve_standard_alias(path: &Path) -> Result<PathBuf, LaunchError> {
-    const NAMES: [&str; 4] = ["/bin", "/sbin", "/lib", "/lib64"];
-    if !NAMES.iter().any(|name| Path::new(name) == path) {
-        return Ok(path.to_path_buf());
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            let target = fs::canonicalize(path)?;
-            validate_path(&target)?;
-            Ok(target)
-        }
-        Ok(_) => Ok(path.to_path_buf()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn dedup_grants(grants: Vec<Grant>) -> Vec<Grant> {
-    let mut unique: Vec<Grant> = Vec::new();
-    for grant in grants {
-        if let Some(existing) = unique
-            .iter_mut()
-            .find(|existing| existing.path == grant.path)
-        {
-            if grant.writable {
-                existing.writable = true;
-            }
-            continue;
-        }
-        unique.push(grant);
-    }
-    unique
 }
 
 fn validate_path(path: &Path) -> Result<(), LaunchError> {
