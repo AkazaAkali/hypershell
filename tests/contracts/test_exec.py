@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import struct
 import subprocess
@@ -13,7 +14,7 @@ import unittest
 
 from hypershell.client import Client, _RESPONSE_TYPES
 from hypershell._platform import TARGET
-from hypershell.errors import HypershellError
+from hypershell.errors import CleanupError, HypershellError
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC = sys.platform == 'darwin'
@@ -44,8 +45,30 @@ class ExecContracts(unittest.TestCase):
         self.sequence = 0
     def client(self):
         client = Client(RUNTIME)
-        self.addCleanup(client.close)
+        self.addCleanup(self.close, client)
         return client
+    # macOS cannot prove that every descendant of a spawned task has stopped
+    # (see SECURITY.md). Such a task reports cleanup.completed=false, keeps its
+    # scratch and its job record, and makes shutdown fail. Tasks that never
+    # spawned, and every task on Linux, keep the confirmed-cleanup contract.
+    def close(self, client):
+        try: client.close()
+        except CleanupError:
+            if not MAC: raise
+    def released(self, scratch, result=None):
+        if result is not None: self.assertEqual(result['cleanup']['completed'], not MAC)
+        self.assertEqual(scratch.exists(), MAC)
+    def forget(self, client, job):
+        if MAC:
+            with self.assertRaises(HypershellError): client.request('job.forget', job_id=job)
+        else: client.request('job.forget', job_id=job)
+    def workload_exit(self, result):
+        if not MAC: return result.returncode
+        self.assertEqual(result.returncode, 125, result.stderr)
+        _, marker, suffix = result.stderr.rpartition(b'{"backend":')
+        event = json.loads((marker + suffix).splitlines()[0])
+        self.assertEqual(event['cleanup'], {'scope': 'process_group', 'completed': False})
+        return event['exit_code']
     def register(self, client, *, scratch=None, source=None, **options):
         self.sequence += 1
         scratch = scratch or self.root / f'job-{self.sequence}'
@@ -87,6 +110,11 @@ class ExecContracts(unittest.TestCase):
         client.request('job.list')
         client.request('job.kill', job_id=job)
         self.done(client, job)
+        if MAC:
+            with self.assertRaises(HypershellError): original('job.forget', job_id=job)
+            # A task that failed before spawning is still released normally.
+            job, _, generation = self.start(client, ['/bin/echo', 'unused'], cwd=str(self.root / 'absent'))
+            self.done(client, job)
         client.request('job.forget', job_id=job)
         client.request('policy.forget', generation=generation)
         if "pool.ensure" in client.handshake["features"]:
@@ -113,7 +141,7 @@ class ExecContracts(unittest.TestCase):
                 _, stderr = process.communicate(timeout=4)
                 self.assertEqual(process.returncode, 143, stderr)
                 self.assertGreaterEqual(time.monotonic()-start, .25)
-                self.assertFalse(scratch.exists())
+                self.released(scratch)
             finally:
                 if process.poll() is None: process.kill(); process.wait()
 
@@ -156,8 +184,7 @@ class ExecContracts(unittest.TestCase):
         result = self.done(client, job)
         self.assertEqual(result['reason']['kind'], 'timeout')
         self.assertEqual(result['exit_code'], 124)
-        self.assertTrue(result['cleanup']['completed'])
-        self.assertFalse(scratch.exists())
+        self.released(scratch, result)
 
     def test_exit_tail_output_and_cleanup_contract(self):
         client = self.client()
@@ -172,9 +199,9 @@ class ExecContracts(unittest.TestCase):
                 if size == 32768:
                     self.assertEqual(bytes(result['stdout']), b'x'*size)
                     self.assertEqual(bytes(result['stderr']), b'y'*32768)
-                self.assertEqual(result['cleanup'], {'scope':'process_group' if MAC else 'process_tree', 'completed':True})
-                self.assertFalse(scratch.exists())
-                client.request('job.forget', job_id=job)
+                self.assertEqual(result['cleanup'], {'scope':'process_group' if MAC else 'process_tree', 'completed':not MAC})
+                self.released(scratch)
+                self.forget(client, job)
 
     def test_wait_is_observational_repeatable_and_forget_releases_registry(self):
         client = self.client()
@@ -183,8 +210,11 @@ class ExecContracts(unittest.TestCase):
         result = self.done(client, job)
         self.assertEqual(result['exit_code'], 0)
         self.assertEqual(self.done(client, job), result)
-        self.assertFalse(scratch.exists())
-        client.request('job.forget', job_id=job)
+        self.released(scratch)
+        self.forget(client, job)
+        if MAC:
+            self.assertEqual(client.request('job.inspect', job_id=job)['type'], 'job.info')
+            return
         client.request('policy.forget', generation=generation)
         with self.assertRaises(HypershellError): client.request('job.inspect', job_id=job)
     def test_kill_and_foreign_handle(self):
@@ -194,7 +224,7 @@ class ExecContracts(unittest.TestCase):
         with self.assertRaises(HypershellError): self.client().request('job.kill', job_id=job)
         client.request('job.kill', job_id=job)
         self.assertEqual(self.done(client, job)['reason']['kind'], 'killed')
-        self.assertFalse(scratch.exists())
+        self.released(scratch)
     def test_existing_and_duplicate_scratch_preserve_owned_job(self):
         client = self.client()
         existing = self.root / 'existing'; existing.mkdir()
@@ -254,7 +284,7 @@ class ExecContracts(unittest.TestCase):
                 self.assertEqual(result['exit_code'], 0, result)
                 self.assertEqual(result['stdout'], payload)
                 self.assertEqual(result['stderr'], b'')
-                self.assertFalse(scratch.exists())
+                self.released(scratch)
 
     def test_binary_streams_and_combined_exact_budget(self):
         client = self.client()
@@ -268,7 +298,7 @@ class ExecContracts(unittest.TestCase):
         result = self.done(client, job)
         self.assertEqual(result['reason']['kind'], 'output_limit')
         self.assertLessEqual(len(result['stdout']) + len(result['stderr']), 63)
-        self.assertFalse(scratch.exists())
+        self.released(scratch)
 
     def test_poll_handles_closed_streams_and_stderr_only_output(self):
         client = self.client()
@@ -278,8 +308,7 @@ class ExecContracts(unittest.TestCase):
                 job, scratch, _ = self.start(client, [PYTHON, '-c', code],
                                              timeout_ms=100 if 'sleep' in code else 2000)
                 result = self.done(client, job)
-                self.assertTrue(result['cleanup']['completed'])
-                self.assertFalse(scratch.exists())
+                self.released(scratch, result)
                 if 'sleep' in code:
                     self.assertEqual(result['reason']['kind'], 'timeout')
                 else:
@@ -303,7 +332,7 @@ class ExecContracts(unittest.TestCase):
         result = self.done(client, job)
         self.assertNotEqual(result['exit_code'], 0)
         self.assertNotIn(b'secret', bytes(result['stdout']))
-        self.assertFalse(scratch.exists())
+        self.released(scratch)
     def test_replaced_readonly_root_cannot_redirect_access(self):
         allowed = self.root / 'allowed'; allowed.mkdir(); (allowed / 'value').write_text('public')
         outside = self.root / 'outside'; outside.mkdir(); (outside / 'value').write_text('secret')
@@ -316,15 +345,25 @@ class ExecContracts(unittest.TestCase):
         allowed.rename(self.root / 'old-allowed'); allowed.symlink_to(outside, target_is_directory=True)
         (scratch / 'tmp/go').touch()
         result = self.done(client, job)
-        self.assertNotEqual(result['exit_code'], 0)
-        self.assertNotIn(b'secret', bytes(result['stdout']))
-        self.assertFalse(scratch.exists())
+        stdout = bytes(result['stdout'])
+        self.assertNotIn(b'secret', stdout)
+        if MAC:
+            # Seatbelt re-evaluates the path, so the replacement is denied.
+            self.assertNotEqual(result['exit_code'], 0)
+        else:
+            # Linux mounts the pinned directory, so the host replacement is not
+            # visible and the original content stays readable.
+            self.assertEqual(result['exit_code'], 0, result)
+            self.assertEqual(stdout, b'public\n')
+        self.released(scratch)
     def test_close_cancels_started_job(self):
         client = self.client()
         job, scratch, _ = self.start(client, ['/bin/sh', '-c', 'touch "$TMPDIR/ready"; sleep 30'])
         self.ready(scratch / 'tmp/ready')
-        client.close()
-        self.assertFalse(scratch.exists())
+        if MAC:
+            with self.assertRaises(CleanupError): client.close()
+        else: client.close()
+        self.released(scratch)
     def test_jobs_cannot_read_each_others_private_tmp(self):
         owner = self.client()
         job, scratch, _ = self.start(owner, ['/bin/sh', '-c', 'echo private > "$TMPDIR/secret"; touch "$TMPDIR/ready"; sleep 30'])
@@ -342,7 +381,6 @@ class ExecContracts(unittest.TestCase):
         with self.assertRaises(HypershellError): self.register(client, source=self.source+'\n[unknown]\nvalue = true\n')
         self.assertEqual(list(self.root.iterdir()), [])
     def test_scratch_replacement_is_retained_and_cleanup_failure_reported(self):
-        from hypershell.errors import CleanupError
         client = Client(RUNTIME)
         try:
             job, scratch, _ = self.start(client, ['/bin/sh', '-c', 'touch "$TMPDIR/ready"; sleep 30'])
@@ -364,10 +402,10 @@ class ExecContracts(unittest.TestCase):
             args = [str(RUNTIME), 'run', '--profile', str(profile), '--workspace', str(self.root),
                     '--job-scratch', str(self.root / 'scratch'), '--', PYTHON, '-c', code]
             result = subprocess.run(args, pass_fds=(opened.fileno(),), capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.workload_exit(result), 1, result.stderr)
         self.assertIn(b'Bad file descriptor', result.stderr)
         self.assertNotIn(b'secret', result.stdout)
-        self.assertFalse((self.root / 'scratch').exists())
+        self.released(self.root / 'scratch')
     def test_invalid_arguments_reject_before_allocating_scratch(self):
         client = self.client()
         for options in [dict(argv=['/bin/echo', 'bad\0arg']), dict(argv=['/bin/echo'], env={'bad=key':'value'}),
@@ -389,9 +427,13 @@ class ExecContracts(unittest.TestCase):
                 try:
                     self.ready(marker)
                     # Retained output is replayed after cleanup, into an unread pipe.
-                    deadline = time.monotonic() + 5
-                    while marker.parent.parent.exists() and time.monotonic() < deadline: time.sleep(.01)
-                    self.assertFalse(marker.parent.parent.exists())
+                    if MAC:
+                        # The scratch is retained, so observe the replay itself.
+                        self.assertTrue(select.select([read_fd], [], [], 5)[0], 'replay did not start')
+                    else:
+                        deadline = time.monotonic() + 5
+                        while marker.parent.parent.exists() and time.monotonic() < deadline: time.sleep(.01)
+                        self.assertFalse(marker.parent.parent.exists())
                     process.send_signal(signal.SIGTERM)
                     self.assertEqual(process.wait(timeout=3), 143)
                     self.assertEqual(fcntl.fcntl(write_fd, fcntl.F_GETFL) & os.O_NONBLOCK, flags & os.O_NONBLOCK)
@@ -411,8 +453,8 @@ class ExecContracts(unittest.TestCase):
         time.sleep(.1)
         client._process.send_signal(signal.SIGTERM)
         self.assertIn(client._process.wait(timeout=4), (0,143))
-        self.assertFalse(scratch.exists())
-        client.close()
+        self.released(scratch)
+        self.close(client)
     def test_handshake_and_semantic_errors_match_and_keep_session_usable(self):
         cases = [([{'type':'job.list'}], ['hello_required']),
                  ([{'type':'hello','proto':1}], ['unsupported_version']),
