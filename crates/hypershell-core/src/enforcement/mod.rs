@@ -48,6 +48,23 @@ pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{CgroupEvents, KernelEnforcementReport, LaunchPlan, Launcher, TerminalIo};
 
+/// Stable identifier of the compiled isolation backend, reported verbatim in
+/// `check` / `check --probe-only` output and in the prepared-job report. Defined
+/// once per platform so the CLI and the enforcement report cannot drift.
+#[cfg(target_os = "linux")]
+pub const BACKEND: &str = "linux";
+#[cfg(target_os = "macos")]
+pub const BACKEND: &str = "macos-seatbelt";
+
+/// Cleanup guarantee the backend actually provides: Linux's subreaper always
+/// reaps the whole process tree, while Seatbelt only guarantees the original
+/// process group. This is a fixed backend property, not per-run evidence, so it
+/// lives next to the backend definition rather than being re-assembled per call.
+#[cfg(target_os = "linux")]
+pub const CLEANUP_SCOPE: &str = "process_tree";
+#[cfg(target_os = "macos")]
+pub const CLEANUP_SCOPE: &str = "process_group";
+
 use serde::Serialize;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

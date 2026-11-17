@@ -56,9 +56,9 @@ fn probe() -> ProbeReport {
     assert!(output.status.success(), "{:?}", output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let issues: Vec<hypershell_core::capabilities::ProbeIssue> =
-        serde_json::from_value(report["probe"]["issues"].clone()).unwrap();
-    // macOS --probe-only now reports only backend-relevant fields; the remaining
-    // ProbeReport fields are Linux-only observations that are absent here.
+        serde_json::from_value(report["issues"].clone()).unwrap();
+    // macOS --probe-only reports the same flat schema as Linux; Linux-only
+    // observations are null (not applicable) rather than absent.
     ProbeReport {
         abi: None,
         namespace_ok: false,
@@ -84,10 +84,11 @@ fn cli_probe_only_reports_backend_scoped_fields() {
     assert!(output.status.success(), "{:?}", output);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["backend"], "macos-seatbelt");
-    assert!(report["probe"]["issues"].is_array());
-    // Linux-only observations must not leak into the macOS probe payload.
-    assert!(report["probe"].get("landlock_ok").is_none());
-    assert!(report["probe"].get("seccomp_ok").is_none());
+    assert!(report["issues"].is_array());
+    // Linux-only observations are reported as null (not applicable) here,
+    // never as false, while keeping the cross-platform key set stable.
+    assert!(report["landlock_ok"].is_null());
+    assert!(report["seccomp_ok"].is_null());
 }
 const PROFILE: &str = include_str!("../../../profiles/macos/python-code.toml");
 #[test]

@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod check_json;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cli_control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod connection;
