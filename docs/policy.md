@@ -10,7 +10,7 @@
 - 项目 `hypershell.toml` 是不可信 overlay，只能收紧已经选择的基线。
 - `extends` 只能引用内置/用户 registry 名字，不能引用文件路径或项目文件；循环继承拒绝。
 
-CLI 提供 `profile list`、`profile show NAME_OR_PATH`、`profile validate NAME_OR_PATH [--json]`。`check` 编译完整逻辑策略并探测能力，通过 Runtime 准备真实执行资源后显式释放，不启动载荷。`profile validate` 不依赖机器的 namespace/Landlock/cgroup 是否可用。
+CLI 提供 `profile list`、`profile show NAME_OR_PATH`、`profile validate NAME_OR_PATH [--json]`、`profile init NAME [--from NAME_OR_PATH] [--json]`（从现有 profile scaffolding 一份可编辑的用户 registry 文件，拒绝覆盖同名文件与内置名）。`check` 编译完整逻辑策略并探测能力，通过 Runtime 准备真实执行资源后显式释放，不启动载荷。`profile validate` 不依赖机器的 namespace/Landlock/cgroup 是否可用。
 
 ## 严格字段
 
@@ -74,7 +74,7 @@ Linux 执行始终要求 user/mount namespace 文件系统隔离、`no_new_privs
 
 ## 单调收紧
 
-权限按路径树语义求交集，允许把授权根收窄到其子目录；writable 同时含读取权限，但 readonly 不赋予写权限。显式请求超出父策略的权限会报告错误。限额取较小值，deny 集合取并集，允许降级项取交集。网络 `host` 可收窄到 restricted 或 none；restricted 只可缩小端口集合，none 不能放宽。进程约束也不能撤回 NNP 或 clean_env。
+权限按路径树语义求交集，允许把授权根收窄到其子目录；writable 同时含读取权限，但 readonly 不赋予写权限。显式请求超出父策略的权限会报告错误（overlay 与 `extends` 继承一律拒绝放宽，不再静默夹紧）。限额只能取较小值（请求增大报错），deny 集合取并集，允许降级项取交集。网络 `host` 可收窄到 restricted 或 none；restricted 只可缩小端口集合，none 不能放宽。进程约束也不能撤回 NNP 或 clean_env。
 
 路径占位符 `{workspace}`、`{job_scratch}`、`{home}`、`{uid}` 与 `~` 在控制面展开。快照只保存规范化的绝对路径；拒绝 `..`、未知占位符和不支持的 `~user`。已存在路径及祖先的 symlink 会解析，避免通过 symlink 把项目请求伪装成基线内的子目录。精确的 `/dev/null` 保留该字面路径，不在编译时跟随其 symlink 改为授权其他目标；执行规则会对实际固定 FD 校验设备身份并拒绝 symlink。缺失尾部路径可作为未来 scratch/state 路径描述。
 

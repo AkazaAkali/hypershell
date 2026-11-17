@@ -188,6 +188,11 @@ fn apply(
     strict: bool,
     root: bool,
 ) -> Result<(), PolicyError> {
+    // An untrusted overlay and an inherited profile must never broaden the
+    // baseline; only the root profile may set values directly. Compute this and
+    // the error label once instead of repeating `strict || !root` per field.
+    let must_tighten = strict || !root;
+    let scope = scope_label(strict);
     if let Some(fs) = doc.fs {
         let old_read = union(&snapshot.fs.readonly, &snapshot.fs.writable);
         if !root {
@@ -195,8 +200,8 @@ fn apply(
         }
         if let Some(paths) = fs.readonly {
             let paths = expand_set(paths, context)?;
-            if strict {
-                ensure_subset(&paths, &old_read, "fs.readonly")?;
+            if must_tighten {
+                ensure_subset(&paths, &old_read, scope, "fs.readonly")?;
             }
             snapshot.fs.readonly = if root {
                 paths
@@ -206,8 +211,8 @@ fn apply(
         }
         if let Some(paths) = fs.writable {
             let paths = expand_set(paths, context)?;
-            if strict {
-                ensure_subset(&paths, &snapshot.fs.writable, "fs.writable")?;
+            if must_tighten {
+                ensure_subset(&paths, &snapshot.fs.writable, scope, "fs.writable")?;
             }
             snapshot.fs.writable = if root {
                 paths
@@ -219,16 +224,18 @@ fn apply(
             snapshot.fs.deny = union(&snapshot.fs.deny, &expand_set(paths, context)?);
         }
         if let Some(tmp) = fs.tmp {
-            if strict && snapshot.fs.tmp == TmpMode::Private && tmp == TmpMode::Host {
-                return Err(invalid("overlay broadens fs.tmp from private to host"));
+            if must_tighten && snapshot.fs.tmp == TmpMode::Private && tmp == TmpMode::Host {
+                return Err(invalid(format!(
+                    "{scope} broadens fs.tmp from private to host"
+                )));
             }
             if root || tmp == TmpMode::Private {
                 snapshot.fs.tmp = tmp;
             }
         }
         if let Some(backend) = fs.backend {
-            if !root && backend != snapshot.fs.backend {
-                return Err(invalid("overlay cannot replace fs.backend"));
+            if must_tighten && backend != snapshot.fs.backend {
+                return Err(invalid(format!("{scope} cannot replace fs.backend")));
             }
             snapshot.fs.backend = backend;
         }
@@ -250,7 +257,7 @@ fn apply(
         if desired_mode != NetMode::Restricted && !desired_ports.is_empty() {
             return Err(invalid("connect_tcp requires net.mode = restricted"));
         }
-        if (strict || !root)
+        if must_tighten
             && (net_rank(desired_mode) > net_rank(snapshot.net.mode)
                 || (desired_mode == NetMode::Restricted
                     && snapshot.net.mode == NetMode::Restricted
@@ -287,7 +294,7 @@ fn apply(
     snapshot.requirements.net_mode = snapshot.net.mode;
     if let Some(unix) = doc.unix {
         if let Some(mode) = unix.mode {
-            if (strict || !root) && snapshot.unix.mode == UnixMode::Deny && mode == UnixMode::Host {
+            if must_tighten && snapshot.unix.mode == UnixMode::Deny && mode == UnixMode::Host {
                 return Err(invalid("profile broadens unix permissions"));
             }
             if root || mode == UnixMode::Deny {
@@ -303,7 +310,8 @@ fn apply(
                 .as_ref()
                 .map(|n| source::quantity(n, true))
                 .transpose()?,
-            strict,
+            must_tighten,
+            scope,
             "max_memory",
         )?;
         merge_limit(
@@ -312,7 +320,8 @@ fn apply(
                 .max_processes
                 .map(|n| source::positive(n, "max_processes"))
                 .transpose()?,
-            strict,
+            must_tighten,
+            scope,
             "max_processes",
         )?;
         merge_limit(
@@ -321,7 +330,8 @@ fn apply(
                 .max_output_bytes
                 .map(|n| source::positive(n, "max_output_bytes"))
                 .transpose()?,
-            strict,
+            must_tighten,
+            scope,
             "max_output_bytes",
         )?;
         merge_limit(
@@ -331,7 +341,8 @@ fn apply(
                 .as_ref()
                 .map(|n| source::quantity(n, false))
                 .transpose()?,
-            strict,
+            must_tighten,
+            scope,
             "timeout",
         )?;
     }
@@ -462,23 +473,37 @@ fn landlock_rank(mode: LandlockMode) -> u8 {
 fn merge_limit(
     old: &mut Option<u64>,
     next: Option<u64>,
-    strict: bool,
+    reject_widen: bool,
+    scope: &str,
     field: &str,
 ) -> Result<(), PolicyError> {
     if let Some(next) = next {
-        if strict && old.is_some_and(|old| next > old) {
-            return Err(invalid(format!("overlay increases limits.{field}")));
+        if reject_widen && old.is_some_and(|old| next > old) {
+            return Err(invalid(format!("{scope} increases limits.{field}")));
         }
         *old = Some(old.map_or(next, |old| old.min(next)));
     }
     Ok(())
 }
 
-fn ensure_subset(paths: &[PathBuf], roots: &[PathBuf], field: &str) -> Result<(), PolicyError> {
+fn scope_label(strict: bool) -> &'static str {
+    if strict {
+        "overlay"
+    } else {
+        "profile"
+    }
+}
+
+fn ensure_subset(
+    paths: &[PathBuf],
+    roots: &[PathBuf],
+    scope: &str,
+    field: &str,
+) -> Result<(), PolicyError> {
     for path in paths {
         if !roots.iter().any(|root| path.starts_with(root)) {
             return Err(invalid(format!(
-                "overlay broadens {field}: {}",
+                "{scope} broadens {field}: {}",
                 path.display()
             )));
         }

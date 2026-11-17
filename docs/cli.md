@@ -40,7 +40,7 @@ OOM 等核心退出码与原因以 [Lifecycle](lifecycle.md) 为准。CLI 自身
 
 ## check 与 profile
 
-> **平台差异**：`profile list/show/validate` 子命令和 `--audit-log` 选项**仅 Linux 提供**。macOS 仅支持 `check`/`run`/`serve`（Seatbelt 后端），不接受 `--audit-log`，也不提供 `profile` 子命令。
+> **平台差异**：`profile list/show/validate/init` 子命令和 `--audit-log` 选项**仅 Linux 提供**。macOS 仅支持 `check`/`run`/`serve`（Seatbelt 后端），不接受 `--audit-log`，也不提供 `profile` 子命令。
 
 ```bash
 hypershell check --probe-only --json
@@ -49,6 +49,7 @@ hypershell check --profile ./custom.toml --job-scratch /existing/parent/new-chec
 hypershell profile list --json        # 仅 Linux
 hypershell profile show python-code   # 仅 Linux
 hypershell profile validate python-code --json   # 仅 Linux
+hypershell profile init my-agent --from python-code   # 仅 Linux：生成可编辑用户 profile
 ```
 
 `--probe-only` 保留纯探测语义：完成即 0，不判断策略可执行性。`profile validate` 只编译逻辑快照，不要求 namespace/Landlock/cgroup，不创建执行资源。

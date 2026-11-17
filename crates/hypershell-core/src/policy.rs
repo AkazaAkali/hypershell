@@ -11,6 +11,13 @@ mod compiler;
 mod source;
 
 pub const DEFAULT_PROFILE: &str = "python-code";
+/// Validate a profile registry name using the exact rules the compiler applies
+/// (non-empty, at most 128 bytes, ASCII alphanumeric / '-' / '_'). CLI tooling
+/// such as `profile init` shares this so it cannot create a name that later
+/// fails compilation.
+pub fn validate_profile_name(name: &str) -> Result<(), String> {
+    source::validate_name(name).map_err(|error| error.to_string())
+}
 
 /// Parent-process inputs, never read from the environment in a child.
 #[derive(Debug, Clone)]
