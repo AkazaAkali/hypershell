@@ -1,10 +1,57 @@
 mod profile;
+use crate::check_json::{
+    merge_assessment, prepare_check, CheckReport, PreparationError, ProbeDocument, ProbeView,
+};
 use hypershell_core::{
-    capabilities::{self, Readiness},
+    capabilities::{self, CapabilityAssessment, ProbeReport, Readiness},
     control::Controller,
+    enforcement::{KernelEnforcementReport, BACKEND, CLEANUP_SCOPE},
     execution::{ExecutionBackend, JobSpec, Runtime},
+    policy::PolicySnapshot,
 };
 use std::{ffi::OsString, io, sync::Arc};
+
+/// Print the same cross-platform `check` JSON document used by Linux, for the
+/// ready, fail-closed and preparation-error cases alike.
+fn emit_check(
+    snapshot: &PolicySnapshot,
+    report: &ProbeReport,
+    assessment: &CapabilityAssessment,
+    execution_enforcement: Option<&KernelEnforcementReport>,
+    preparation_error: Option<&PreparationError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Prefer the prepared job's own evidence; fall back to the backend
+    // descriptor constants only when preparation produced no report.
+    let backend = execution_enforcement
+        .map(|enforcement| enforcement.backend)
+        .unwrap_or(BACKEND);
+    let cleanup_scope = execution_enforcement
+        .map(|enforcement| enforcement.cleanup_scope)
+        .unwrap_or(CLEANUP_SCOPE);
+    let hard_resource_limits = execution_enforcement
+        .map(|enforcement| enforcement.resource_limits_enforced)
+        .unwrap_or(false);
+    let document = CheckReport {
+        backend,
+        cleanup_scope,
+        hard_resource_limits,
+        profile: snapshot.profile_name(),
+        scope: "policy_check",
+        execution_policy_compiled: execution_enforcement.is_some(),
+        enforcement_installed: false,
+        workload_executed: false,
+        policy_compiled: true,
+        snapshot,
+        warnings: crate::profile::warnings(snapshot.profile_name()),
+        requirements: snapshot.requirements(),
+        probe: ProbeView::macos(report),
+        assessment,
+        execution_enforcement,
+        preparation_error,
+    };
+    println!("{}", serde_json::to_string(&document)?);
+    Ok(())
+}
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -80,17 +127,17 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     }
     let report = capabilities::probe()?;
     if probe_only {
-        // Seatbelt has no Landlock/seccomp/cgroup/NNP observations. Only expose
-        // backend-relevant fields so always-false Linux flags are not mistaken
-        // for a failed probe.
+        // Emit the same cross-platform probe schema as Linux. Seatbelt has no
+        // Landlock/seccomp/cgroup/NNP observations, so those render as null
+        // (not applicable) rather than always-false booleans.
         println!(
             "{}",
-            serde_json::json!({
-                "backend": "macos-seatbelt",
-                "probe": { "issues": report.issues },
-                "cleanup_scope": "process_group",
-                "hard_resource_limits": false,
-            })
+            serde_json::to_string(&ProbeDocument {
+                backend: BACKEND,
+                cleanup_scope: CLEANUP_SCOPE,
+                hard_resource_limits: false,
+                probe: ProbeView::macos(&report),
+            })?
         );
         return Ok(0);
     }
@@ -112,41 +159,51 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         return Ok(code as i32);
     }
     let snapshot = profile::load(selected.as_deref(), &options).map_err(profile_error)?;
-    let assessment = capabilities::assess(&report, snapshot.requirements());
+    let mut assessment = capabilities::assess(&report, snapshot.requirements());
+    if command == "check" {
+        // Same prepare/discard/shutdown flow as Linux: the report is generated
+        // after cleanup, from the prepared job's own enforcement evidence.
+        let (execution_enforcement, preparation_error) =
+            if assessment.status != Readiness::FailClosed {
+                prepare_check(&snapshot, &report)
+            } else {
+                (None, None)
+            };
+        assessment = merge_assessment(
+            assessment,
+            execution_enforcement.as_ref(),
+            preparation_error.as_ref(),
+        );
+        emit_check(
+            &snapshot,
+            &report,
+            &assessment,
+            execution_enforcement.as_ref(),
+            preparation_error.as_ref(),
+        )?;
+        let code = if let Some(error) = preparation_error {
+            error.exit_code
+        } else if assessment.status == Readiness::FailClosed {
+            126
+        } else {
+            0
+        };
+        return Ok(code);
+    }
     if assessment.status == Readiness::FailClosed {
         eprintln!("{}", serde_json::to_string(&assessment)?);
         return Ok(126);
     }
-    let runtime = Runtime::new(report)?;
+    let runtime = Runtime::new(report.clone())?;
     let mut spec = JobSpec::new(
-        Arc::new(snapshot),
-        if command == "run" {
-            if payload.is_empty() {
-                return Err(usage("run requires -- COMMAND"));
-            }
-            payload
+        Arc::new(snapshot.clone()),
+        if payload.is_empty() {
+            return Err(usage("run requires -- COMMAND"));
         } else {
-            vec!["/usr/bin/true".into()]
+            payload
         },
     );
     spec.cwd = cwd;
-    if command == "check" {
-        match runtime.prepare(&spec) {
-            Ok(job) => {
-                println!(
-                    "{}",
-                    serde_json::json!({"backend":"macos-seatbelt","assessment":assessment,"execution_policy_compiled":true,"enforcement_installed":false,"workload_executed":false,"cleanup_scope":"process_group"})
-                );
-                job.discard()?;
-                runtime.shutdown()?;
-                return Ok(0);
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                return Ok(error.exit_code());
-            }
-        }
-    }
     use hypershell_core::execution::{ExecutionError, TerminationReason};
     let prepared = runtime.prepare(&spec)?;
     let handle = runtime.execute(prepared)?;

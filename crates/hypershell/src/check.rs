@@ -2,105 +2,18 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use crate::{
     audit::Audit,
+    check_json::{merge_assessment, prepare_check, CheckReport, ProbeDocument, ProbeView},
     run_cmd::{InterruptibleWriter, SignalHandlers},
 };
 use hypershell_core::audit::{AuditEvent, Context};
-use hypershell_core::capabilities::{
-    assess, probe, CapabilityAssessment, CapabilityRequirements, ProbeIssue, ProbeReport,
-    Readiness, ResidualRisk,
-};
-use hypershell_core::enforcement::KernelEnforcementReport;
-use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, Runtime};
-use hypershell_core::policy::PolicySnapshot;
+use hypershell_core::capabilities::{assess, probe, ProbeReport, Readiness};
+use hypershell_core::enforcement::{BACKEND, CLEANUP_SCOPE};
 use serde::Serialize;
 
 const SCOPE: &str = "policy_check";
-
-#[derive(Serialize)]
-struct CheckReport<'a> {
-    profile: &'a str,
-    scope: &'static str,
-    execution_policy_compiled: bool,
-    enforcement_installed: bool,
-    workload_executed: bool,
-    policy_compiled: bool,
-    snapshot: &'a PolicySnapshot,
-    warnings: Vec<&'static str>,
-    requirements: &'a CapabilityRequirements,
-    probe: &'a ProbeReport,
-    assessment: &'a CapabilityAssessment,
-    execution_enforcement: Option<&'a KernelEnforcementReport>,
-    preparation_error: Option<&'a PreparationError>,
-}
-
-#[derive(Serialize)]
-struct PreparationError {
-    stage: &'static str,
-    error: String,
-    exit_code: i32,
-}
-
-fn preparation_failure(stage: &'static str, error: ExecutionError) -> PreparationError {
-    PreparationError {
-        stage,
-        exit_code: error.exit_code(),
-        error: error.to_string(),
-    }
-}
-
-fn prepare(
-    profile: &PolicySnapshot,
-    report: &ProbeReport,
-) -> (Option<KernelEnforcementReport>, Option<PreparationError>) {
-    let runtime = match Runtime::new(report.clone()) {
-        Ok(runtime) => runtime,
-        Err(error) => return (None, Some(preparation_failure("runtime_prepare", error))),
-    };
-    // The same Runtime entry point as `run` compiles and pins real resources.
-    // No job is submitted: /bin/true is only the diagnostic executable input.
-    let mut job = JobSpec::new(Arc::new(profile.clone()), ["/bin/true"]);
-    if profile.process().interactive() {
-        match hypershell_core::enforcement::TerminalIo::new(24, 80) {
-            Ok(terminal) => job.terminal = Some(terminal),
-            Err(error) => {
-                let _ = runtime.shutdown();
-                return (
-                    None,
-                    Some(PreparationError {
-                        stage: "terminal_prepare",
-                        error: error.to_string(),
-                        exit_code: 125,
-                    }),
-                );
-            }
-        }
-    }
-    let prepared = runtime.prepare(&job);
-    let (enforcement, failure) = match prepared {
-        Ok(prepared) => {
-            let enforcement = prepared.enforcement_report().clone();
-            // Explicitly release scratch/cgroup/ruleset ownership and preserve
-            // cleanup failures rather than letting Drop hide them.
-            let failure = prepared
-                .discard()
-                .err()
-                .map(|error| preparation_failure("execution_cleanup", error));
-            (Some(enforcement), failure)
-        }
-        Err(error) => (None, Some(preparation_failure("execution_prepare", error))),
-    };
-    match runtime.shutdown() {
-        Ok(()) => (enforcement, failure),
-        Err(error) => (
-            enforcement,
-            Some(preparation_failure("runtime_cleanup", error)),
-        ),
-    }
-}
 
 pub fn run(
     selector: Option<&OsStr>,
@@ -154,7 +67,13 @@ pub fn probe_run(json: bool, audit_log: Option<&Path>) -> io::Result<ExitCode> {
             AuditEvent::ProbeResult { probe: &report },
         )?;
         if json {
-            serde_json::to_writer(&mut output, &report)?;
+            let document = ProbeDocument {
+                backend: BACKEND,
+                cleanup_scope: CLEANUP_SCOPE,
+                hard_resource_limits: report.cgroup_writable,
+                probe: ProbeView::linux(&report),
+            };
+            serde_json::to_writer(&mut output, &document)?;
             writeln!(output)?;
         } else {
             write_probe(&mut output, &report)?;
@@ -188,28 +107,15 @@ fn run_inner(
     let report = probe()?;
     let mut assessment = assess(&report, profile.requirements());
     let (execution_enforcement, preparation_error) = if assessment.status != Readiness::FailClosed {
-        prepare(&profile, &report)
+        prepare_check(&profile, &report)
     } else {
         (None, None)
     };
-    if let Some(enforcement) = &execution_enforcement {
-        // Fresh preparation can find a different ABI/delegation than the
-        // earlier diagnostic probe. Only its compiled evidence claims Ready.
-        assessment = enforcement.assessment.clone();
-    }
-    if let Some(error) = &preparation_error {
-        assessment.status = Readiness::FailClosed;
-        assessment.blockers.push(ProbeIssue {
-            stage: error.stage.into(),
-            error: error.error.clone(),
-        });
-        // A refused preparation has applied no degradation to a runnable plan.
-        assessment.degradations.clear();
-        assessment.audit_events.clear();
-        assessment
-            .residual_risks
-            .retain(|risk| *risk != ResidualRisk::NoCgroupResourceLimits);
-    }
+    assessment = merge_assessment(
+        assessment,
+        execution_enforcement.as_ref(),
+        preparation_error.as_ref(),
+    );
 
     // Preflight compilation is not installation. Even failed readiness gets a
     // PolicyApplied record with its blockers; no workload event is fabricated.
@@ -233,6 +139,9 @@ fn run_inner(
         serde_json::to_writer(
             &mut *output,
             &CheckReport {
+                backend: BACKEND,
+                cleanup_scope: CLEANUP_SCOPE,
+                hard_resource_limits: report.cgroup_writable,
                 profile: profile.profile_name(),
                 scope: SCOPE,
                 execution_policy_compiled: execution_enforcement.is_some(),
@@ -242,7 +151,7 @@ fn run_inner(
                 snapshot: &profile,
                 warnings: crate::profile::warnings(profile.profile_name()),
                 requirements: profile.requirements(),
-                probe: &report,
+                probe: ProbeView::linux(&report),
                 assessment: &assessment,
                 execution_enforcement: execution_enforcement.as_ref(),
                 preparation_error: preparation_error.as_ref(),

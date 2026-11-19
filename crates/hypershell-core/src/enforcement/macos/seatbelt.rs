@@ -211,9 +211,9 @@ impl LaunchPlan {
             .join("\n")
             + "\n";
         self.report = Some(KernelEnforcementReport {
-            backend: "macos-seatbelt",
+            backend: crate::enforcement::BACKEND,
             assessment,
-            cleanup_scope: "process_group",
+            cleanup_scope: crate::enforcement::CLEANUP_SCOPE,
             resource_limits_enforced: false,
         });
         Ok(self)
