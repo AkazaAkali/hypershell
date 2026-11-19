@@ -116,3 +116,46 @@ pub fn validate(
     output.flush()?;
     Ok(ExitCode::SUCCESS)
 }
+
+pub fn init(
+    output: &mut impl Write,
+    name: &OsStr,
+    from: Option<&OsStr>,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let report = match crate::profile::init(name, from) {
+        Ok(report) => report,
+        Err(error) => return reject(error),
+    };
+    if json {
+        serde_json::to_writer(&mut *output, &report)?;
+        writeln!(output)?;
+    } else {
+        writeln!(
+            output,
+            "created {} (from {} [{}])",
+            report.path.display(),
+            report.from,
+            report.origin
+        )?;
+        if report.self_contained {
+            writeln!(
+                output,
+                "Self-contained profile: edit it and run with `--profile {}`.",
+                report.profile
+            )?;
+        } else {
+            writeln!(
+                output,
+                "Note: this template copies `extends`, so it can only tighten the parent; use `--from python-code` for a fully editable template."
+            )?;
+        }
+        writeln!(
+            output,
+            "Validate with `hypershell profile validate {}`.",
+            report.profile
+        )?;
+    }
+    output.flush()?;
+    Ok(ExitCode::SUCCESS)
+}

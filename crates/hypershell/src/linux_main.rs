@@ -26,6 +26,7 @@ const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--audit-log
                     \x20      hypershell profile list [--json]\n\
                     \x20      hypershell profile show NAME_OR_PATH [--json]\n\
                     \x20      hypershell profile validate NAME_OR_PATH [--json]\n\
+                    \x20      hypershell profile init NAME [--from NAME_OR_PATH] [--json]\n\
                     \x20      hypershell serve --stdio [--workspace PATH] [--project PATH]\n\
                     \x20      context options: [--workspace PATH] [--job-scratch PATH] [--project PATH]\n\
                     \x20      hypershell --version\n\
@@ -71,6 +72,11 @@ enum Command {
         selector: OsString,
         json: bool,
         options: profile::Options,
+    },
+    ProfileInit {
+        name: OsString,
+        from: Option<OsString>,
+        json: bool,
     },
 }
 
@@ -239,6 +245,28 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             [flag] if flag == "--json" => Ok(Command::ProfileList { json: true }),
             _ => Err("unknown, duplicate, or trailing argument"),
         },
+        [command, action, name, flags @ ..] if command == "profile" && action == "init" => {
+            if name.is_empty() || name.to_string_lossy().starts_with('-') {
+                return Err("profile init requires a name");
+            }
+            let mut json = false;
+            let mut from = None;
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--json" && !json {
+                    json = true;
+                } else if flag == "--from" && from.is_none() {
+                    from = Some(value(&mut flags)?);
+                } else {
+                    return Err("unknown, duplicate, or trailing argument");
+                }
+            }
+            Ok(Command::ProfileInit {
+                name: name.clone(),
+                from,
+                json,
+            })
+        }
         [command, action, selector, flags @ ..]
             if command == "profile" && (action == "show" || action == "validate") =>
         {
@@ -307,6 +335,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
              run/check emit JSONL audit to stderr or append to --audit-log PATH.\n\
              check prepares and discards execution resources without running a workload.\n\
              profile validate compiles without requiring kernel capabilities or cgroup delegation.\n\
+             profile init scaffolds an editable user profile copied from an existing one.\n\
              Project hypershell.toml is discovered in the current directory and may only tighten policy.\n\
              Ready/Degraded exit 0; FailClosed or invalid profile exits 126.\n\
              Probe exit code 0 means diagnostics completed, even if capabilities are unavailable.\n\
@@ -328,6 +357,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
         Command::ProfileList { json } => return profile_cmd::list(&mut output, json),
         Command::ProfileShow { selector, json } => return profile_cmd::show(&mut output, &selector, json),
         Command::ProfileValidate { selector, json, options } => return profile_cmd::validate(&mut output, &selector, json, &options),
+        Command::ProfileInit { name, from, json } => return profile_cmd::init(&mut output, &name, from.as_deref(), json),
     }
     output.flush()?;
     Ok(ExitCode::SUCCESS)

@@ -546,3 +546,92 @@ fn profile_arguments_are_strict_and_probe_rejects_policy_context() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
+    let fixture = Fixture::new();
+    let created = fixture.run(&["profile", "init", "scaffold", "--json"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(report["profile"], "scaffold");
+    assert_eq!(report["self_contained"], true);
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name = \"scaffold\""), "{text}");
+    assert!(!text.contains("extends"), "{text}");
+    assert!(fixture.validate("scaffold", None).status.success());
+
+    // Built-in names are reserved and existing files are never overwritten.
+    assert_eq!(
+        fixture
+            .run(&["profile", "init", "python-code"])
+            .status
+            .code(),
+        Some(126)
+    );
+    assert_eq!(
+        fixture.run(&["profile", "init", "scaffold"]).status.code(),
+        Some(126)
+    );
+}
+
+#[test]
+fn inherited_profile_cannot_widen_default_limits_via_cli() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "config/hypershell/profiles/wide.toml",
+        "schema=1\nname='wide'\nextends='python-code'\n[limits]\nmax_memory='2G'\n",
+    );
+    let output = fixture.validate("wide", None);
+    assert_eq!(output.status.code(), Some(126));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("increases limits.max_memory"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn profile_init_parses_quoted_toml_and_rejects_overlong_names() {
+    let fixture = Fixture::new();
+    // Quoted keys are legal TOML; init must not append a duplicate `name` key
+    // and must still detect the inherited (non self-contained) profile.
+    fixture.write(
+        "quoted-source.toml",
+        "schema=1\n\"name\"=\"original\"\n\"extends\"=\"python-code\"\n[limits]\nmax_memory='256M'\n",
+    );
+    let created = fixture.run(&[
+        "profile",
+        "init",
+        "quoted-copy",
+        "--from",
+        "quoted-source.toml",
+        "--json",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(report["self_contained"], false);
+    let text = std::fs::read_to_string(report["path"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        text.matches("name =").count(),
+        1,
+        "duplicate name key: {text}"
+    );
+    assert!(fixture.validate("quoted-copy", None).status.success());
+
+    // 129 bytes exceeds the compiler's 128-byte limit; init must reject it
+    // exactly like compilation would, not create an unusable profile.
+    let overlong = "a".repeat(129);
+    assert_eq!(
+        fixture.run(&["profile", "init", &overlong]).status.code(),
+        Some(126)
+    );
+}

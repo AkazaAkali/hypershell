@@ -239,7 +239,7 @@ readonly=['{workspace}/read/child']
 writable=['{job_scratch}/child']
 deny=['{home}/other']
 [limits]
-max_memory='2G'
+max_memory='512M'
 max_processes=32
 [net]
 mode='none'
@@ -252,7 +252,7 @@ allow=[]"#,
     assert_eq!(p.fs().writable(), &[f.context.job_scratch.join("child")]);
     assert!(p.fs().deny().contains(&f.context.home.join("blocked")));
     assert!(p.fs().deny().contains(&f.context.home.join("other")));
-    assert_eq!(p.limits().max_memory(), Some(1024 * 1024 * 1024));
+    assert_eq!(p.limits().max_memory(), Some(512 * 1024 * 1024));
     assert_eq!(p.limits().max_processes(), Some(32));
     assert_eq!(p.net().mode(), NetMode::None);
     assert!(p.requirements().degrade_allow.is_empty());
@@ -276,12 +276,49 @@ fn readonly_cannot_become_writable_and_sibling_prefix_is_not_an_ancestor() {
             "schema=1\nextends='base'\n[fs]\nwritable=['{workspace}/read/sub']",
         )
         .unwrap();
-    assert!(compiler
+    // Inheritance may only narrow; requesting a writable path outside the
+    // parent's writable roots is now an explicit error, never a silent drop.
+    let error = compiler
         .compile("child", &f.context, None)
-        .unwrap()
-        .fs()
-        .writable()
-        .is_empty());
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("fs.writable"), "{error}");
+}
+
+#[test]
+fn inherited_profile_cannot_widen_limits_fs_tmp_or_backend() {
+    let f = Fixture::new();
+    let mut compiler = f.compiler();
+    // BASE: max_memory=1G, max_processes=64, tmp=private, backend=plain.
+    for (name, body, needle) in [
+        (
+            "wide_limits",
+            "schema=1\nextends='base'\n[limits]\nmax_memory='2G'",
+            "increases limits.max_memory",
+        ),
+        (
+            "wide_fs",
+            "schema=1\nextends='base'\n[fs]\nreadonly=['/etc']",
+            "broadens fs.readonly",
+        ),
+        (
+            "wide_tmp",
+            "schema=1\nextends='base'\n[fs]\ntmp='host'",
+            "broadens fs.tmp",
+        ),
+        (
+            "wide_backend",
+            "schema=1\nextends='base'\n[fs]\nbackend='scratch'",
+            "replace fs.backend",
+        ),
+    ] {
+        compiler.register_builtin(name, body).unwrap();
+        let error = compiler
+            .compile(name, &f.context, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{name}: {error}");
+    }
 }
 
 #[test]
