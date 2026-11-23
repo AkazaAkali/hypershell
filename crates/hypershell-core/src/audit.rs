@@ -5,7 +5,7 @@
 //! The writer adds sequence numbers for ordering, not a tamper-proof hash chain.
 
 use crate::{
-    capabilities::{CapabilityAssessment, Degrade, ProbeReport, ResidualRisk},
+    backend::{BackendProbe, PreparationReport},
     execution::{JobId, TerminationReason},
     policy::{Limits, PolicySnapshot},
 };
@@ -25,7 +25,8 @@ pub struct Context<'a> {
     scope: &'a str,
     profile: Option<&'a str>,
     generation: Option<u64>,
-    profile_hash: Option<&'a str>,
+    document_hash: Option<&'a str>,
+    policy_hash: Option<&'a str>,
     job_id: Option<JobId>,
     pid: Option<u32>,
 }
@@ -36,7 +37,8 @@ impl<'a> Context<'a> {
             scope,
             profile: None,
             generation: None,
-            profile_hash: None,
+            document_hash: None,
+            policy_hash: None,
             job_id: None,
             pid: None,
         }
@@ -45,10 +47,15 @@ impl<'a> Context<'a> {
     pub fn policy(scope: &'a str, snapshot: &'a PolicySnapshot) -> Self {
         Self {
             profile: Some(snapshot.profile_name()),
-            generation: Some(snapshot.generation()),
-            profile_hash: Some(snapshot.profile_hash()),
+            generation: (snapshot.generation() != 0).then_some(snapshot.generation()),
+            document_hash: Some(snapshot.document_hash()),
             ..Self::new(scope)
         }
+    }
+
+    pub fn with_policy_hash(mut self, policy_hash: &'a str) -> Self {
+        self.policy_hash = Some(policy_hash);
+        self
     }
 
     pub fn with_job(mut self, job_id: JobId, pid: Option<u32>) -> Self {
@@ -75,10 +82,10 @@ pub enum Resource {
 #[serde(tag = "event")]
 pub enum AuditEvent<'a> {
     ProbeResult {
-        probe: &'a ProbeReport,
+        probe: &'a BackendProbe,
     },
     PolicyApplied {
-        assessment: &'a CapabilityAssessment,
+        preparation: Option<&'a PreparationReport>,
         policy_compiled: bool,
         execution_policy_compiled: bool,
         enforcement_installed: bool,
@@ -97,13 +104,6 @@ pub enum AuditEvent<'a> {
         exit_code: i32,
         reaped: bool,
         elapsed_ms: u64,
-    },
-    DegradeUsed {
-        degradation: Degrade,
-        reason: &'a str,
-    },
-    ResidualRisks {
-        risks: &'a [ResidualRisk],
     },
 }
 
@@ -232,18 +232,6 @@ impl<W: Write> AuditSink for JsonlSink<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    use crate::{
-        capabilities::{assess, CapabilityRequirements, NetMode},
-        policy::{CompileContext, PolicyCompiler},
-    };
-    #[cfg(target_os = "linux")]
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
     #[derive(Default)]
     struct Writer {
         bytes: Vec<u8>,
@@ -295,24 +283,6 @@ mod tests {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
-    fn probe() -> ProbeReport {
-        ProbeReport {
-            abi: Some(3),
-            namespace_ok: true,
-            landlock_ok: true,
-            nnp_ok: true,
-            seccomp_ok: true,
-            listener_ok: false,
-            listener_errno: Some(libc::EBUSY),
-            cgroup_writable: false,
-            cgroup_delegated_path: None,
-            wsl2: false,
-            ptrace_scope: Some(1),
-            issues: Vec::new(),
-        }
-    }
-
     #[test]
     fn escaped_strings_are_single_json_lines_with_ordered_envelope() {
         let mut sink = JsonlSink::new(Writer::default());
@@ -320,11 +290,16 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis();
+        let reason = TerminationReason::RuntimeError {
+            message: "quote\" newline\nslash\\ unicode中文".into(),
+        };
         sink.record(
             Context::new("check"),
-            AuditEvent::DegradeUsed {
-                degradation: Degrade::NoCgroup,
-                reason: "quote\" newline\nslash\\ unicode中文",
+            AuditEvent::SandboxExited {
+                reason: &reason,
+                exit_code: 125,
+                reaped: false,
+                elapsed_ms: 0,
             },
         )
         .unwrap();
@@ -339,8 +314,10 @@ mod tests {
             2
         );
         let records = lines(&writer.bytes);
-        assert_eq!(records[0]["reason"], "quote\" newline\nslash\\ unicode中文");
-        assert_eq!(records[0]["degradation"], "no_cgroup");
+        assert_eq!(
+            records[0]["reason"]["message"],
+            "quote\" newline\nslash\\ unicode中文"
+        );
         assert_eq!(records[0]["schema"], 1);
         assert_eq!(records[0]["runtime_pid"], std::process::id());
         assert_eq!(records[0]["sequence"], 1);
@@ -391,13 +368,17 @@ mod tests {
     #[test]
     fn oversized_metadata_fails_without_writing_and_poisons_the_sink() {
         let mut sink = JsonlSink::new(Writer::default());
-        let reason = "x".repeat(MAX_RECORD_BYTES);
+        let reason = TerminationReason::RuntimeError {
+            message: "x".repeat(MAX_RECORD_BYTES),
+        };
         let error = sink
             .record(
                 Context::new("run"),
-                AuditEvent::DegradeUsed {
-                    degradation: Degrade::NoCgroup,
+                AuditEvent::SandboxExited {
                     reason: &reason,
+                    exit_code: 125,
+                    reaped: false,
+                    elapsed_ms: 0,
                 },
             )
             .unwrap_err();
@@ -461,116 +442,6 @@ mod tests {
             .is_err());
         assert_eq!(sink.writer.bytes.len(), bytes);
         assert_eq!(sink.writer.flushes, 1);
-    }
-
-    #[cfg(target_os = "linux")]
-    struct Fixture(PathBuf);
-    #[cfg(target_os = "linux")]
-    impl Fixture {
-        fn snapshot(&self) -> PolicySnapshot {
-            let context = CompileContext {
-                workspace: self.0.join("workspace"),
-                job_scratch: self.0.join("scratch"),
-                home: self.0.join("home"),
-                uid: 12345,
-            };
-            for path in [&context.workspace, &context.job_scratch, &context.home] {
-                fs::create_dir_all(path).unwrap();
-            }
-            PolicyCompiler::new(None)
-                .compile_source(
-                    "audit-test",
-                    r#"
-schema = 1
-name = "audit-test"
-abi_required = 3
-supervisor_required = false
-[fs]
-writable = ["{job_scratch}"]
-backend = "plain"
-[net]
-mode = "none"
-[limits]
-max_memory = "1M"
-max_processes = 4
-max_output_bytes = 1024
-timeout = "1s"
-[degrade]
-allow = ["no_cgroup"]
-"#,
-                    &context,
-                    None,
-                )
-                .unwrap()
-        }
-    }
-    #[cfg(target_os = "linux")]
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn policy_and_probe_events_preserve_observations_without_claiming_execution() {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let fixture = Fixture(std::env::temp_dir().join(format!(
-            "hypershell-audit-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        let snapshot = fixture.snapshot();
-        let report = probe();
-        let assessment = assess(
-            &report,
-            &CapabilityRequirements {
-                abi_required: 3,
-                landlock: crate::capabilities::LandlockMode::Auto,
-                net_mode: NetMode::None,
-                supervisor_required: false,
-                degrade_allow: vec![Degrade::NoCgroup],
-            },
-        );
-        let context = Context::policy("check", &snapshot);
-        let mut sink = JsonlSink::new(Vec::new());
-        sink.record(context, AuditEvent::ProbeResult { probe: &report })
-            .unwrap();
-        sink.record(
-            context,
-            AuditEvent::PolicyApplied {
-                assessment: &assessment,
-                policy_compiled: true,
-                execution_policy_compiled: false,
-                enforcement_installed: false,
-                workload_executed: false,
-                error: Some("preflight only"),
-                limits: snapshot.limits(),
-            },
-        )
-        .unwrap();
-        sink.record(
-            context,
-            AuditEvent::ResidualRisks {
-                risks: &assessment.residual_risks,
-            },
-        )
-        .unwrap();
-        let records = lines(&sink.into_inner());
-        assert_eq!(records[0]["profile"], snapshot.profile_name());
-        assert_eq!(records[0]["generation"], snapshot.generation());
-        assert_eq!(records[0]["profile_hash"], snapshot.profile_hash());
-        assert_eq!(records[0]["probe"]["listener_errno"], libc::EBUSY);
-        assert_eq!(records[1]["enforcement_installed"], false);
-        assert_eq!(records[1]["workload_executed"], false);
-        assert_eq!(records[1]["execution_policy_compiled"], false);
-        assert_eq!(records[1]["limits"]["timeout_ms"], 1000);
-        assert_eq!(records[1]["assessment"]["status"], "Degraded");
-        assert_eq!(records[1]["error"], "preflight only");
-        assert_eq!(
-            records[2]["risks"],
-            serde_json::to_value(&assessment.residual_risks).unwrap()
-        );
     }
 
     #[test]

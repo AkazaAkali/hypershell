@@ -1,15 +1,13 @@
-"""Exercise the public SDK against the real, independently built Rust Runtime.
+"""SDK acceptance tests with an actual proto=3 Runtime.
 
-Set HYPERSHELL_TEST_RUNTIME to select the test artifact. This is a test seam;
-the installed client resolves only its package's bundled executable.
+Set HYPERSHELL_TEST_RUNTIME to a verified test binary. Set
+HYPERSHELL_REQUIRE_SDK_CGROUP=1 in the ordinary-user acceptance environment.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 import threading
@@ -19,87 +17,27 @@ import pytest
 
 from hypershell import Sandbox
 from hypershell import client as client_module
+from hypershell.client import Client
 from hypershell.errors import HypershellError
 
 
-PAYLOAD_PYTHON = str(Path("/usr/bin/python3").resolve())
-
-
-_LIBRARY = "/usr/lib64" if platform.machine() == "x86_64" else "/usr/lib"
-PROFILE = f"""schema = 1
-name = "sdk-test"
-abi_required = 3
-supervisor_required = false
-[fs]
-backend = "scratch"
-tmp = "private"
-readonly = ["/usr/bin", "{_LIBRARY}", "/etc/ld.so.cache"]
-writable = ["{{job_scratch}}", "/dev/null"]
-[net]
-mode = "none"
-[unix]
-mode = "deny"
-[limits]
-max_memory = "128M"
-max_processes = 16
-timeout = 5000
-max_output_bytes = 1048576
-[process]
-clean_env = true
-no_new_privs = true
-interactive = false
-[degrade]
-allow = ["no_cgroup"]
-"""
-
-# Explicit test policy only; shipped ARM profiles are provided separately.
-if sys.platform == "linux" and os.uname().machine in ("aarch64", "arm64"):
-    PROFILE = PROFILE.replace(', "/lib64"', "")
+REPO = Path(__file__).resolve().parents[2]
+SYSTEM_PYTHON = "/usr/bin/python3"
 
 
 @pytest.fixture
 def sdk_environment(tmp_path, monkeypatch):
     if sys.platform != "linux":
-        pytest.skip("the sandbox Runtime requires Linux")
-    artifact = os.environ.get("HYPERSHELL_TEST_RUNTIME")
-    target = ("aarch64-unknown-linux-musl" if os.uname().machine in ("aarch64", "arm64")
-              else "x86_64-unknown-linux-musl")
-    runtime = (
-        Path(artifact).resolve()
-        if artifact
-        else Path(__file__).resolve().parents[2]
-        / "target" / target / "debug/hypershell"
-    )
-    required = bool(os.environ.get("HYPERSHELL_REQUIRE_SDK_CGROUP"))
-    if not Path(PAYLOAD_PYTHON).is_file() or not os.access(PAYLOAD_PYTHON, os.X_OK):
-        if required:
-            pytest.fail("required system payload interpreter /usr/bin/python3 is unavailable")
-        pytest.skip("system payload interpreter /usr/bin/python3 is unavailable")
-    if not runtime.is_file():
-        if required or artifact:
-            pytest.fail(f"required real SDK test Runtime is missing: {runtime}")
-        pytest.skip(f"build the real Runtime or set HYPERSHELL_TEST_RUNTIME: {runtime}")
-    for name in ("home", "config", "automatic"):
+        pytest.skip("these SDK execution cases require the Linux backend")
+    configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
+    runtime = Path(configured).resolve() if configured else client_module.bundled_runtime_path()
+    assert runtime.is_file(), f"missing real SDK test runtime at {runtime}"
+    for name in ("config", "managed-tmp"):
         (tmp_path / name).mkdir()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "automatic"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "managed-tmp"))
     monkeypatch.setattr(client_module, "bundled_runtime_path", lambda: runtime)
-    completed = subprocess.run(
-        [str(runtime), "check", "--probe-only", "--json"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=10,
-        check=True,
-    )
-    probe = json.loads(completed.stdout)
-    if required:
-        assert probe["cgroup_writable"], probe
-    if not all(probe[key] for key in ("namespace_ok", "nnp_ok", "seccomp_ok")):
-        if required:
-            pytest.fail(f"required SDK kernel capabilities unavailable: {probe}")
-        pytest.skip(f"namespace/NNP/seccomp unavailable: {probe}")
+
     services = []
     original_popen = subprocess.Popen
 
@@ -110,9 +48,8 @@ def sdk_environment(tmp_path, monkeypatch):
         return process
 
     monkeypatch.setattr(client_module.subprocess, "Popen", spawn)
-    profile = tmp_path / "sdk.toml"
-    profile.write_text(PROFILE)
-    yield {"root": tmp_path, "profile": profile, "probe": probe}
+    yield {"root": tmp_path}
+
     leaked = []
     for process in services:
         if process.poll() is None:
@@ -120,272 +57,190 @@ def sdk_environment(tmp_path, monkeypatch):
             process.terminate()
             process.wait(timeout=5)
     assert not leaked, f"SDK did not wait for owned Runtime processes: {leaked}"
-    assert list((tmp_path / "automatic").iterdir()) == [], "SDK leaked managed scratch"
-    if probe.get("cgroup_delegated_path"):
-        children = list(Path(probe["cgroup_delegated_path"]).iterdir())
-        for process in services:
-            prefix = f"hypershell.{process.pid}."
-            assert not any(path.name.startswith(prefix) for path in children), \
-                f"SDK left a cgroup leaf for service {process.pid}"
+    assert list((tmp_path / "managed-tmp").iterdir()) == [], "SDK leaked managed scratch"
+
+
+@pytest.fixture
+def unprivileged_execution(sdk_environment):
+    required = bool(os.environ.get("HYPERSHELL_REQUIRE_SDK_CGROUP"))
+    if os.geteuid() == 0:
+        if required:
+            pytest.fail("ordinary-user acceptance requires a non-root UID")
+        pytest.skip("ordinary-user execution requires a non-root UID")
+    if not os.access(SYSTEM_PYTHON, os.X_OK):
+        if required:
+            pytest.fail("system payload interpreter /usr/bin/python3 is unavailable")
+        pytest.skip("system payload interpreter /usr/bin/python3 is unavailable")
+    with Client() as client:
+        probe = client.handshake["probe"]
+    probe = probe.get("details", probe)
+    if not all(probe.get(key) is True for key in (
+        "namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable",
+    )):
+        if required:
+            pytest.fail(f"required Linux mechanisms are unavailable: {probe}")
+        pytest.skip(f"required Linux mechanisms are unavailable: {probe}")
+    return sdk_environment
 
 
 def assert_reaped(result):
-    assert result.reaped is True
+    assert result.reaped
+    assert result.cleanup_completed
+    assert result.instance_id
     assert result.generation > 0
-    assert len(result.profile_hash) == 64
+    assert len(result.document_hash) == len(result.policy_hash) == 64
     assert isinstance(result.stdout, bytes)
     assert isinstance(result.stderr, bytes)
     assert result.elapsed >= 0
-    assert "reaped" in result.state_history
+    assert result.state_history[-1] == "reaped"
 
 
-def test_default_profile_executes_with_delegation_and_fails_closed_without_it(sdk_environment):
-    with Sandbox() as sandbox:
-        if sdk_environment["probe"]["cgroup_writable"]:
-            result = sandbox.run(["/bin/true"])
-            assert result.exit_code == 0
-            assert result.stdout == result.stderr == b""
-            assert_reaped(result)
-        else:
-            with pytest.raises(HypershellError) as error:
-                sandbox.run(["/bin/true"])
-            assert error.value.exit_code == 126
-            assert error.value.code == "execution_failed"
-            assert "cgroup" in str(error.value)
+def test_schema_errors_are_structured_and_happen_before_launch(sdk_environment):
+    root = sdk_environment["root"]
+    profile = root / "invalid.toml"
+    profile.write_text('version = 1\n[metadata]\nname = "incomplete"\n')
+    marker = root / "marker"
+    with Sandbox.from_file(profile, workspace=root) as sandbox:
+        with pytest.raises(HypershellError) as failure:
+            sandbox.run(["/bin/touch", str(marker)])
+    assert failure.value.code == "policy_invalid"
+    assert failure.value.exit_code == 126
+    paths = {issue["path"] for issue in failure.value.details["issues"]}
+    assert {"metadata.owner", "runtime", "resources"} <= paths
+    assert failure.value.details["document_hash"] is None
+    assert not marker.exists()
 
 
-@pytest.mark.parametrize("profile", [None, "default"])
-def test_default_profiles_support_shell_background_jobs_and_devnull(sdk_environment, profile):
-    if not sdk_environment["probe"]["cgroup_writable"]:
-        pytest.skip("default-profile compatibility requires real cgroup delegation")
-    with Sandbox(profile=profile) as sandbox:
+def test_required_deferred_control_is_rejected_after_registration(sdk_environment):
+    root = sdk_environment["root"]
+    source = (REPO / "profiles/python-code.toml").read_text().replace(
+        'required_controls = ["identity"', 'required_controls = ["network", "identity"'
+    )
+    marker = root / "marker"
+    with Client() as client:
+        policy = client.request("policy.register", source=source, workspace=str(root))
+        assert len(policy["document_hash"]) == 64
+        assert policy["policy_hash"] is None
+        reference = {key: policy[key] for key in ("instance_id", "generation")}
+        with pytest.raises(HypershellError) as failure:
+            client.request("job.run", argv=["/bin/touch", str(marker)], **reference)
+        assert failure.value.code == "policy_unsupported"
+        assert failure.value.details["document_hash"] == policy["document_hash"]
+        assert failure.value.details["policy_hash"] is None
+        assert client.request("job.list")["jobs"] == []
+        client.request("policy.forget", **reference)
+    assert not marker.exists()
+
+
+def test_registration_reference_is_instance_scoped(sdk_environment):
+    with Client() as client:
+        policy = client.request("policy.register", profile="python-code")
+        with pytest.raises(HypershellError, match="unknown") as error:
+            client.request("job.run", argv=["/bin/true"], instance_id="Previous-service",
+                           generation=policy["generation"])
+        assert error.value.code == "unknown_policy"
+
+
+def test_exact_argv_binary_streams_and_nonzero_exit_are_results(unprivileged_execution):
+    with Sandbox(workspace=unprivileged_execution["root"]) as sandbox:
         result = sandbox.run([
-            "/bin/sh", "-c",
-            "set -eu; printf ignored >/dev/null; "
-            "test -z \"$(/bin/cat </dev/null)\"; "
-            "(/bin/sleep 0.1; printf 'background-ok\\n' >child-marker) & child=$!; "
-            "wait \"$child\"; test \"$(/bin/cat child-marker)\" = background-ok; "
-            "printf 'shell-ok\\n'",
+            SYSTEM_PYTHON, "-I", "-c",
+            "import os,sys; assert sys.argv[1:] == ['a b', '$HOME', '']; "
+            "os.write(1, bytes([255, 0, 128])); os.write(2, bytes([0, 254, 129])); sys.exit(7)",
+            "a b", "$HOME", "",
         ])
-        assert result.exit_code == 0, result.stderr
-        assert result.stdout == b"shell-ok\n"
-        assert result.stderr == b""
-        assert result.cgroup_stats is not None
-        assert_reaped(result)
-        result = sandbox.run([
-            PAYLOAD_PYTHON, "-I", "-c",
-            "import subprocess; "
-            "subprocess.run(['/bin/sh','-c', "
-            "'set -eu; test -z \"$(/bin/cat)\"; printf hidden; printf hidden >&2'], "
-            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
-            "stderr=subprocess.DEVNULL, check=True); print('devnull-ok')",
-        ])
-        assert result.exit_code == 0, result.stderr
-        assert result.stdout == b"devnull-ok\n"
-        assert result.stderr == b""
-        assert result.cgroup_stats is not None
-        assert_reaped(result)
+    assert result.stdout == b"\xff\x00\x80"
+    assert result.stderr == b"\x00\xfe\x81"
+    assert result.reason == {"kind": "exited", "code": 7}
+    assert_reaped(result)
 
 
-def test_exact_argv_binary_streams_and_nonzero_exit_are_results(sdk_environment):
-    with Sandbox(profile=sdk_environment["profile"]) as sandbox:
-        result = sandbox.run([
-            "/bin/sh", "-c",
-            "printf '\\377\\000\\200\\177'; printf '\\000\\376\\201\\001' >&2; "
-            "[ \"$1\" = 'a b; $HOME' ] || exit 99; exit 7",
-            "sdk-argv", "a b; $HOME",
-        ])
-        assert result.stdout == bytes([255, 0, 128, 127])
-        assert result.stderr == bytes([0, 254, 129, 1])
-        assert result.exit_code == 7
-        assert result.reason == {"kind": "exited", "code": 7}
-        assert_reaped(result)
-
-
-def test_false_and_missing_executable_preserve_runtime_exit_codes(sdk_environment):
-    with Sandbox(profile=sdk_environment["profile"]) as sandbox:
-        result = sandbox.run(["/bin/false"])
-        assert result.exit_code == 1
-        assert result.reason == {"kind": "exited", "code": 1}
-        assert_reaped(result)
-        result = sandbox.run(["/bin/hypershell-sdk-no-such-executable"])
-        assert result.exit_code == 127
-        assert result.reason["kind"] == "setup_failed"
-        assert result.reason["stage"] == "Exec"
-        assert_reaped(result)
-        with pytest.raises(HypershellError) as error:
-            sandbox.run(["hypershell-sdk-no-such-executable"])
-        assert error.value.exit_code == 127
-        assert error.value.code == "execution_failed"
-
-
-def test_stdin_is_eof_and_environment_is_clean(sdk_environment, monkeypatch):
+def test_identity_environment_and_same_path_workspace_on_real_runtime(unprivileged_execution, monkeypatch):
+    root = unprivileged_execution["root"]
     monkeypatch.setenv("HYPERSHELL_SDK_SECRET", "must-not-reach-payload")
-    with Sandbox(profile=sdk_environment["profile"]) as sandbox:
+    with Sandbox(workspace=root) as sandbox:
         result = sandbox.run([
-            PAYLOAD_PYTHON, "-I", "-c",
-            "import os,sys; "
-            "assert sys.stdin.buffer.read()==b''; "
+            SYSTEM_PYTHON, "-I", "-c",
+            "import os,sys; from pathlib import Path; "
+            "assert sys.stdin.buffer.read() == b''; "
             "assert 'HYPERSHELL_SDK_SECRET' not in os.environ; "
-            "assert os.environ['TMPDIR']==os.environ['TMP']==os.environ['TEMP']; "
-            "open(os.environ['TMPDIR']+'/sdk-private','w').write('ok'); print('ok')",
-        ])
-        assert result.exit_code == 0, result.stderr
-        assert result.stdout == b"ok\n"
-        assert_reaped(result)
+            "assert 'TMP' not in os.environ and 'TEMP' not in os.environ; "
+            "assert os.environ['TASK_ID'] == 'build'; "
+            "assert str(Path.cwd()) == sys.argv[1]; "
+            "Path('sdk-output').touch(); Path(os.environ['TMPDIR'], 'scratch').touch()",
+            str(root),
+        ], cwd="${WORKSPACE}", env={"TASK_ID": "build"})
+    assert result.exit_code == 0, result.stderr
+    assert_reaped(result)
+    output = root / "sdk-output"
+    assert output.stat().st_uid == os.geteuid()
+    assert output.stat().st_mode & 0o777 == 0o600
 
 
-def test_timeout_uses_seconds_and_waits_for_reaping(sdk_environment):
-    profile = None if sdk_environment["probe"]["cgroup_writable"] else sdk_environment["profile"]
-    with Sandbox(profile=profile) as sandbox:
-        started = time.monotonic()
-        result = sandbox.run(["/bin/sleep", "30"], timeout=0.08)
-        assert result.exit_code == 124
-        assert result.reason["kind"] == "timeout"
-        assert time.monotonic() - started < 5
-        assert_reaped(result)
-
-
-def test_output_budget_is_enforced_without_silent_truncation(sdk_environment):
-    profile = None if sdk_environment["probe"]["cgroup_writable"] else sdk_environment["profile"]
-    with Sandbox(profile=profile) as sandbox:
-        result = sandbox.run(
-            [PAYLOAD_PYTHON, "-I", "-c", "import os; os.write(1,b'x'*65536)"],
+def test_timeout_and_output_budget_are_job_inputs(unprivileged_execution):
+    with Sandbox(workspace=unprivileged_execution["root"]) as sandbox:
+        timed_out = sandbox.run(["/bin/sleep", "30"], timeout=0.08)
+        limited = sandbox.run(
+            [SYSTEM_PYTHON, "-I", "-c", "import os; os.write(1, b'x' * 65536)"],
             max_output_bytes=128,
         )
-        assert result.exit_code == 125
-        assert result.reason["kind"] == "output_limit"
-        assert len(result.stdout) + len(result.stderr) <= 128
-        assert_reaped(result)
+    assert timed_out.timed_out and timed_out.exit_code == 124
+    assert limited.reason["kind"] == "output_limit"
+    assert len(limited.stdout) + len(limited.stderr) <= 128
+    assert_reaped(timed_out)
+    assert_reaped(limited)
 
 
-@pytest.mark.parametrize("family", ["AF_INET", "AF_UNIX"])
-def test_network_none_denies_tcp_and_unix_sockets(sdk_environment, family):
-    profile = None if sdk_environment["probe"]["cgroup_writable"] else sdk_environment["profile"]
-    with Sandbox(profile=profile, network="none") as sandbox:
-        result = sandbox.run([
-            PAYLOAD_PYTHON, "-I", "-c",
-            "import errno,socket; "
-            f"family=socket.{family}; "
-            "\ntry: socket.socket(family,socket.SOCK_STREAM)"
-            "\nexcept OSError as e: assert e.errno in (errno.EPERM,errno.EACCES); print('denied')"
-            "\nelse: raise AssertionError('network-none allowed socket')",
-        ])
-        assert result.exit_code == 0, result.stderr
-        assert result.stdout == b"denied\n"
-        assert_reaped(result)
+def test_job_narrowing_cannot_grant_a_new_write_path(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    marker = root / "marker"
+    with Sandbox(workspace=root) as sandbox:
+        with pytest.raises(HypershellError) as failure:
+            sandbox.run(["/bin/touch", str(marker)], filesystem={"read_write": ["/usr"]})
+    assert failure.value.exit_code == 126
+    assert not marker.exists()
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"fs_readonly": ["/etc"]},
-    {"fs_writable": ["/usr"]},
-    {"fs_writable": ["/dev/zero"]},
-    {"fs_writable": ["/dev"]},
-    {"network": "host"},
-    {"unix": "host"},
-    {"clean_env": False},
-    {"max_memory": "1G"},
-    {"max_processes": 64},
-])
-def test_sdk_overlays_cannot_expand_default_profile_authority(sdk_environment, kwargs):
-    with pytest.raises(HypershellError) as error:
-        with Sandbox(**kwargs) as sandbox:
-            sandbox.run(["/bin/true"])
-    assert error.value.exit_code == 126
-    assert error.value.code == "policy_rejected"
-
-
-def test_tightened_sdk_memory_and_process_limits_reach_real_cgroups(sdk_environment):
-    if not sdk_environment["probe"]["cgroup_writable"]:
-        pytest.skip("positive hard-limit test requires a delegated memory/pids cgroup")
-    with Sandbox(max_memory="64M", max_processes=8) as sandbox:
-        result = sandbox.run([
-            PAYLOAD_PYTHON, "-I", "-c",
-            "blocks=[bytearray(1024*1024) for _ in range(256)]; print('not limited')",
-        ])
-        assert result.exit_code == 137
-        assert result.reason["kind"] == "oom"
-        assert result.cgroup_stats["memory_oom_kill"] > 0
-        assert_reaped(result)
-        result = sandbox.run([
-            PAYLOAD_PYTHON, "-I", "-c",
-            "import errno,os,time; children=[]"
-            "\nwhile True:"
-            "\n try: pid=os.fork()"
-            "\n except OSError as e:"
-            "\n  assert e.errno==errno.EAGAIN; print(len(children)); break"
-            "\n if pid==0: time.sleep(30); os._exit(0)"
-            "\n children.append(pid)",
-        ])
-        assert result.exit_code == 0, result.stderr
-        assert 0 < int(result.stdout) < 8
-        assert result.cgroup_stats["pids_max"] > 0
-        assert_reaped(result)
-
-
-def test_each_run_forgets_job_and_policy_before_registry_capacity_is_reached(sdk_environment):
-    with Sandbox(profile=sdk_environment["profile"]) as sandbox:
-        generations = set()
-        hashes = set()
-        for _ in range(130):
-            result = sandbox.run(["/bin/true"])
-            assert result.exit_code == 0
-            assert_reaped(result)
-            generations.add(result.generation)
-            hashes.add(result.profile_hash)
-        assert len(generations) == 130
-        assert len(hashes) == 130, "each execution needs a fresh scratch-bound snapshot"
+def test_each_run_releases_job_and_policy_while_keeping_document_hash(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    with Sandbox(workspace=root) as sandbox:
+        first = sandbox.run(["/bin/true"])
+        second = sandbox.run(["/bin/true"])
         assert sandbox._client.request("job.list")["jobs"] == []
+    assert first.instance_id == second.instance_id
+    assert first.generation < second.generation
+    assert first.document_hash == second.document_hash
+    assert first.policy_hash != second.policy_hash, "each job has its own authorized temporary directory"
+    assert_reaped(first)
+    assert_reaped(second)
 
 
-def test_context_exception_closes_runtime_and_close_is_idempotent(sdk_environment):
-    sandbox = Sandbox(profile=sdk_environment["profile"])
-    with pytest.raises(LookupError, match="application error"):
-        with sandbox:
-            assert sandbox.run(["/bin/true"]).exit_code == 0
-            raise LookupError("application error")
-    sandbox.close()
-    sandbox.close()
-    with pytest.raises(HypershellError):
-        sandbox.run(["/bin/true"])
-
-
-def test_close_cancels_an_inflight_job_and_reaps_its_descendants(sdk_environment):
-    sandbox = Sandbox(profile=sdk_environment["profile"])
+def test_close_cancels_inflight_job_and_waits_for_service(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    ready = root / "ready"
+    sandbox = Sandbox(workspace=root)
     outcomes = []
 
     def run():
         try:
             outcomes.append(sandbox.run([
-                "/bin/sh", "-c",
-                "trap '' INT TERM; /bin/sleep 30 & child=$!; "
-                "printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait",
+                SYSTEM_PYTHON, "-I", "-c",
+                "import time; from pathlib import Path; Path('ready').touch(); time.sleep(30)",
             ]))
         except HypershellError as error:
             outcomes.append(error)
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    deadline = time.monotonic() + 5
-    ready = None
     try:
-        while time.monotonic() < deadline:
-            candidates = list((sdk_environment["root"] / "automatic").glob("*/ready"))
-            if candidates:
-                lines = candidates[0].read_text().splitlines()
-                if len(lines) == 2:
-                    ready = [int(line) for line in lines]
-                    break
+        deadline = time.monotonic() + 5
+        while not ready.exists() and worker.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert ready is not None, outcomes
-        started = time.monotonic()
+        assert ready.exists(), outcomes
         sandbox.close()
-        assert time.monotonic() - started < 5
         worker.join(timeout=5)
-        assert not worker.is_alive(), "run stayed blocked after close"
+        assert not worker.is_alive()
         assert len(outcomes) == 1
-        for pid in ready:
-            assert not Path(f"/proc/{pid}").exists(), f"SDK left descendant {pid}"
     finally:
         sandbox.close()
         worker.join(timeout=5)

@@ -1,7 +1,6 @@
 """Architecture and artifact failures must be rejected before native execution."""
 
 from pathlib import Path
-import ast
 import ctypes
 import hashlib
 import os
@@ -16,18 +15,6 @@ import run as collection
 
 
 class AbiGuards(unittest.TestCase):
-    def test_untrusted_source_and_controller_tables_agree(self):
-        # Read only the literal; never import or run the untrusted payload here.
-        module = ast.parse(collection.PAYLOAD)
-        table = next(node.value for node in module.body if isinstance(node, ast.Assign)
-                     and any(isinstance(target, ast.Name) and target.id == "NATIVE_SYSCALLS"
-                             for target in node.targets))
-        values = ast.literal_eval(table)
-        self.assertEqual(set(values), set(collection.NATIVE_ABIS))
-        for machine, numbers in values.items():
-            for name, number in numbers.items():
-                self.assertEqual(number, collection.NATIVE_ABIS[machine]["syscalls"][name])
-
     def test_unknown_and_non_linux_hosts_are_rejected(self):
         for system, machine in [("Linux", "armv7l"), ("Linux", "riscv64"),
                                 ("Darwin", "aarch64"), ("Windows", "x86_64")]:
@@ -41,8 +28,7 @@ class AbiGuards(unittest.TestCase):
         size = ctypes.sizeof
         with patch.object(collection.platform, "system", return_value="Linux"), \
                 patch.object(collection.platform, "machine", return_value="aarch64"):
-            for kind in [ctypes.c_void_p, ctypes.c_long, ctypes.c_int,
-                         collection.Filter, collection.Program, collection.Iovec]:
+            for kind in [ctypes.c_void_p, ctypes.c_long, ctypes.c_int]:
                 with self.subTest(kind=kind), \
                         patch.object(ctypes, "sizeof", side_effect=lambda value: 3 if value is kind else size(value)), \
                         self.assertRaisesRegex(RuntimeError, "LP64"):
@@ -53,38 +39,33 @@ class AbiGuards(unittest.TestCase):
 
     def test_build_overrides_the_repository_or_environment_target(self):
         message = ('{"reason":"compiler-artifact","profile":{"test":true},'
-                   '"target":{"name":"hypershell_core"},"executable":"/native/core-test"}\n')
+                   '"target":{"name":"hypershell_backend_linux"},"executable":"/native/linux-test"}\n')
         with patch.object(collection.platform, "system", return_value="Linux"), \
                 patch.object(collection.platform, "machine", return_value="aarch64"), \
                 patch.dict(os.environ, {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-musl"}), \
                 patch.object(collection.subprocess, "run", return_value=SimpleNamespace(
                     returncode=0, stdout=message, stderr="")) as execute:
-            self.assertEqual(collection.build_native(), Path("/native/core-test"))
+            self.assertEqual(collection.build_native(), Path("/native/linux-test"))
         command = execute.call_args.args[0]
         self.assertEqual(command[command.index("--target") + 1], "aarch64-unknown-linux-musl")
 
-    def test_outer_listener_uses_native_number_and_arch_guard(self):
-        for machine, number, audit in [("x86_64", 317, 0xC000003E),
-                                       ("aarch64", 277, 0xC00000B7)]:
-            calls = []
-            library = SimpleNamespace(prctl=lambda *args: 0,
-                                      syscall=lambda *args: calls.append(args) or 42)
-            with self.subTest(machine=machine), \
-                    patch.object(collection.platform, "system", return_value="Linux"), \
-                    patch.object(collection.platform, "machine", return_value=machine), \
-                    patch.object(collection, "libc_functions", return_value=library), \
-                    patch.object(collection.os, "set_inheritable"):
-                self.assertEqual(collection.install_outer_listener(), 42)
-            arguments = calls[0]
-            self.assertIsInstance(arguments[0], ctypes.c_long)
-            self.assertEqual(arguments[0].value, number)
-            self.assertIsInstance(arguments[1], ctypes.c_uint)
-            self.assertIsInstance(arguments[2], ctypes.c_uint)
-            program = arguments[3]._obj
-            self.assertEqual(program.length, 7)
-            self.assertEqual(program.filters[0].k, 4)
-            self.assertEqual(program.filters[1].k, audit)
-            self.assertEqual(program.filters[2].k, 0x80000000)
+    def test_partial_or_wsl_checks_cannot_count_as_release_evidence(self):
+        completed = [{"status": "PASS"}]
+        probe = {"details": {"wsl2": False}}
+        with patch.object(collection.platform, "release", return_value="6.18.1"):
+            self.assertTrue(collection.release_ready(completed, None, probe))
+            self.assertFalse(collection.release_ready(completed, ["P01"], probe))
+            self.assertFalse(collection.release_ready([{"status": "SKIP"}], None, probe))
+            self.assertFalse(collection.release_ready(completed, None, {"details": {}}))
+        with patch.object(collection.platform, "release", return_value="6.18-microsoft-standard-WSL2"):
+            self.assertFalse(collection.release_ready(completed, None, probe))
+
+    def test_probe_requires_reported_per_view_capabilities_and_delegation(self):
+        details = {"namespace_ok": True, "nnp_ok": True, "seccomp_ok": True,
+                   "cgroup_writable": False, "namespaces": {"user": True, "mount": True}}
+        with patch.object(collection.os, "geteuid", return_value=1000), \
+                self.assertRaisesRegex(collection.CapabilitySkip, r"cgroup_writable.*namespace\.pid"):
+            collection.sdk_ready({"details": details})
 
 
 class NativeArtifacts(unittest.TestCase):
@@ -108,9 +89,11 @@ class NativeArtifacts(unittest.TestCase):
         execute.assert_not_called()
 
     def test_symlink_is_rejected_before_execution(self):
+        from hypershell._runtime import RuntimeValidationError
+
         link = self.binary.with_name("link")
         link.symlink_to(self.binary)
-        with patch.object(collection.subprocess, "run") as execute, self.assertRaises(OSError):
+        with patch.object(collection.subprocess, "run") as execute, self.assertRaisesRegex(RuntimeValidationError, "symbolic links"):
             collection.run_native(link, "controlled")
         execute.assert_not_called()
 

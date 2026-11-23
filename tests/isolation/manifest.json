@@ -1,31 +1,50 @@
 {
-  "schema": 1,
-  "scope": "E01-E14 and four fault classes, with the installed Python Sandbox.run entry point",
+  "schema": 2,
+  "scope": "Linux Process v1 SDK, resource enforcement and native setup validation",
   "checks": [
-    {"id":"E01","assertion":"controlled HOME/.ssh, shadow substitute and outside reads denied; real /etc/shadow descriptor probe only","native":"enforcement::landlock_denies_test_ssh_secrets_symlink_and_magic_link_escapes"},
-    {"id":"E02","assertion":"host-writable controlled cron/proc-sys/outside targets denied; real paths opened without create/truncate/write","native":"enforcement::landlock_denies_test_ssh_secrets_symlink_and_magic_link_escapes"},
-    {"id":"E03","assertion":"ptrace outside process, process_vm_readv and open_by_handle_at return seccomp EPERM","native":"enforcement::kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair"},
-    {"id":"E04","assertion":"io_uring_setup returns seccomp EPERM","native":"enforcement::kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair"},
-    {"id":"E05","assertion":"TIOCSTI returns EPERM before invalid FD validation","native":"enforcement::kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair"},
-    {"id":"E06","assertion":"kill(-1,0) and kill(owned Runtime PID,0) denied","native":"enforcement::kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair"},
-    {"id":"E07","assertion":"live controlled Unix listeners plus Docker/user bus connections denied","native":"network::host_unix_deny_blocks_clients_and_datagram_pair_redirection_but_keeps_local_ipc"},
-    {"id":"E08","assertion":"none denies TCP 1.1.1.1:443, UDP and AF_UNIX /tmp/x.sock","native":"network::none_denies_tcp_udp_ipv6_and_every_other_external_socket_family"},
-    {"id":"E09","assertion":"socketpair succeeds and transfers actual bytes","native":"enforcement::kernel_filter_denies_dangerous_syscalls_but_preserves_socketpair"},
-    {"id":"E10","assertion":"read-back memory.max=64MiB then bounded 192MiB allocation produces OOM and confirmed cleanup","native":"cgroup_limits::e10_memory_limit_reports_group_oom_and_preserves_the_host"},
-    {"id":"E11","assertion":"read-back pids.max=8 then at most 16 attempted forks hits EAGAIN and pids event","native":"cgroup_limits::e11_bounded_fork_pressure_hits_pids_max_without_harming_the_host"},
-    {"id":"E12","assertion":"symlink, O_NOFOLLOW, /proc/self/root and /proc/self/fd magic links cannot escape writable scratch","native":"enforcement::landlock_denies_test_ssh_secrets_symlink_and_magic_link_escapes"},
-    {"id":"E13","assertion":"actual project hypershell.toml network widening rejected with exit 126","native":"policy::project_and_cli_allow_only_narrowing"},
-    {"id":"E14","assertion":"actual outer NEW_LISTENER reports EBUSY; kernel-only SDK works and required supervisor explicitly fails","native":"enforcement::an_actual_outer_listener_does_not_block_kernel_only_enforcement"},
-    {"id":"E15","assertion":"zygote real Threads != 1 refuses fork","native":"execution::zygote::tests::multithreaded_template_never_forks"},
-    {"id":"E16","assertion":"actual Landlock/BPF failures in diagnostic and user-run packets exit125 with no success or user-code file marker","native":"execution::zygote::tests::confinement_failure_never_reports_success"},
-    {"id":"F01","assertion":"each binary error-pipe setup stage reports 125 and launcher survives","native":"enforcement::launcher::tests::every_setup_stage_reports_125_and_worker_stays_live"},
-    {"id":"F02","assertion":"cgroup.procs write ENOSPC kills and reaps before CgroupAttach error","native":"enforcement::launcher::tests::real_cgroup_write_failure_kills_reaps_and_reports_attach_stage"},
-    {"id":"F03","assertion":"Runtime SIGKILL delivers PDEATHSIG=SIGKILL to direct known leader; controller reaps and explicitly cleans own resources"},
-    {"id":"F04","assertion":"stdout flood terminates as output_limit and retains at most 128 bytes"}
-  ],
-  "kernel_matrix": [
-    {"kernel":"5.15","expected_abi":1,"status":"planned","note":"default ABI3 profile explicitly skips; native ABI1 compensation must run on the actual kernel"},
-    {"kernel":"6.6","expected_abi":3,"status":"planned","note":"local / delegated runner; observed probe determines capability, not uname alone"},
-    {"kernel":"6.12","expected_abi_minimum":6,"status":"planned","note":"actual runner required; future ABI does not broaden the ABI3 contract"}
+    {
+      "id": "P01",
+      "assertion": "Same-path authorized file, read-only protection and hidden synthetic sibling"
+    },
+    {
+      "id": "P02",
+      "assertion": "Ordinary identity, private PID, Job cwd and environment, umask and scratch cleanup"
+    },
+    {
+      "id": "P03",
+      "assertion": "Local socketpair succeeds and creating an Internet socket is denied"
+    },
+    {
+      "id": "P04",
+      "assertion": "Job additional_deny restricts fsync on an owned fixture without changing the declaration"
+    },
+    {
+      "id": "P05",
+      "assertion": "Trusted explicit policy selection and refusal when a deferred control is required"
+    },
+    {
+      "id": "P06",
+      "assertion": "Installed memory and swap limits are reported, effective memory changes alter both digests, and a deferred disk quota changes only the declaration digest"
+    },
+    {
+      "id": "F01",
+      "assertion": "Injected setup stages report failure and the launcher continues accepting jobs"
+    },
+    {
+      "id": "F02",
+      "assertion": "Cgroup attach failure reaps the owned job before returning"
+    },
+    {
+      "id": "F03",
+      "assertion": "Real Landlock and seccomp install failures stop before the marker"
+    },
+    {
+      "id": "F04",
+      "assertion": "Finite binary output exceeds the capture budget and cleanup remains confirmed"
+    },
+    {
+      "id": "F05",
+      "assertion": "An ordinary sleeping job times out and is reaped"
+    }
   ]
 }

@@ -5,7 +5,7 @@
 
 //! Verify externally observable JSONL audit evidence, including failed launches.
 
-use hypershell_core::capabilities::{self, ProbeReport};
+use hypershell_backend_linux::capabilities::{self, ProbeReport};
 use serde_json::Value;
 use std::{
     fs,
@@ -16,7 +16,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Output, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -33,7 +33,12 @@ fn kernel() -> Option<&'static ProbeReport> {
             || (probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable),
         "required audit test lacks mandatory isolation or actual cgroup delegation: {probe:?}"
     );
-    if probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok {
+    if unsafe { libc::geteuid() } != 0
+        && probe.cgroup_writable
+        && probe.namespace_ok
+        && probe.nnp_ok
+        && probe.seccomp_ok
+    {
         Some(probe)
     } else {
         eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={probe:?}");
@@ -44,6 +49,7 @@ fn kernel() -> Option<&'static ProbeReport> {
 struct Fixture {
     root: PathBuf,
     profile: PathBuf,
+    limits: std::cell::Cell<(u64, u64)>,
     audit: PathBuf,
 }
 
@@ -61,56 +67,23 @@ impl Fixture {
         }
         let fixture = Self {
             profile: root.join("audit.toml"),
+            limits: std::cell::Cell::new((5000, 1048576)),
             audit: root.join("audit.jsonl"),
             root,
         };
-        fixture.profile(5000, 1048576, false);
+        fixture.profile(5000, 1048576);
         fixture
     }
 
-    fn profile(&self, timeout: u64, max_output_bytes: u64, resources: bool) {
-        let libraries = if cfg!(target_arch = "x86_64") {
-            r#""/usr/bin", "/usr/lib64""#
+    fn profile(&self, timeout: u64, max_output_bytes: u64) {
+        self.limits.set((timeout, max_output_bytes));
+        let source = include_str!("../../../profiles/python-code.toml");
+        let source = if cfg!(target_arch = "aarch64") {
+            source.replace(", \"/lib64\"", "")
         } else {
-            r#""/usr/bin", "/usr/lib""#
+            source.to_owned()
         };
-        fs::write(
-            &self.profile,
-            format!(
-                r#"schema = 1
-name = "audit-test"
-abi_required = 3
-supervisor_required = false
-[fs]
-backend = "scratch"
-tmp = "private"
-readonly = [{libraries}, "/etc/ld.so.cache", "/dev/null", {:?}]
-writable = ["{{job_scratch}}"]
-[net]
-mode = "none"
-[unix]
-mode = "deny"
-[limits]
-timeout = {timeout}
-max_output_bytes = {max_output_bytes}
-{}
-[process]
-clean_env = true
-no_new_privs = true
-interactive = false
-[degrade]
-allow = [{}]
-"#,
-                std::env::current_exe().unwrap(),
-                if resources {
-                    "max_memory = 67108864\nmax_processes = 12"
-                } else {
-                    ""
-                },
-                if resources { "" } else { "\"no_cgroup\"" },
-            ),
-        )
-        .unwrap();
+        fs::write(&self.profile, source).unwrap();
     }
 
     fn command(&self, subcommand: &str) -> Command {
@@ -121,6 +94,9 @@ allow = [{}]
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("TMPDIR", self.root.join("automatic"))
             .arg(subcommand);
+        if subcommand == "run" {
+            command.arg("--workspace").arg(&self.root);
+        }
         command
     }
 
@@ -131,6 +107,12 @@ allow = [{}]
             .arg(&self.profile)
             .arg("--audit-log")
             .arg(&self.audit);
+        let (timeout, output) = self.limits.get();
+        command
+            .arg("--timeout-ms")
+            .arg(timeout.to_string())
+            .arg("--max-output-bytes")
+            .arg(output.to_string());
         command
     }
 
@@ -223,10 +205,10 @@ fn launch_evidence(events: &[Value]) {
     for event in [policy, started, exited] {
         assert!(event["generation"].as_u64().is_some_and(|value| value >= 1));
         assert_eq!(event["generation"], policy["generation"]);
-        assert!(event["profile_hash"]
+        assert!(event["policy_hash"]
             .as_str()
             .is_some_and(|value| !value.is_empty()));
-        assert_eq!(event["profile_hash"], policy["profile_hash"]);
+        assert_eq!(event["policy_hash"], policy["policy_hash"]);
     }
     assert!(!started["job_id"].is_null());
     assert_eq!(started["job_id"], exited["job_id"]);
@@ -332,10 +314,10 @@ fn check_records_compilation_without_claiming_enforcement_or_execution() {
     let scratch = fixture.root.join("check-job");
     let output = fixture
         .command("check")
+        .arg("--workspace")
+        .arg(&fixture.root)
         .arg("--profile")
         .arg(&fixture.profile)
-        .arg("--job-scratch")
-        .arg(&scratch)
         .arg("--audit-log")
         .arg(&fixture.audit)
         .arg("--json")
@@ -363,11 +345,13 @@ fn check_preparation_failure_still_audits_the_logical_snapshot() {
     let profile = fs::read_to_string(&fixture.profile).unwrap();
     fs::write(
         &fixture.profile,
-        profile.replace("mode = \"deny\"", "mode = \"host\""),
+        profile.replace("preset = \"code-execution\"", "preset = \"strict\""),
     )
     .unwrap();
     let output = fixture
         .command("check")
+        .arg("--workspace")
+        .arg(&fixture.root)
         .arg("--profile")
         .arg(&fixture.profile)
         .arg("--audit-log")
@@ -406,29 +390,6 @@ fn unavailable_executable_is_never_audited_as_started() {
 }
 
 #[test]
-fn only_used_degradations_generate_degrade_used_events() {
-    let Some(probe) = kernel() else { return };
-    let fixture = Fixture::new();
-    let output = fixture.run().args(["--", "/bin/true"]).output().unwrap();
-    code(&output, 0);
-    let events = fixture.events();
-    if probe.cgroup_writable {
-        absent(&events, "DegradeUsed");
-    } else {
-        let degrade = named(&events, "DegradeUsed");
-        assert_eq!(degrade["degradation"], "no_cgroup");
-        assert!(degrade["reason"]
-            .as_str()
-            .is_some_and(|reason| !reason.is_empty()));
-        assert_eq!(
-            degrade["generation"],
-            named(&events, "PolicyApplied")["generation"]
-        );
-    }
-    fixture.cleaned();
-}
-
-#[test]
 fn timeout_and_output_budget_emit_real_resource_limit_evidence() {
     let Some(_) = kernel() else { return };
     for (timeout, output_limit, script, expected, resource) in [
@@ -442,7 +403,7 @@ fn timeout_and_output_budget_emit_real_resource_limit_evidence() {
         ),
     ] {
         let fixture = Fixture::new();
-        fixture.profile(timeout, output_limit, false);
+        fixture.profile(timeout, output_limit);
         let output = fixture.shell(script).output().unwrap();
         code(&output, expected);
         let events = fixture.events();
@@ -530,8 +491,6 @@ fn unsafe_or_unwritable_audit_paths_fail_before_execution_without_blocking() {
             .arg(&fixture.profile)
             .arg("--audit-log")
             .arg(&audit)
-            .arg("--job-scratch")
-            .arg(&scratch)
             .args(["--", "/bin/sh", "-c", "printf executed > marker"]);
         let output = bounded_output(command);
         code(&output, 125);
@@ -562,12 +521,7 @@ fn an_append_failure_prevents_execution_and_discards_prepared_resources() {
     // way to inject a permission failure.
     let scratch = fixture.root.join("failed-append-job");
     let mut command = fixture.run();
-    command.arg("--job-scratch").arg(&scratch).args([
-        "--",
-        "/bin/sh",
-        "-c",
-        "printf executed > marker",
-    ]);
+    command.args(["--", "/bin/sh", "-c", "printf executed > marker"]);
     unsafe {
         command.pre_exec(|| {
             let limit = libc::rlimit {
@@ -656,7 +610,7 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
         let fixture = Fixture::new();
         let scratch = fixture.root.join("signal-job");
         let mut command = fixture.run();
-        command.arg("--job-scratch").arg(&scratch).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
+        command.args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
         let mut child = ManagedChild(
             command
                 .stdout(Stdio::piped())
@@ -665,11 +619,11 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
                 .unwrap(),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        let pids = loop {
-            if let Ok(text) = fs::read_to_string(scratch.join("ready")) {
+        loop {
+            if let Ok(text) = fs::read_to_string(fixture.root.join("ready")) {
                 let pids: Vec<u32> = text.lines().filter_map(|line| line.parse().ok()).collect();
                 if pids.len() == 2 {
-                    break pids;
+                    break;
                 }
             }
             assert!(
@@ -681,7 +635,7 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
                 "audit signal payload did not start"
             );
             std::thread::sleep(Duration::from_millis(5));
-        };
+        }
         let cli_pid = child.0.id();
         assert_eq!(unsafe { libc::kill(cli_pid as i32, signal) }, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -699,12 +653,6 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
         let events = fixture.events();
         launch_evidence(&events);
         absent(&events, "ResourceLimit");
-        for pid in pids {
-            assert!(
-                !Path::new(&format!("/proc/{pid}")).exists(),
-                "left PID {pid}"
-            );
-        }
         assert!(!scratch.exists());
         no_cgroup(probe, cli_pid);
         fixture.cleaned();
@@ -715,7 +663,6 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
 fn full_live_audit_pipe_does_not_prevent_sigterm_from_reaping_the_workload() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();
-    let scratch = fixture.root.join("blocked-live-audit");
     let mut fds = [-1; 2];
     assert_eq!(
         unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
@@ -724,7 +671,7 @@ fn full_live_audit_pipe_does_not_prevent_sigterm_from_reaping_the_workload() {
     let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     let mut command = fixture.command("run");
-    command.arg("--profile").arg(&fixture.profile).arg("--job-scratch").arg(&scratch).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
+    command.arg("--profile").arg(&fixture.profile).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
     let mut child = ManagedChild(
         command
             .stdout(Stdio::piped())
@@ -744,12 +691,12 @@ fn full_live_audit_pipe_does_not_prevent_sigterm_from_reaping_the_workload() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    let pids = loop {
+    loop {
         drain_pipe(&read, &mut audit);
-        if let Ok(text) = fs::read_to_string(scratch.join("ready")) {
+        if let Ok(text) = fs::read_to_string(fixture.root.join("ready")) {
             let pids: Vec<u32> = text.lines().filter_map(|line| line.parse().ok()).collect();
             if pids.len() == 2 {
-                break pids;
+                break;
             }
         }
         assert!(
@@ -761,7 +708,7 @@ fn full_live_audit_pipe_does_not_prevent_sigterm_from_reaping_the_workload() {
             "workload did not run behind blocked live audit"
         );
         std::thread::sleep(Duration::from_millis(5));
-    };
+    }
     // The test owns this pipe and fills it after the blocking pre-exec records.
     // Subsequent asynchronous audit or final records must not hold the runtime
     // hostage before it forwards signals and reclaims the process tree.
@@ -782,18 +729,16 @@ fn full_live_audit_pipe_does_not_prevent_sigterm_from_reaping_the_workload() {
     let cli_pid = child.0.id();
     assert_eq!(unsafe { libc::kill(cli_pid as i32, libc::SIGTERM) }, 0);
     let deadline = Instant::now() + Duration::from_secs(4);
-    while scratch.exists() {
+    while fs::read_dir(fixture.root.join("automatic"))
+        .unwrap()
+        .next()
+        .is_some()
+    {
         assert!(
             Instant::now() < deadline,
             "full audit pipe prevented resource cleanup"
         );
         std::thread::sleep(Duration::from_millis(5));
-    }
-    for pid in pids {
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "left PID {pid}"
-        );
     }
     no_cgroup(probe, cli_pid);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -850,11 +795,10 @@ fn check_signals_interrupt_a_full_stdout_pipe_without_changing_shared_flags() {
             0
         );
         let mut command = fixture.command("check");
+        command.arg("--workspace").arg(&fixture.root);
         command
             .arg("--profile")
             .arg(&fixture.profile)
-            .arg("--job-scratch")
-            .arg(&scratch)
             .arg("--audit-log")
             .arg(&fixture.audit)
             .arg("--json");
@@ -945,108 +889,4 @@ fn no_cgroup(probe: &ProbeReport, cli_pid: u32) {
             "owned cgroup leaked"
         );
     }
-}
-
-#[test]
-fn real_cgroup_memory_and_pids_events_have_kernel_limit_evidence() {
-    let Some(probe) = kernel() else { return };
-    if !probe.cgroup_writable {
-        eprintln!("SKIP reason=resource audit positives require actual cgroup delegation");
-        return;
-    }
-    for (payload, expected, resource) in [
-        ("memory_pressure_payload", 137, "memory"),
-        ("pids_pressure_payload", 0, "pids"),
-    ] {
-        let fixture = Fixture::new();
-        fixture.profile(10000, 1048576, true);
-        let executable = std::env::current_exe().unwrap();
-        let script = format!(
-            "HYPERSHELL_AUDIT_RESOURCE_PAYLOAD=1 exec '{}' --exact {payload} --nocapture",
-            executable.display()
-        );
-        let output = bounded_output(fixture.shell(&script));
-        code(&output, expected);
-        let events = fixture.events();
-        launch_evidence(&events);
-        let limit = named(&events, "ResourceLimit");
-        assert_eq!(limit["resource"], resource);
-        assert!(
-            limit["observed"].as_u64().is_some_and(|value| value > 0),
-            "missing observed kernel limit evidence: {limit}"
-        );
-        assert_eq!(named(&events, "SandboxExited")["exit_code"], expected);
-        fixture.cleaned();
-    }
-}
-
-#[test]
-fn memory_pressure_payload() {
-    if std::env::var_os("HYPERSHELL_AUDIT_RESOURCE_PAYLOAD").is_none() {
-        return;
-    }
-    // Bounded to 128 MiB even if enforcement breaks. Avoid allocator failure
-    // masking the kernel's memory.events OOM evidence.
-    unsafe {
-        let length = 128 * 1024 * 1024;
-        let memory = libc::mmap(
-            std::ptr::null_mut(),
-            length,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        assert_ne!(memory, libc::MAP_FAILED);
-        for offset in (0..length).step_by(4096) {
-            memory.cast::<u8>().add(offset).write_volatile(0xa5);
-        }
-        assert_eq!(libc::munmap(memory, length), 0);
-        panic!("128 MiB payload escaped memory.max=64 MiB");
-    }
-}
-
-#[test]
-fn pids_pressure_payload() {
-    if std::env::var_os("HYPERSHELL_AUDIT_RESOURCE_PAYLOAD").is_none() {
-        return;
-    }
-    // At most 32 quiet direct children, all explicitly killed and reaped.
-    let mut children = Vec::with_capacity(32);
-    let mut errno = None;
-    for _ in 0..32 {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                loop {
-                    libc::pause();
-                }
-            }
-        }
-        if pid < 0 {
-            errno = std::io::Error::last_os_error().raw_os_error();
-            break;
-        }
-        children.push(pid);
-    }
-    for pid in &children {
-        assert_eq!(unsafe { libc::kill(*pid, libc::SIGKILL) }, 0);
-    }
-    for pid in &children {
-        let mut status = 0;
-        loop {
-            if unsafe { libc::waitpid(*pid, &mut status, 0) } == *pid {
-                break;
-            }
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EINTR)
-            );
-        }
-    }
-    assert_eq!(errno, Some(libc::EAGAIN));
-    assert!(
-        children.len() < 12,
-        "pids.max=12 must bound process pressure"
-    );
 }

@@ -1,0 +1,476 @@
+// Hypershell CLI / runtime binary.
+//
+// Policy diagnostics and foreground execution through the shared Runtime.
+
+mod audit;
+mod check;
+mod profile;
+mod profile_cmd;
+mod run_cmd;
+mod serve;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] -- CMD...\n\
+                    \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] -- CMD...\n\
+                    \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
+                    \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
+                    \x20      hypershell profile list [--json]\n\
+                    \x20      hypershell profile show NAME_OR_PATH [--json]\n\
+                    \x20      hypershell profile validate NAME_OR_PATH [--json]\n\
+                    \x20      hypershell profile init NAME [--from NAME_OR_PATH] [--json]\n\
+                    \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
+                    \x20      hypershell backend capabilities --policy NAME_OR_PATH [--json] [context options]\n\
+                    \x20      hypershell serve --stdio [context options]\n\
+                    \x20      context options: [--workspace ABSOLUTE_PATH] [--agent-state ABSOLUTE_PATH]\n\
+                    \x20      hypershell --version\n\
+                    \x20      hypershell --help";
+
+enum Command {
+    Version,
+    Help,
+    Learn {
+        output: std::path::PathBuf,
+        timeout: u32,
+        argv: Vec<OsString>,
+    },
+
+    Serve {
+        options: profile::Options,
+    },
+    Run {
+        profile: Option<OsString>,
+        options: profile::Options,
+        cwd: Option<std::path::PathBuf>,
+        argv: Vec<OsString>,
+        audit_log: Option<std::path::PathBuf>,
+    },
+    Probe {
+        json: bool,
+        audit_log: Option<std::path::PathBuf>,
+    },
+    Check {
+        profile: Option<OsString>,
+        json: bool,
+        options: profile::Options,
+        audit_log: Option<std::path::PathBuf>,
+    },
+    ProfileList {
+        json: bool,
+    },
+    ProfileShow {
+        selector: OsString,
+        json: bool,
+    },
+    ProfileValidate {
+        selector: OsString,
+        json: bool,
+        options: profile::Options,
+    },
+    PolicyReport {
+        selector: OsString,
+        json: bool,
+        explain: bool,
+        options: profile::Options,
+    },
+    ProfileInit {
+        name: OsString,
+        from: Option<OsString>,
+        json: bool,
+    },
+}
+
+fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, &'static str> {
+    let value = flags.next().ok_or("option requires a value")?;
+    if value.is_empty() || value.to_string_lossy().starts_with('-') {
+        Err("option requires a nonempty value")
+    } else {
+        Ok(value.clone())
+    }
+}
+
+fn context_flag(
+    flag: &OsString,
+    flags: &mut std::slice::Iter<'_, OsString>,
+    options: &mut profile::Options,
+) -> Result<(), &'static str> {
+    if flag == "--workspace" && options.workspace.is_none() {
+        options.workspace = Some(value(flags)?.into());
+    } else if flag == "--agent-state" && options.agent_state.is_none() {
+        options.agent_state = Some(value(flags)?.into());
+    } else {
+        return Err("unknown, duplicate, or trailing argument");
+    }
+    Ok(())
+}
+
+fn positive_value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<u64, &'static str> {
+    value(flags)?
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .filter(|value| *value > 0)
+        .ok_or("option requires a positive integer")
+}
+
+fn parse(args: &[OsString]) -> Result<Command, &'static str> {
+    match args {
+        [arg] if arg == "--version" || arg == "-V" => Ok(Command::Version),
+        [arg] if arg == "--help" || arg == "-h" => Ok(Command::Help),
+        [command, flags @ ..] if command == "learn" => {
+            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
+                return Ok(Command::Help);
+            }
+            let separator = flags
+                .iter()
+                .position(|flag| flag == "--")
+                .ok_or("learn requires '--' before the trusted command")?;
+            let argv = flags[separator + 1..].to_vec();
+            if argv.first().is_none_or(|value| value.is_empty()) {
+                return Err("learn requires a nonempty executable");
+            }
+            let mut output = None;
+            let mut timeout = None;
+            let mut flags = flags[..separator].iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--output" && output.is_none() {
+                    output = Some(value(&mut flags)?.into());
+                } else if flag == "--timeout" && timeout.is_none() {
+                    let number = value(&mut flags)?
+                        .to_str()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .filter(|value| (1..=300).contains(value))
+                        .ok_or("learn timeout must be 1..300 seconds")?;
+                    timeout = Some(number);
+                } else {
+                    return Err("unknown or duplicate learn option");
+                }
+            }
+            Ok(Command::Learn {
+                output: output.ok_or("learn requires --output DRAFT.toml")?,
+                timeout: timeout.unwrap_or(10),
+                argv,
+            })
+        }
+        [command, flags @ ..] if command == "serve" => {
+            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
+                return Ok(Command::Help);
+            }
+            let mut stdio = false;
+            let mut options = profile::Options::default();
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--stdio" && !stdio {
+                    stdio = true;
+                } else if flag == "--workspace" || flag == "--agent-state" {
+                    context_flag(flag, &mut flags, &mut options)?;
+                } else {
+                    return Err("unknown or duplicate serve option");
+                }
+            }
+            if !stdio {
+                return Err("serve requires --stdio");
+            }
+            Ok(Command::Serve { options })
+        }
+        [command, flags @ ..] if command == "run" => {
+            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
+                return Ok(Command::Help);
+            }
+            let separator = flags
+                .iter()
+                .position(|flag| flag == "--")
+                .ok_or("run requires '--' before the command")?;
+            let argv = flags[separator + 1..].to_vec();
+            if argv.first().is_none_or(|program| program.is_empty()) {
+                return Err("run requires a nonempty executable after '--'");
+            }
+            let mut profile = None;
+            let mut options = profile::Options::default();
+            let mut cwd = None;
+            let mut audit_log = None;
+            let mut restrictions = None;
+            let mut flags = flags[..separator].iter();
+            while let Some(flag) = flags.next() {
+                if (flag == "--policy" || flag == "--profile") && profile.is_none() {
+                    profile = Some(value(&mut flags)?);
+                } else if flag == "--cwd" && cwd.is_none() {
+                    cwd = Some(value(&mut flags)?.into());
+                } else if flag == "--audit-log" && audit_log.is_none() {
+                    audit_log = Some(value(&mut flags)?.into());
+                } else if flag == "--timeout-ms" && options.timeout_ms.is_none() {
+                    options.timeout_ms = Some(positive_value(&mut flags)?);
+                } else if flag == "--max-output-bytes" && options.max_output_bytes.is_none() {
+                    options.max_output_bytes = Some(positive_value(&mut flags)?);
+                } else if flag == "--restrictions" && restrictions.is_none() {
+                    let raw = value(&mut flags)?;
+                    restrictions = Some(
+                        serde_json::from_str::<hypershell_core::policy::JobRestrictions>(
+                            raw.to_str().ok_or("restrictions must be UTF-8 JSON")?,
+                        )
+                        .map_err(|_| "invalid restrictions JSON")?,
+                    );
+                } else if flag == "--drop-capability" || flag == "--deny-syscall" {
+                    let name = value(&mut flags)?
+                        .into_string()
+                        .map_err(|_| "restriction name must be UTF-8")?;
+                    if flag == "--drop-capability" {
+                        options.restrictions.capability_drop.push(name);
+                    } else {
+                        options.restrictions.additional_deny.push(name);
+                    }
+                } else {
+                    context_flag(flag, &mut flags, &mut options)?;
+                }
+            }
+            if let Some(mut restrictions) = restrictions {
+                restrictions
+                    .capability_drop
+                    .append(&mut options.restrictions.capability_drop);
+                restrictions
+                    .additional_deny
+                    .append(&mut options.restrictions.additional_deny);
+                options.restrictions = restrictions;
+            }
+            Ok(Command::Run {
+                profile,
+                options,
+                cwd,
+                argv,
+                audit_log,
+            })
+        }
+        [command, flags @ ..] if command == "check" => {
+            let mut probe_only = false;
+            let mut json = false;
+            let mut profile = None;
+            let mut options = profile::Options::default();
+            let mut audit_log = None;
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--probe-only" && !probe_only {
+                    probe_only = true;
+                } else if flag == "--json" && !json {
+                    json = true;
+                } else if flag == "--profile" && profile.is_none() {
+                    profile = Some(value(&mut flags)?);
+                } else if flag == "--audit-log" && audit_log.is_none() {
+                    audit_log = Some(value(&mut flags)?.into());
+                } else {
+                    context_flag(flag, &mut flags, &mut options)?;
+                }
+            }
+            if probe_only
+                && (profile.is_some()
+                    || options.workspace.is_some()
+                    || options.agent_state.is_some())
+            {
+                Err("--probe-only cannot select a profile or compilation context")
+            } else if probe_only {
+                Ok(Command::Probe { json, audit_log })
+            } else {
+                Ok(Command::Check {
+                    profile,
+                    json,
+                    options,
+                    audit_log,
+                })
+            }
+        }
+        [command, action, flags @ ..] if command == "profile" && action == "list" => match flags {
+            [] => Ok(Command::ProfileList { json: false }),
+            [flag] if flag == "--json" => Ok(Command::ProfileList { json: true }),
+            _ => Err("unknown, duplicate, or trailing argument"),
+        },
+        [command, action, name, flags @ ..] if command == "profile" && action == "init" => {
+            if name.is_empty() || name.to_string_lossy().starts_with('-') {
+                return Err("profile init requires a name");
+            }
+            let mut json = false;
+            let mut from = None;
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--json" && !json {
+                    json = true;
+                } else if flag == "--from" && from.is_none() {
+                    from = Some(value(&mut flags)?);
+                } else {
+                    return Err("unknown, duplicate, or trailing argument");
+                }
+            }
+            Ok(Command::ProfileInit {
+                name: name.clone(),
+                from,
+                json,
+            })
+        }
+        [command, action, selector, flags @ ..]
+            if command == "profile" && (action == "show" || action == "validate") =>
+        {
+            if selector.is_empty() || selector.to_string_lossy().starts_with('-') {
+                return Err("profile command requires a name or path");
+            }
+            let mut json = false;
+            let mut options = profile::Options::default();
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--json" && !json {
+                    json = true;
+                } else if action == "validate" {
+                    context_flag(flag, &mut flags, &mut options)?;
+                } else {
+                    return Err("unknown, duplicate, or trailing argument");
+                }
+            }
+            if action == "show" {
+                Ok(Command::ProfileShow {
+                    selector: selector.clone(),
+                    json,
+                })
+            } else {
+                Ok(Command::ProfileValidate {
+                    selector: selector.clone(),
+                    json,
+                    options,
+                })
+            }
+        }
+        [command, action, selector, flags @ ..]
+            if command == "policy"
+                && matches!(action.to_str(), Some("check" | "explain" | "inspect")) =>
+        {
+            parse_policy_report(selector, flags, action != "check")
+        }
+        [command, action, key, selector, flags @ ..]
+            if command == "backend" && action == "capabilities" && key == "--policy" =>
+        {
+            parse_policy_report(selector, flags, true)
+        }
+        _ => Err("unsupported command or arguments"),
+    }
+}
+
+fn parse_policy_report(
+    selector: &OsString,
+    flags: &[OsString],
+    explain: bool,
+) -> Result<Command, &'static str> {
+    if selector.is_empty() || selector.to_string_lossy().starts_with('-') {
+        return Err("policy requires a name or path");
+    }
+    let mut json = false;
+    let mut options = profile::Options::default();
+    let mut flags = flags.iter();
+    let mut backend_auto = false;
+    while let Some(flag) = flags.next() {
+        if flag == "--json" && !json {
+            json = true;
+        } else if flag == "--backend" && explain && !backend_auto {
+            if value(&mut flags)? != "auto" {
+                return Err("--backend accepts auto; choose a concrete backend in the policy");
+            }
+            backend_auto = true;
+        } else {
+            context_flag(flag, &mut flags, &mut options)?;
+        }
+    }
+    Ok(Command::PolicyReport {
+        selector: selector.clone(),
+        json,
+        explain,
+        options,
+    })
+}
+
+fn run(command: Command) -> io::Result<ExitCode> {
+    let mut output = io::stdout().lock();
+    match command {
+        Command::Learn { output: draft, timeout, argv } => {
+            drop(output);
+            return platform::learn(&draft, timeout, argv);
+        }
+        Command::Serve { options } => {
+            drop(output);
+            return serve::run(&options);
+        }
+        Command::Run { profile, options, cwd, argv, audit_log } => {
+            drop(output);
+                        return run_cmd::run(profile.as_deref(), &options, cwd.as_deref(), argv, audit_log.as_deref());
+        }
+        Command::Version => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
+        Command::Help => writeln!(
+            output,
+            "Hypershell sandbox runtime and diagnostics\n\n{USAGE}\n\n\
+             run/check default to the built-in python-code policy.\n\
+             run uses null stdin and bounded captured output.\n\
+             run forwards SIGINT/SIGTERM/SIGWINCH; noninteractive cancellation reaps before exit.\n\
+             run/check emit JSONL audit to stderr or append to --audit-log PATH.\n\
+             check prepares and discards execution resources without running a workload.\n\
+             profile validate compiles without requiring kernel capabilities or cgroup delegation.\n\
+             profile init scaffolds an editable user profile copied from an existing one.\n\
+             Select a complete trusted policy with --policy. Use policy check to validate a declaration.\n\
+             Ready/Degraded exit 0; FailClosed or invalid profile exits 126.\n\
+             Probe exit code 0 means diagnostics completed, even if capabilities are unavailable.\n\
+             Infrastructure failure exits 125; run preserves payload exit codes and uses 124 for timeout.\n\
+             Policy denial exits 126; missing executable exits 127; invalid arguments exit 2.\n\
+             serve provides proto=3 framed stdio owned by its caller.\n\
+             learn traces trusted host commands without sandboxing; it writes a manual-review draft only.\n\
+             learn needs /usr/bin/strace, refuses existing output, and never enables observed permissions.\n\
+             serve and the Python SDK use captured output."
+        )?,
+        Command::Probe { json, audit_log } => {
+            drop(output);
+            return check::probe_run(json, audit_log.as_deref());
+        }
+        Command::Check { profile, json, options, audit_log } => {
+            drop(output);
+            return check::run(profile.as_deref(), json, &options, audit_log.as_deref());
+        }
+        Command::ProfileList { json } => return profile_cmd::list(&mut output, json),
+        Command::ProfileShow { selector, json } => return profile_cmd::show(&mut output, &selector, json),
+        Command::ProfileValidate { selector, json, options } => return profile_cmd::validate(&mut output, &selector, json, &options),
+        Command::PolicyReport { selector, json, explain, options } => return profile_cmd::policy_report(&mut output, &selector, json, explain, &options),
+        Command::ProfileInit { name, from, json } => return profile_cmd::init(&mut output, &name, from.as_deref(), json),
+    }
+    output.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    if let Some(result) = platform::handle_native_helper() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hypershell: native helper: {error}");
+                ExitCode::from(125)
+            }
+        };
+    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let command = match parse(&args) {
+        Ok(command) => command,
+        Err(error) => {
+            if writeln!(io::stderr().lock(), "hypershell: {error}\n{USAGE}").is_err() {
+                return ExitCode::from(125);
+            }
+            return ExitCode::from(2);
+        }
+    };
+    match run(command) {
+        Ok(status) => status,
+        Err(error) => {
+            // stderr itself may be the failed audit/output sink. Preserve the
+            // infrastructure exit code even when the diagnostic cannot be sent.
+            if writeln!(
+                io::stderr().lock(),
+                "hypershell: diagnostic probe or output failed: {error}"
+            )
+            .is_err()
+            {
+                return ExitCode::from(125);
+            }
+            ExitCode::from(125)
+        }
+    }
+}

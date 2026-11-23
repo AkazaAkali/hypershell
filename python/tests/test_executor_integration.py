@@ -1,263 +1,185 @@
-"""Public Executor against the real installed Runtime and delegated cgroups."""
+"""Executor against the native protocol v3 service and delegated Linux cgroups."""
 
-import asyncio
 import json
 import os
 from pathlib import Path
-import time
 
 import pytest
 
-from hypershell import Executor
-from hypershell.errors import HypershellError
-from test_sandbox_integration import assert_reaped, sdk_environment
+from hypershell import Executor, HypershellError
+from hypershell.client import Client
+from test_sandbox_integration import assert_reaped, sdk_environment, unprivileged_execution
 
 
-@pytest.fixture
-def executor_environment(sdk_environment):
-    if not sdk_environment["probe"]["cgroup_writable"]:
-        pytest.skip("Executor requires real delegated per-job cgroups")
-    profile = sdk_environment["profile"]
-    source = profile.read_text()
-    source = source.replace("readonly = [", f"readonly = [{json.dumps(str(sdk_environment['root']))}, ")
-    profile.write_text(source)
-    return sdk_environment
-
-
-def test_default_executor_runs_code_with_abi3_enforcement(executor_environment):
-    with Executor(workers=2) as executor:
-        result = executor.run(code="print('executor-ok')")
-        assert result.stdout == b"executor-ok\n" and result.stderr == b""
-        assert result.ok
-        assert result.cgroup_stats is not None
-        if result.enforcement.get("landlock_enabled"):
-            assert result.enforcement["observed_abi"] >= 3
-            assert result.enforcement["enforced_abi"] == 3
-        else:
-            assert result.enforcement["enforced_abi"] == 0
-        assert_reaped(result)
-
-
-def test_executor_default_policy_requires_actual_cgroup_delegation(sdk_environment):
-    with Executor() as executor:
-        if sdk_environment["probe"]["cgroup_writable"]:
-            assert executor.run(code="").ok
-        else:
-            with pytest.raises(HypershellError) as caught:
-                executor.run(code="print('must-not-run')")
-            assert caught.value.exit_code == 126
-            assert "cgroup" in str(caught.value)
-
-
-def test_run_path_reads_program_only_after_confinement(executor_environment):
-    root = executor_environment["root"]
-    program = root / "program.py"
-    program.write_text("import os\nprint(__name__)\nprint(os.getcwd())\n")
-    with Executor(profile=executor_environment["profile"]) as executor:
-        result = executor.run(path=program.name)
-        assert result.ok, result.stderr
-        lines = result.stdout.decode().splitlines()
-        assert lines[0] == "__main__"
-        scratch = Path(lines[1])
-        assert scratch.parent == root / "automatic"
-        assert not scratch.exists(), "finished job retained its scratch"
-        assert_reaped(result)
-
-
-def test_call_transmits_kwargs_and_json_result_without_pickle(executor_environment):
-    module = executor_environment["root"] / "executor_payload.py"
-    module.write_text(
-        "def combine(value, extra):\n"
-        "    print('callee-output')\n"
-        "    return {'value': value, 'extra': extra, 'unicode': '中文'}\n"
-    )
-    with Executor(profile=executor_environment["profile"]) as executor:
-        result = executor.call("executor_payload:combine", {"value": [1, True, None], "extra": {"a": 2}})
-        assert result.ok, result.stderr
-        assert json.loads(result.stdout) == {"value": [1, True, None], "extra": {"a": 2}, "unicode": "中文"}
-        assert result.stderr == b"callee-output\n"
-        assert_reaped(result)
-
-
-def test_call_can_use_stdlib_without_workspace_import_permissions(executor_environment):
-    with Executor() as executor:
-        result = executor.call("json:loads", {"s": '{"value":[1,true,null]}'})
-        assert result.ok, result.stderr
-        assert json.loads(result.stdout) == {"value": [1, True, None]}
-
-
-def test_sequential_jobs_use_fresh_clones_and_private_state(executor_environment, monkeypatch):
-    monkeypatch.setenv("HYPERSHELL_EXECUTOR_SECRET", "sdk-only-secret")
-    with Executor(profile=executor_environment["profile"], workers=1) as executor:
-        first = executor.run(code=(
-            "import os,sys\n"
-            "assert sys.stdin.buffer.read() == b''\n"
-            "assert 'HYPERSHELL_EXECUTOR_SECRET' not in os.environ\n"
-            "os.environ['CLONE_STATE'] = 'previous-job'\n"
-            "globals()['state'] = 'previous-job'\n"
-            "open('marker', 'w').write('previous-job')\n"
-            "print(os.getpid())\n"
-        ))
-        second = executor.run(code=(
-            "import os\n"
-            "assert 'state' not in globals()\n"
-            "assert 'CLONE_STATE' not in os.environ\n"
-            "assert not os.path.exists('marker')\n"
-            "print(os.getpid())\n"
-        ))
-        assert first.ok and second.ok, (first.stderr, second.stderr)
-        assert int(first.stdout) == first.pid
-        assert int(second.stdout) == second.pid
-        assert first.pid != second.pid
-        assert first.generation != second.generation
-        assert first.profile_hash != second.profile_hash
-        assert_reaped(first)
-        assert_reaped(second)
-        assert executor._client.request("job.list")["jobs"] == []
-
-
-def test_submit_jobs_overlap_in_separate_clones(executor_environment):
-    with Executor(profile=executor_environment["profile"], workers=2) as executor:
-        code = "import time,json,os; start=time.monotonic(); time.sleep(0.3); print(json.dumps([os.getpid(),start,time.monotonic()]))"
-        first = executor.submit(code=code)
-        second = executor.submit(code=code)
-        results = [first.result(timeout=10), second.result(timeout=10)]
-        assert all(result.ok for result in results), [result.stderr for result in results]
-        (pid1, start1, end1), (pid2, start2, end2) = [json.loads(result.stdout) for result in results]
-        assert pid1 != pid2
-        assert max(start1, start2) < min(end1, end2), "submit serialized complete jobs"
-        assert all(result.cgroup_stats is not None for result in results)
-
-
-def test_sdk_process_never_forks_a_python_template(executor_environment):
-    child_file = Path(f"/proc/self/task/{os.getpid()}/children")
-    before = set(child_file.read_text().split())
-    with Executor(profile=executor_environment["profile"], workers=3) as executor:
-        client = executor._client
-        service_pid = client._process.pid
-        children = set(child_file.read_text().split())
-        assert children - before == {str(service_pid)}
-        ready = client.request("pool.ensure", profile="python-code", workers=3)
-        template = ready["template_pid"]
-        assert f"PPid:\t{service_pid}\n" in Path(f"/proc/{template}/status").read_text()
-        assert len(ready["spare_pids"]) == 3
-        for pid in ready["spare_pids"]:
-            assert f"PPid:\t{template}\n" in Path(f"/proc/{pid}/status").read_text()
-        result = executor.run(code="print('fresh')")
-        assert result.ok
-        assert set(child_file.read_text().split()) - before == {str(service_pid)}
-    assert set(child_file.read_text().split()) == before
-
-
-def test_timeout_output_limit_and_python_exception_are_normal_results(executor_environment):
-    with Executor(profile=executor_environment["profile"]) as executor:
-        timeout = executor.run(code="import time; time.sleep(30)", timeout=0.05)
-        assert timeout.exit_code == 124 and timeout.timed_out
-        assert_reaped(timeout)
-        failure = executor.run(code="raise ValueError('payload-failure')")
-        assert failure.exit_code != 0
-        assert b"ValueError: payload-failure" in failure.stderr
-        assert_reaped(failure)
-        output = executor.run(code="import os; os.write(1,b'x'*2000000)")
-        assert output.reason["kind"] == "output_limit"
-        assert len(output.stdout) + len(output.stderr) <= output.max_output_bytes
-        assert_reaped(output)
-
-
-def test_runtime_installs_policy_before_user_code(executor_environment):
-    code = (
-        "import errno,os,socket\n"
-        "for family in (socket.AF_INET,socket.AF_UNIX):\n"
-        " try: socket.socket(family,socket.SOCK_STREAM)\n"
-        " except OSError as error: assert error.errno in (errno.EACCES,errno.EPERM)\n"
-        " else: raise AssertionError('network allowed')\n"
-        # The mount namespace exposes only granted paths, so an ungranted host
-        # file is absent (ENOENT); a granted-but-protected one is still EACCES.
-        "try: open('/etc/shadow').read()\n"
-        "except (PermissionError, FileNotFoundError): pass\n"
-        "else: raise AssertionError('protected file readable')\n"
-        "print('isolated')\n"
-    )
-    with Executor(profile=executor_environment["profile"]) as executor:
-        result = executor.run(code=code)
-        assert result.ok, result.stderr
-        assert result.stdout == b"isolated\n"
-        if result.enforcement.get("landlock_enabled"):
-            assert result.enforcement["observed_abi"] >= 3
-            assert result.enforcement["enforced_abi"] == 3
-        else:
-            assert result.enforcement["enforced_abi"] == 0
-        assert result.enforcement["resource_limits_enforced"] is True
-        assert_reaped(result)
-
-
-def test_close_cancels_running_job_and_reaps_its_descendants(executor_environment):
-    executor = Executor(profile=executor_environment["profile"], workers=1)
-    executor.__enter__()
-    future = executor.submit(code=(
-        "import os,time\n"
-        "child=os.fork()\n"
-        "if child==0: time.sleep(30); os._exit(0)\n"
-        "open('ready','w').write(str(os.getpid())+'\\n'+str(child)+'\\n')\n"
-        "time.sleep(30)\n"
-    ))
-    pids = None
+def test_worker_applies_environment_stdin_identity_and_filesystem(unprivileged_execution, monkeypatch):
+    root = unprivileged_execution["root"]
+    monkeypatch.setenv("HYPERSHELL_WORKER_CONTROLLER_ONLY", "not-in-job")
+    code = """
+import ctypes, fcntl, json, os, pathlib, sys
+assert sys.stdin.buffer.read() == b'\\xff\\x00\\x01'
+assert os.environ['TASK_ID'] == 'worker'
+assert os.environ['LD_PRELOAD'] == '/not-a-library-for-worker-init'
+assert 'HYPERSHELL_WORKER_CONTROLLER_ONLY' not in os.environ
+assert 'TMP' not in os.environ and 'TEMP' not in os.environ
+libc = ctypes.CDLL(None)
+assert libc.prctl(39, 0, 0, 0, 0) == 1  # PR_GET_NO_NEW_PRIVS
+assert libc.prctl(23, 0, 0, 0, 0) == 0  # PR_CAPBSET_READ(CAP_CHOWN)
+for fd in range(3, 128):
     try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            candidates = list((executor_environment["root"] / "automatic").glob("*/ready"))
-            if candidates:
-                lines = candidates[0].read_text().splitlines()
-                if len(lines) == 2:
-                    pids = [int(value) for value in lines]
-                    break
-            if future.done():
-                pytest.fail(f"job ended before ready: {future.result()}")
-            time.sleep(0.01)
-        assert pids is not None
-        started = time.monotonic()
-        executor.close()
-        assert time.monotonic() - started < 5
-        assert future.done()
-        assert isinstance(future.exception(), HypershellError)
-        for pid in pids:
-            assert not Path(f"/proc/{pid}").exists(), f"Executor leaked {pid}"
-    finally:
-        executor.close()
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+    except OSError as error:
+        assert error.errno == 9
+    else:
+        raise AssertionError(f'unexpected Worker descriptor {fd}')
+pathlib.Path('worker-output').touch()
+pathlib.Path(os.environ['TMPDIR'], 'worker-temp').touch()
+print(json.dumps({
+    'cwd': os.getcwd(), 'uid': os.getresuid(), 'gid': os.getresgid(),
+    'pid': os.getpid(), 'parent_pid': os.getppid(), 'tmp': os.environ['TMPDIR'],
+}))
+"""
+    with Executor(workspace=root) as executor:
+        result = executor.run(
+            code=code,
+            env={"TASK_ID": "worker", "LD_PRELOAD": "/not-a-library-for-worker-init"},
+            stdin=b"\xff\x00\x01",
+        )
+    assert result.ok, result.stderr
+    assert result.stderr == b""
+    assert_reaped(result)
+    got = json.loads(result.stdout)
+    assert got["cwd"] == str(root)
+    assert got["uid"] == [os.getuid()] * 3
+    assert got["gid"] == [os.getgid()] * 3
+    assert got["pid"] != result.pid and got["parent_pid"] == 1
+    assert not Path(got["tmp"]).exists()
+    assert (root / "worker-output").stat().st_uid == os.getuid()
+    assert (root / "worker-output").stat().st_mode & 0o777 == 0o600
 
 
-def test_async_run_uses_owned_runtime_and_standard_result(executor_environment):
-    with Executor(profile=executor_environment["profile"]) as executor:
-        result = asyncio.run(executor.run_async(code="print('async-ok')"))
-        assert result.ok and result.stdout == b"async-ok\n"
-        assert_reaped(result)
-
-
-def test_clone_memory_limit_reports_actual_oom_and_cleanup(executor_environment):
-    with Executor(profile=executor_environment["profile"], workers=1) as executor:
-        result = executor.run(code="data = bytearray(192 * 1024 * 1024)", timeout=3)
-        assert result.reason["kind"] == "oom", (result.reason, result.stderr)
-        assert result.exit_code == 137
-        assert result.cgroup_stats["memory_oom_kill"] > 0
-        assert_reaped(result)
-
-
-def test_clone_pids_limit_bounds_fork_pressure(executor_environment):
-    code = (
-        "import errno,os,time\n"
-        "hit = False\n"
-        "for _ in range(24):\n"
-        " try: pid = os.fork()\n"
-        " except OSError as error:\n"
-        "  assert error.errno == errno.EAGAIN\n"
-        "  hit = True; break\n"
-        " if pid == 0: time.sleep(30); os._exit(0)\n"
-        "assert hit, 'pids.max was not enforced'\n"
-        "print('pids-bounded')\n"
+def test_script_loading_and_call_loading_happen_inside_the_worker(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    workspace = root / "workspace"
+    workspace.mkdir()
+    script = workspace / "script.py"
+    script.write_text("from pathlib import Path\nPath('script-marker').touch()\nprint(__name__)\n")
+    module = workspace / "worker_test_module.py"
+    module.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path('module-marker').write_text(os.environ['TASK_ID'])\n"
+        "def combine(items):\n    print('callee output')\n    return {'items': items}\n"
     )
-    with Executor(profile=executor_environment["profile"], workers=1) as executor:
-        result = executor.run(code=code, timeout=3)
-        assert result.ok, (result.reason, result.stderr)
-        assert result.stdout == b"pids-bounded\n"
-        assert result.cgroup_stats["pids_max"] > 0
+    ungranted_script = root / "host-only.py"
+    ungranted_script.write_text("from pathlib import Path\nPath('host-only-marker').touch()\n")
+    with Executor(workspace=workspace) as executor:
+        script_result = executor.run(path=script)
+        call_result = executor.call(
+            "worker_test_module:combine",
+            {"items": [1, True, None, "文本"]},
+            env={"TASK_ID": "loaded inside Worker"},
+        )
+        denied = executor.run(path=ungranted_script, timeout=1)
+    assert script_result.ok and script_result.stdout == b"__main__\n"
+    assert call_result.ok and json.loads(call_result.stdout) == {"items": [1, True, None, "文本"]}
+    assert call_result.stderr == b"callee output\n"
+    assert (workspace / "script-marker").is_file()
+    assert (workspace / "module-marker").read_text() == "loaded inside Worker"
+    assert not (workspace / "host-only-marker").exists()
+    assert not denied.execution_ok and b"FileNotFoundError" in denied.stderr
+    for result in (script_result, call_result, denied):
         assert_reaped(result)
+
+
+def test_independent_workers_do_not_inherit_previous_task_state(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    with Executor(workspace=root) as executor:
+        first = executor.submit(code=(
+            "import os, pathlib; "
+            "os.environ['PREVIOUS_JOB'] = 'old'; "
+            "pathlib.Path(os.environ['TMPDIR'], 'marker').touch(); "
+            "print(1)"
+        ))
+        second = executor.submit(code=(
+            "import os, pathlib; "
+            "assert 'PREVIOUS_JOB' not in os.environ; "
+            "assert not pathlib.Path(os.environ['TMPDIR'], 'marker').exists(); "
+            "print(2)"
+        ))
+        original, next_job = (future.result(timeout=10) for future in (first, second))
+    assert original.ok and next_job.ok, (original.stderr, next_job.stderr)
+    assert (original.stdout, next_job.stdout) == (b"1\n", b"2\n")
+    assert original.pid != next_job.pid
+    assert original.generation != next_job.generation
+    assert original.document_hash == next_job.document_hash
+    assert_reaped(original)
+    assert_reaped(next_job)
+
+
+def test_per_task_syscall_restriction_and_large_code_packet(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    code = """
+import errno, os
+try:
+    os.getpriority(os.PRIO_PROCESS, 0)
+except OSError as error:
+    assert error.errno == errno.EPERM
+    print('denied')
+else:
+    print('allowed')
+"""
+    with Executor(workspace=root) as executor:
+        allowed = executor.run(code=code)
+        denied = executor.run(code=code + "#" + "x" * (256 * 1024),
+                              additional_deny=["getpriority"])
+    assert allowed.ok and allowed.stdout == b"allowed\n"
+    assert denied.ok and denied.stdout == b"denied\n"
+    assert allowed.policy_hash != denied.policy_hash
+    assert_reaped(allowed)
+    assert_reaped(denied)
+
+
+def test_timeout_and_output_budget_clean_up_one_use_workers(unprivileged_execution):
+    with Executor(workspace=unprivileged_execution["root"]) as executor:
+        timed_out = executor.run(code="import time; time.sleep(30)", timeout=0.2)
+        limited = executor.run(code="print('x' * 65536)", max_output_bytes=64)
+    assert timed_out.timed_out and timed_out.exit_code == 124
+    assert limited.reason["kind"] == "output_limit"
+    assert len(limited.stdout) + len(limited.stderr) == 64
+    assert_reaped(timed_out)
+    assert_reaped(limited)
+
+
+def test_startup_denial_never_runs_worker_user_code(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    with Executor(workspace=root) as executor:
+        result = executor.run(
+            code="from pathlib import Path; Path('unexpected-worker-execution').touch()",
+            additional_deny=["execveat"],
+        )
+    assert result.exit_code == 126
+    assert result.reason["kind"] == "setup_failed"
+    assert result.reason["stage"] == "Exec"
+    assert not (root / "unexpected-worker-execution").exists()
+    assert_reaped(result)
+
+
+def test_invalid_worker_requests_fail_without_preparing_a_job(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    with Client() as client:
+        registered = client.request("policy.register", profile="python-code", workspace=str(root))
+        reference = {key: registered[key] for key in ("instance_id", "generation")}
+        for fields in ({"path": "relative.py"}, {"call": "module:invalid!function"}):
+            with pytest.raises(HypershellError) as failure:
+                client.request("job.run", **reference, **fields)
+            assert failure.value.exit_code == 126
+            assert failure.value.details["policy_hash"] is None
+        assert client.request("job.list")["jobs"] == []
+        client.request("policy.forget", **reference)
+
+
+@pytest.mark.parametrize("request_type", ["pool.ensure", "pool.drop"])
+def test_native_service_rejects_deferred_pool_requests(sdk_environment, request_type):
+    with Client() as client:
+        with pytest.raises(HypershellError) as failure:
+            client.request(request_type, profile="python-code")
+        assert failure.value.code == "policy_unsupported"

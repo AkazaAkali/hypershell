@@ -1,5 +1,32 @@
 # Namespace 基础隔离与可选 Landlock：测试交接
 
+## P0 验证记录
+
+本节保留 P0 时点的结果。P2 当前 cgroup 限额见 [Linux 资源限额](resources.md)。
+
+2026-11-22 在 openEuler 24.03、x86_64 WSL 2 内核 6.18.54.1 上，以普通用户
+`nobody`（UID/GID 65534）验证。探测分别成功建立 USER、MOUNT、PID、NET、IPC 和
+UTS 视图。MOUNT 探测完成实际的空根挂载、文件授权挂载、属性收紧和切根。
+NNP 和 seccomp filter 安装通过，Landlock 在宿主报告 ABI 7，实际文件系统规则仍使用 ABI 3。
+外层已有 seccomp USER_NOTIF listener，`NEW_LISTENER` 返回 EBUSY。P0 的内核规则
+无需该 listener。
+
+| 环境 | 结果 | 证据 |
+|---|---|---|
+| 普通用户直接从 WSL 启动，cgroup 为 `0::/non-systemd` | PASS（按预期拒绝） | 缺少有效用户委托，准备失败，载荷未运行。该用户不能在 cgroup 根创建子组。 |
+| 普通用户在 `user@65534.service` 真实委托内执行 | PASS | 任务脚本 PID 2、PPID 1，宿主文件属主 65534:65534，umask 0077 产生模式 0600。只读子挂载拒绝写入，源内容保持不变。工作目录同路径，无法访问宿主 procfs。任务结束后子进程、任务 cgroup 和可信临时目录完成回收。 |
+| 委托内 cgroup 检查 | PASS | 新任务 cgroup 使用生命周期控制。可读的 `memory.max`、`memory.swap.max`、`pids.max` 均为 `max`，`memory.oom.group` 为 0。 |
+| 委托内启动阶段故障注入 | PASS | Landlock 和 seccomp 的安装失败均在载荷执行前返回。实际受限子进程通过零堆分配断言。 |
+| 原生非 WSL Linux x86_64、AArch64、原生 macOS | NOT RUN | 需使用对应平台 runner 补充验证。 |
+
+P0 的回归入口为 `cargo test -p hypershell-backend-linux -- --test-threads=1`。
+委托环境下运行 `process_v1` 集成测试，并设置 `HYPERSHELL_REQUIRE_KERNEL_TESTS=1`，
+可使缺少真实普通用户或委托环境的测试按失败报告。以普通用户运行时，使用用户
+管理器下的临时任务，例如 `systemd-run --user --wait --pipe --collect`。父进程所在
+cgroup 必须有属于同一 UID 的 `user@<uid>.service` 祖先。
+
+以下保留原有测试交接记录及后续矩阵，用于核对 P0 实际覆盖和延期项。
+
 本次编码任务按用户要求仅进行编译检查，不运行单元测试、集成测试、CLI `check`、隔离探测或安全验证。本文是交给后续 Agent 的待执行清单；所有运行时场景初始状态均为 **未验证**。编译成功只说明相应目标的代码能构建，不能证明 namespace 隔离安全、默认 profile 可运行或旧测试已适配。
 
 交接时已完成的编译检查（2026-11-12）：`cargo check --locked --workspace --all-targets` 通过；`cargo build --locked --workspace --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl` 通过；`python3 -m py_compile python/_zygote/template.py` 通过。`--all-targets` 只编译测试代码，没有运行测试；AArch64 为交叉构建，没有执行产物。上述结果不包含 macOS 运行验证。
@@ -34,7 +61,7 @@
 | `crates/hypershell-core/tests/default_profile.rs` | 去掉默认运行强制 ABI3 的 gate 和无条件 `enforced_abi==3`；按实际 `landlock_enabled` 检查，保留真实 cgroup 限额要求。 |
 | `crates/hypershell-core/src/execution/mod.rs` 测试区域 | 检查基于 `!probe.landlock_ok` 的旧跳过条件，拆分 namespace 基础测试与 Landlock 专用测试。 |
 | `tests/isolation/run.py` | `Collection.ready()` 当前按 Landlock/ABI3 gate，需改为 namespace 基础条件；报告增加模式与实际增强状态，提供同套 payload 的 off/auto-unavailable 运行入口。 |
-| `tests/isolation/payload.py` | 路径拒绝允许该场景合理的 ENOENT/EROFS/EACCES；继续确认宿主正向控制、沙箱操作失败、内容未变。不可把所有异常一律视作 PASS。 |
+| `tests/isolation/run.py` 的 P01 | 路径拒绝允许该场景合理的 ENOENT/EROFS/EACCES，并验证宿主正向控制、沙箱操作失败及受控文件内容未变。 |
 | `python/tests/test_zygote_template.py` | clone 指令改为 schema 2、变长 FD 布局、可选 ruleset、namespace spec；模板的启动/fork/spare 等控制消息仍使用各自既有 schema，不能全部改成 2。 |
 | `crates/hypershell-core/tests/zygote_pool.rs` 与 zygote 内部测试 | diagnostics 的 namespace 必须为 true，Landlock 应等于所选模式的实际启用状态；FD 数、阶段故障与错误响应同步更新。 |
 | policy/readiness/audit/CLI/macOS 测试 | 检查默认 auto、序列化默认值、namespace_ok、残留风险与报告字段；macOS 构建和已有 Seatbelt 行为不得受 Linux 条件编译影响。 |
@@ -80,6 +107,7 @@
 4. **空根与骨架**：未授权宿主 HOME、SSH dummy、宿主 tmp、etc dummy 不可达；允许的深层路径仍可达，其合成祖先只提供导航，不能借祖先观察或创建宿主兄弟路径。
 5. **链接与路径解析**：绝对/相对 symlink 指向外部、`..`、重复斜杠、cwd 改变、hardlink、跨授权根 rename/link、相同 inode 的不同别名。核对相邻可写授权不会使只读授权通过另一挂载意外可写。策略明确授予同一对象另一可写入口的情形须区分为授权本身，记录语义而非制造虚假的漏洞结论。
 6. **嵌套授权**：只读父/可写子、可写父/只读子、同权限重叠、文件 grant、缺失叶子、被 symlink 替换的挂载目标。对实现明确拒绝的组合断言在用户代码前失败；不能因安装困难而悄悄扩大权限或在宿主源中创建挂载骨架。源目录中的普通数据面子挂载按子树递归带入：只读 grant 下任何子挂载都不可写，可写 grant 下宿主可写的子挂载仍可写。伪文件系统子挂载在准备阶段拒绝。
+   **路径级目录拒绝**：在普通可写父 grant 内遮蔽声明目录及其子树，同时验证相邻路径可用且宿主目录不变。验证符号链接到遮蔽路径会受阻，到获准副本仍可读。硬链接、bind 别名及其他 grant 路径按自己的授权和拒绝匹配。验证文件级 deny 明确不支持，缺失目标产生警告且本次不安装遮蔽。
 7. **危险视图**：显式 `/`、`/proc`、`/sys`、cgroupfs、其他位置绑定的 procfs/sysfs/cgroupfs，以及授权目录内的伪文件系统子挂载均应拒绝。禁止通过递归克隆获得超出授权意图的内核接口视图。典型 `/dev` 因 devpts 等子挂载类型拒绝；没有子挂载的普通设备目录若被允许，NODEV 必须阻止设备打开，不能假设所有名为 `/dev` 的目录一律按名字拒绝。普通数据面子挂载不再仅因“存在子挂载”而拒绝。验证无 `/proc/<outside-pid>/root`、`cwd`、`fd`、`map_files` 通道可重获旧根。
 8. **源 FD 固定**：准备后到安装前 rename/替换 grant 名字，证明使用固定对象或明确失败；替换不能获得新增授权。Landlock 和 namespace 必须基于同一源 FD。scratch/private tmp 替换不能改变授权与清理目标。
 9. **设备与特权**：精确 `/dev/null` 正常；普通文件冒充 null、错误 rdev、symlink 拒绝；普通目录内设备不得因目录授权绕过 NODEV。关闭 Landlock 时 mknod/mknodat 的字符/块设备请求仍拒绝；合法 FIFO 保持可用。PTY 使用的 `/dev/tty` 按实际策略与终端租约测试。

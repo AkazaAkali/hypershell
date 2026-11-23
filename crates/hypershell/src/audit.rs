@@ -12,12 +12,8 @@ use std::{
 
 use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
-    capabilities::{
-        assess, AuditEvent as CapabilityEvent, CapabilityAssessment, ProbeIssue, ProbeReport,
-        Readiness, ResidualRisk,
-    },
-    enforcement::KernelEnforcementReport,
-    execution::{JobResult, TerminationReason},
+    backend::{BackendProbe, PreparationReport},
+    execution::{JobId, JobResult, TerminationReason},
     policy::PolicySnapshot,
 };
 
@@ -176,78 +172,27 @@ impl Audit {
         &mut self,
         scope: &str,
         snapshot: &PolicySnapshot,
-        probe: &ProbeReport,
-        report: Option<&KernelEnforcementReport>,
+        probe: &BackendProbe,
+        prepared: Option<(&PreparationReport, &str, JobId)>,
         error: Option<&str>,
-        job_id: Option<hypershell_core::execution::JobId>,
     ) -> io::Result<()> {
-        let context = || {
-            let context = Context::policy(scope, snapshot);
-            job_id.map_or(context, |id| context.with_job(id, None))
-        };
-        self.record(context(), AuditEvent::ProbeResult { probe })?;
-        let mut assessment = report.map_or_else(
-            || assess(probe, snapshot.requirements()),
-            |report| report.assessment.clone(),
-        );
-        if let Some(error) = error {
-            assessment.status = Readiness::FailClosed;
-            assessment.blockers.push(ProbeIssue {
-                stage: "execution_prepare".into(),
-                error: error.into(),
-            });
-            assessment.degradations.clear();
-            assessment.audit_events.clear();
-            assessment
-                .residual_risks
-                .retain(|risk| *risk != ResidualRisk::NoCgroupResourceLimits);
+        let mut context = Context::policy(scope, snapshot);
+        if let Some((_, hash, id)) = prepared {
+            context = context.with_policy_hash(hash).with_job(id, None);
         }
+        self.record(context, AuditEvent::ProbeResult { probe })?;
         self.record(
-            context(),
+            context,
             AuditEvent::PolicyApplied {
-                assessment: &assessment,
+                preparation: prepared.map(|(report, _, _)| report),
                 limits: snapshot.limits(),
                 policy_compiled: true,
-                execution_policy_compiled: report.is_some(),
+                execution_policy_compiled: prepared.is_some(),
                 enforcement_installed: false,
                 workload_executed: false,
                 error,
             },
-        )?;
-        if error.is_none() && report.is_some() {
-            self.assessment(context(), &assessment)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn assessment(
-        &mut self,
-        context: Context<'_>,
-        assessment: &CapabilityAssessment,
-    ) -> io::Result<()> {
-        for event in &assessment.audit_events {
-            match event {
-                CapabilityEvent::DegradeUsed {
-                    degradation,
-                    reason,
-                } => self.record(
-                    context,
-                    AuditEvent::DegradeUsed {
-                        degradation: *degradation,
-                        reason,
-                    },
-                )?,
-            }
-        }
-        if !assessment.residual_risks.is_empty() {
-            self.record(
-                context,
-                AuditEvent::ResidualRisks {
-                    risks: &assessment.residual_risks,
-                },
-            )?;
-        }
-        Ok(())
+        )
     }
 
     pub(crate) fn exited(
@@ -255,7 +200,11 @@ impl Audit {
         snapshot: &PolicySnapshot,
         result: &JobResult,
     ) -> io::Result<()> {
-        let context = || Context::policy("run", snapshot).with_job(result.id, result.pid);
+        let context = || {
+            Context::policy("run", snapshot)
+                .with_policy_hash(&result.profile_hash)
+                .with_job(result.id, result.pid)
+        };
         for (resource, hit, limit, observed) in [
             (
                 Resource::Timeout,
@@ -268,25 +217,6 @@ impl Audit {
                 matches!(result.reason, TerminationReason::OutputLimit),
                 Some(result.max_output_bytes),
                 Some((result.stdout.len() + result.stderr.len()) as u64),
-            ),
-            (
-                Resource::Memory,
-                matches!(result.reason, TerminationReason::Oom)
-                    || result
-                        .cgroup_stats
-                        .is_some_and(|events| events.memory_oom > 0 || events.memory_oom_kill > 0),
-                snapshot.limits().max_memory(),
-                result
-                    .cgroup_stats
-                    .map(|events| events.memory_oom.max(events.memory_oom_kill)),
-            ),
-            (
-                Resource::Pids,
-                result
-                    .cgroup_stats
-                    .is_some_and(|events| events.pids_max > 0),
-                snapshot.limits().max_processes(),
-                result.cgroup_stats.map(|events| events.pids_max),
             ),
         ] {
             if hit {

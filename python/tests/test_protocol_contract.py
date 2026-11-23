@@ -8,8 +8,8 @@ import pytest
 
 from hypershell._platform import TARGET
 from hypershell.client import PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_WAIT_MS, REQUIRED_FEATURES
-from hypershell.result import STATES, REASONS, MAX_OUTPUT_BYTES, Result
-from test_sandbox_unit import wire_result
+from hypershell.result import STATES, REASONS, MAX_OUTPUT_BYTES
+from test_sandbox_unit import result_from_wire, wire_result
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,7 +39,7 @@ def test_sdk_constants_and_enum_sets_match_rust(contract):
     assert REQUIRED_FEATURES <= set(contract["features"])
     for scope in contract["cleanup_scopes"]:
         reaped = scope == "process_tree"
-        parsed = Result.from_wire("1", wire_result(reaped=reaped,
+        parsed = result_from_wire("1", wire_result(reaped=reaped,
             state_history=["exited"] + (["reaped"] if reaped else []),
             cleanup={"scope":scope,"completed":True}))
         assert parsed.cleanup_completed

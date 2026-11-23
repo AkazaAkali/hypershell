@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_JOB_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Base64-decoded `job.run.stdin` bytes are capped here so a payload file stays
@@ -99,10 +99,7 @@ macro_rules! messages {
             pub fn features() -> Vec<&'static str> {
                 // exec identifies the execution capability, not a request method.
                 std::iter::once("exec")
-                    .chain(cfg!(target_os = "linux").then_some("zygote"))
-                    .chain(Self::METHODS.iter().filter_map(|&(name, advertised)| {
-                        (advertised && (cfg!(target_os = "linux") || !name.starts_with("pool."))).then_some(name)
-                    }))
+                    .chain(Self::METHODS.iter().filter_map(|&(name, advertised)| advertised.then_some(name)))
                     .collect()
             }
         }
@@ -119,13 +116,14 @@ messages! {
         #[serde(default)]
         workspace: Option<PathBuf>,
         #[serde(default)]
-        job_scratch: Option<PathBuf>,
-        #[serde(default)]
-        project: Option<String>,
+        agent_state: Option<PathBuf>,
     },
-    PolicyForget("policy.forget", true) { generation: u64 },
+    PolicyForget("policy.forget", true) { instance_id: String, generation: u64 },
     JobRun("job.run", true) {
+        instance_id: String,
         generation: u64,
+        #[serde(default)]
+        restrictions: crate::policy::JobRestrictions,
         #[serde(default)]
         argv: Vec<String>,
         #[serde(default)]
@@ -158,13 +156,13 @@ messages! {
     JobInspect("job.inspect", true) { job_id: String },
     JobList("job.list", true) {},
     JobForget("job.forget", true) { job_id: String },
-    PoolEnsure("pool.ensure", true) {
+    PoolEnsure("pool.ensure", false) {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
         workers: Option<u32>,
     },
-    PoolDrop("pool.drop", true) {
+    PoolDrop("pool.drop", false) {
         #[serde(default)]
         profile: Option<String>,
     },
@@ -204,7 +202,7 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{CompileContext, PolicyCompiler};
+    use crate::policy::PolicyDeclaration;
     use serde_json::json;
     use std::io::Cursor;
 
@@ -447,11 +445,11 @@ mod tests {
         vec![
             json!({"type":"hello","proto":PROTOCOL_VERSION}),
             json!({"type":"policy.register"}),
-            json!({"type":"policy.forget","generation":2}),
-            json!({"type":"job.run","generation":2,"argv":["/bin/echo","ok"]}),
-            json!({"type":"job.run","generation":2,"code":"print(1)","pool":"python-code"}),
-            json!({"type":"job.run","generation":2,"path":"/usr/share/example.py"}),
-            json!({"type":"job.run","generation":2,"call":"json:dumps","args":{"obj":[1,true,null]}}),
+            json!({"type":"policy.forget","instance_id":"instance","generation":2}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"]}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"code":"print(1)","pool":"python-code"}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"path":"/usr/share/example.py"}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"call":"json:dumps","args":{"obj":[1,true,null]}}),
             json!({"type":"job.wait","job_id":"opaque"}),
             json!({"type":"job.kill","job_id":"opaque"}),
             json!({"type":"job.inspect","job_id":"opaque"}),
@@ -474,7 +472,7 @@ mod tests {
             assert_eq!(output["id"], 9);
         }
         let request: Request = serde_json::from_value(json!({
-            "id":1,"type":"job.run","generation":3,"argv":["/bin/true"],
+            "id":1,"type":"job.run","instance_id":"instance","generation":3,"argv":["/bin/true"],
             "env":{"LANG":"C"},"cwd":"/tmp","timeout_ms":4,"max_output_bytes":5,"stdin":"aGk="
         }))
         .unwrap();
@@ -552,24 +550,27 @@ mod tests {
     }
 
     #[test]
-    fn compiled_snapshot_reports_explicit_pending_enforcement() {
-        let mut compiler = PolicyCompiler::new(None);
-        let context = CompileContext {
-            workspace: "/tmp".into(),
-            job_scratch: "/tmp/hypershell-protocol-test".into(),
-            home: "/tmp".into(),
-            uid: 1000,
+    fn policy_registration_requires_a_declaration_instead_of_a_snapshot() {
+        let source = include_str!("../../../profiles/python-code.toml");
+        let request: Request = serde_json::from_value(json!({
+            "id": 1, "type": "policy.register", "source": source, "agent_state": "/tmp",
+        }))
+        .unwrap();
+        let Message::PolicyRegister {
+            source: Some(text),
+            agent_state,
+            ..
+        } = request.message
+        else {
+            panic!("unexpected message");
         };
-        let snapshot = compiler
-            .compile_source("test", "schema=1\nname='test'\n", &context, None)
-            .unwrap();
-        let json = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(json["generation"], 1);
-        assert_eq!(json["profile_hash"], snapshot.profile_hash());
-        assert_eq!(json["enforcement"], "pending");
+        assert_eq!(agent_state.as_deref(), Some(std::path::Path::new("/tmp")));
         assert_eq!(
-            json["workspace_root"],
-            std::fs::canonicalize("/tmp").unwrap().to_str().unwrap()
+            PolicyDeclaration::parse(&text)
+                .unwrap()
+                .document_hash()
+                .len(),
+            64
         );
     }
 }

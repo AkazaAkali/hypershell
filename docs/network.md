@@ -16,6 +16,6 @@ UnixDeny 对 host/none 两种网络模式都采用上述 socketpair 域与类型
 
 低层 Launcher 若保留继承 stdio，UnixDeny 在 fork 前用 fstat/SO_DOMAIN 拒绝 AF_UNIX socket stdio；Runtime 或显式捕获使用 null/pipes，交互使用私有 PTY，可正常执行。Host 的 TCP stdio 仍可作为显式网络能力使用，真实回归同时验证了允许与拒绝路径。调用方须保持 stdio FD 稳定，不得在准备/创建期间并发替换。
 
-编译器向所有自定义/内置/继承策略强制加入 `/var/run/docker.sock`、`/run/docker.sock`、`/run/user/{uid}/bus`。canonical、去重与 deny 并集在 normalize/hash 前完成，项目 overlay 不能撤销；准确覆盖的 allow 根会移除，宽授权内部的不可表达 deny 洞明确拒绝。该路径集合不声称单独隔离 Unix connect。
+Policy v1 按授权路径控制文件系统暴露。若策略不应暴露某个 socket 文件，需从授权范围排除其路径，或拒绝覆盖它的目录。目录拒绝约束该路径下的文件系统访问。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
 依据：[Linux seccomp BPF](https://docs.kernel.org/userspace-api/seccomp_filter.html)、[Landlock ABI 能力边界](https://docs.kernel.org/userspace-api/landlock.html)、[Unix socket 语义](https://man7.org/linux/man-pages/man7/unix.7.html)。

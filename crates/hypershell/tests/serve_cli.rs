@@ -18,34 +18,47 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hypershell_core::capabilities::{self, ProbeReport};
 use serde_json::{json, Value};
 
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+const PROFILE: &str = include_str!("../../../profiles/python-code.toml");
 
-fn kernel() -> Option<&'static ProbeReport> {
-    static PROBE: OnceLock<Option<ProbeReport>> = OnceLock::new();
-    PROBE
-        .get_or_init(|| {
-            let probe = capabilities::probe().expect("probe server test kernel");
-            assert!(
-                std::env::var_os("HYPERSHELL_REQUIRE_SERVE_CGROUP").is_none()
-                    || (probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable),
-                "required server test lacks mandatory isolation or actual cgroup delegation: {probe:?}"
-            );
-            if probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok {
-                Some(probe)
-            } else {
-                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={probe:?}");
-                None
-            }
-        })
-        .as_ref()
+fn probe() -> &'static Value {
+    static PROBE: OnceLock<Value> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let fixture = Fixture::new();
+        let mut server = Server::stdio(&fixture);
+        let response = server.client().hello();
+        expect_type(&response, "hello_ok");
+        server.client.take();
+        assert_eq!(server.wait().code(), Some(0));
+        response["probe"]
+            .get("details")
+            .unwrap_or(&response["probe"])
+            .clone()
+    })
+}
+
+fn execution_available() -> bool {
+    let probe = probe();
+    let available = unsafe { libc::geteuid() } != 0
+        && ["namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable"]
+            .iter()
+            .all(|key| probe[*key] == true);
+    if !available {
+        assert!(
+            std::env::var_os("HYPERSHELL_REQUIRE_SERVE_CGROUP").is_none(),
+            "ordinary-user SDK/CLI test prerequisite unavailable: {probe}"
+        );
+        eprintln!(
+            "SKIP reason=requires ordinary-user isolation and delegated cgroup; report={probe}"
+        );
+    }
+    available
 }
 
 struct Fixture {
     root: PathBuf,
-    profile: PathBuf,
 }
 
 impl Fixture {
@@ -60,38 +73,7 @@ impl Fixture {
         for name in ["home", "config", "automatic"] {
             fs::create_dir(root.join(name)).unwrap();
         }
-        let profile = root.join("serve.toml");
-        let source = r#"schema = 1
-name = "serve-test"
-abi_required = 3
-supervisor_required = false
-[fs]
-backend = "scratch"
-tmp = "private"
-readonly = ["/usr/bin", "/usr/lib64", "/etc/ld.so.cache"]
-writable = ["{job_scratch}", "/dev/null"]
-[net]
-mode = "none"
-[unix]
-mode = "deny"
-[limits]
-timeout = 5000
-max_output_bytes = 1048576
-[process]
-clean_env = true
-no_new_privs = true
-interactive = false
-[degrade]
-allow = ["no_cgroup"]
-"#;
-        // Only this explicit test fixture selects native system libraries.
-        let source = if cfg!(target_arch = "aarch64") {
-            source.replace("\"/usr/lib64\"", "\"/usr/lib\"")
-        } else {
-            source.into()
-        };
-        fs::write(&profile, source).unwrap();
-        Self { root, profile }
+        Self { root }
     }
 
     fn command(&self) -> Command {
@@ -110,7 +92,7 @@ allow = ["no_cgroup"]
             0,
             "server left automatically allocated scratch behind"
         );
-        if let Some(path) = kernel().and_then(|probe| probe.cgroup_delegated_path.as_ref()) {
+        if let Some(path) = probe()["cgroup_delegated_path"].as_str() {
             let prefix = format!("hypershell.{server_pid}.");
             assert!(
                 !fs::read_dir(path).unwrap().any(|entry| entry
@@ -208,7 +190,7 @@ impl Client {
     }
 
     fn hello(&mut self) -> Value {
-        self.request(json!({"type":"hello", "proto":2}))
+        self.request(json!({"type":"hello", "proto":3}))
     }
 }
 
@@ -295,35 +277,77 @@ fn expect_error(response: &Value, expected: &str) {
     assert_eq!(response["code"], expected, "{response}");
 }
 
-fn register(client: &mut Client, fixture: &Fixture, scratch: &str) -> u64 {
-    let response = client.request(json!({"type":"policy.register",
-        "source":fs::read_to_string(&fixture.profile).unwrap(),
-        "workspace":fixture.root, "job_scratch":fixture.root.join(scratch)}));
-    expect_type(&response, "policy_ok");
-    let generation = response["generation"].as_u64().unwrap();
-    assert_eq!(response["snapshot"]["generation"], generation);
-    assert_eq!(
-        response["snapshot"]["profile_hash"],
-        response["profile_hash"]
-    );
-    generation
+#[derive(Clone)]
+struct Registration {
+    instance_id: String,
+    generation: u64,
+    document_hash: String,
 }
 
-fn run(client: &mut Client, generation: u64, script: &str) -> String {
-    let response = client.request(json!({"type":"job.run", "generation":generation,
-        "argv":["/bin/sh", "-c", script]}));
+impl Registration {
+    fn from_reply(response: &Value) -> Self {
+        expect_type(response, "policy_ok");
+        assert!(response["policy_hash"].is_null());
+        let document_hash = response["document_hash"].as_str().unwrap().to_owned();
+        assert_eq!(document_hash.len(), 64);
+        let instance_id = response["instance_id"].as_str().unwrap().to_owned();
+        assert!(!instance_id.is_empty());
+        Self {
+            instance_id,
+            generation: response["generation"].as_u64().unwrap(),
+            document_hash,
+        }
+    }
+
+    fn validate_association(&self, response: &Value) {
+        assert_eq!(response["instance_id"], self.instance_id);
+        assert_eq!(response["generation"], self.generation);
+        assert_eq!(response["document_hash"], self.document_hash);
+    }
+
+    fn forget(&self, client: &mut Client) -> Value {
+        client.request(
+            json!({"type":"policy.forget", "instance_id":self.instance_id,
+            "generation":self.generation}),
+        )
+    }
+}
+
+fn register(client: &mut Client, fixture: &Fixture) -> Registration {
+    Registration::from_reply(&client.request(json!({"type":"policy.register",
+        "profile":"python-code", "workspace":fixture.root})))
+}
+
+struct Started {
+    id: String,
+    policy_hash: String,
+}
+
+fn run(client: &mut Client, policy: &Registration, script: &str) -> Started {
+    let response = client.request(json!({"type":"job.run", "instance_id":policy.instance_id,
+        "generation":policy.generation, "argv":["/bin/sh", "-c", script]}));
     expect_type(&response, "job.started");
-    response["job_id"].as_str().unwrap().to_owned()
+    policy.validate_association(&response);
+    let policy_hash = response["policy_hash"].as_str().unwrap().to_owned();
+    assert_eq!(policy_hash.len(), 64);
+    Started {
+        id: response["job_id"].as_str().unwrap().to_owned(),
+        policy_hash,
+    }
 }
 
-fn done(client: &mut Client, job_id: &str) -> Value {
+fn done(client: &mut Client, policy: &Registration, job: &Started) -> Value {
     let deadline = Instant::now() + Duration::from_secs(7);
     loop {
         let response =
-            client.request(json!({"type":"job.wait", "job_id":job_id, "timeout_ms":1000}));
+            client.request(json!({"type":"job.wait", "job_id":job.id, "timeout_ms":1000}));
         if response["type"] == "job.done" {
-            assert_eq!(response["job_id"], job_id);
+            assert_eq!(response["job_id"], job.id);
+            policy.validate_association(&response);
+            assert_eq!(response["policy_hash"], job.policy_hash);
             assert_eq!(response["result"]["reaped"], true);
+            assert_eq!(response["result"]["cleanup"]["completed"], true);
+            assert_eq!(response["result"]["profile_hash"], job.policy_hash);
             return response["result"].clone();
         }
         expect_type(&response, "job.pending");
@@ -331,15 +355,9 @@ fn done(client: &mut Client, job_id: &str) -> Value {
     }
 }
 
-fn ready(path: &Path) -> Vec<u32> {
+fn wait_for_marker(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(text) = fs::read_to_string(path.join("ready")) {
-            let pids: Vec<u32> = text.lines().filter_map(|line| line.parse().ok()).collect();
-            if pids.len() == 2 {
-                return pids;
-            }
-        }
+    while !path.exists() {
         assert!(
             Instant::now() < deadline,
             "payload did not become ready: {}",
@@ -349,20 +367,31 @@ fn ready(path: &Path) -> Vec<u32> {
     }
 }
 
-const LONG_JOB: &str = "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait";
+fn job_tree_pids(client: &mut Client, job: &Started) -> Vec<u32> {
+    fn descendants(root: u32, pids: &mut Vec<u32>) {
+        pids.push(root);
+        if let Ok(children) = fs::read_to_string(format!("/proc/{root}/task/{root}/children")) {
+            for child in children.split_whitespace() {
+                descendants(child.parse().unwrap(), pids);
+            }
+        }
+    }
+    let info = client.request(json!({"type":"job.inspect", "job_id":job.id}));
+    expect_type(&info, "job.info");
+    let mut pids = Vec::new();
+    descendants(info["pid"].as_u64().unwrap() as u32, &mut pids);
+    pids
+}
 
-fn reaped(pids: &[u32], scratch: &Path) {
+const LONG_JOB: &str = "trap '' INT TERM; /bin/sleep 30 & : > ready; wait";
+
+fn assert_reaped(pids: &[u32]) {
     for pid in pids {
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "payload PID {pid} was not reaped"
         );
     }
-    assert!(
-        !scratch.exists(),
-        "scratch {} was not removed",
-        scratch.display()
-    );
 }
 
 #[test]
@@ -399,7 +428,7 @@ fn stdio_hello_reports_the_frozen_version_and_clean_eof_exits() {
     let mut server = Server::stdio(&fixture);
     let response = server.client().hello();
     expect_type(&response, "hello_ok");
-    assert_eq!(response["proto"], 2);
+    assert_eq!(response["proto"], 3);
     assert!(response["version"].as_str().is_some());
     assert!(response["features"].is_array());
     assert!(response["probe"].is_object());
@@ -410,76 +439,76 @@ fn stdio_hello_reports_the_frozen_version_and_clean_eof_exits() {
 
 #[test]
 fn stdio_register_run_wait_preserves_binary_streams_and_exit_reason() {
-    let Some(_) = kernel() else { return };
+    if !execution_available() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let generation = register(server.client(), &fixture, "binary-job");
-    let id = run(
+    let policy = register(server.client(), &fixture);
+    let job = run(
         server.client(),
-        generation,
+        &policy,
         "printf '\\377\\000\\200\\177'; printf '\\000\\376\\201\\001' >&2; exit 7",
     );
-    let result = done(server.client(), &id);
-    assert_eq!(result["stdout"], json!("/wCAfw=="));
-    assert_eq!(result["stderr"], json!("AP6BAQ=="));
+    let result = done(server.client(), &policy, &job);
+    assert_eq!(result["stdout"], "/wCAfw==");
+    assert_eq!(result["stderr"], "AP6BAQ==");
     assert_eq!(result["exit_code"], 7);
     assert_eq!(result["reason"], json!({"kind":"exited", "code":7}));
-    assert_eq!(result["generation"], generation);
-    assert!(!fixture.root.join("binary-job").exists());
+    assert_eq!(result["generation"], policy.generation);
     server.client.take();
     assert_eq!(server.wait().code(), Some(0));
     fixture.clean(server.child.id());
     assert!(
-        !server.diagnostics().contains("\\u{fffd}"),
+        !server.diagnostics().contains('\u{fffd}'),
         "binary child stderr must stay in its frame"
     );
 }
 
 #[test]
-fn builtin_default_profile_runs_with_delegation_and_fails_closed_without_it() {
-    let Some(probe) = kernel() else { return };
+fn builtin_default_profile_requires_real_execution_support() {
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let scratch = fixture.root.join("builtin-job");
-    let registered = server
+    let policy = Registration::from_reply(&server.client().request(json!({
+        "type":"policy.register", "profile":"default", "workspace":fixture.root,
+    })));
+    let response = server
         .client()
-        .request(json!({"type":"policy.register", "profile":"default",
-        "workspace":fixture.root, "job_scratch":scratch}));
-    expect_type(&registered, "policy_ok");
-    assert_eq!(registered["snapshot"]["profile_name"], "default");
-    assert_eq!(
-        registered["snapshot"]["requirements"]["degrade_allow"],
-        json!([])
-    );
-    let response = server.client().request(json!({"type":"job.run",
-        "generation":registered["generation"], "argv":["/bin/echo", "ok"]}));
-    if probe.cgroup_writable {
+        .request(json!({"type":"job.run", "instance_id":policy.instance_id,
+        "generation":policy.generation, "argv":["/bin/echo", "ok"]}));
+    if execution_available() {
         expect_type(&response, "job.started");
-        let result = done(server.client(), response["job_id"].as_str().unwrap());
+        let job = Started {
+            id: response["job_id"].as_str().unwrap().to_owned(),
+            policy_hash: response["policy_hash"].as_str().unwrap().to_owned(),
+        };
+        let result = done(server.client(), &policy, &job);
         assert_eq!(result["exit_code"], 0);
-        assert_eq!(result["stdout"], json!("b2sK"));
-        assert_eq!(result["stderr"], json!(""));
+        assert_eq!(result["stdout"], "b2sK");
+        assert_eq!(result["stderr"], "");
     } else {
-        expect_error(&response, "execution_failed");
+        expect_error(&response, "policy_unsupported");
         assert_eq!(response["exit_code"], 126);
-        assert!(response["message"].as_str().unwrap().contains("cgroup"));
-        let listed = server.client().request(json!({"type":"job.list"}));
-        assert_eq!(listed["jobs"], json!([]));
+        assert_eq!(response["document_hash"], policy.document_hash);
+        assert!(response["policy_hash"].is_null());
+        assert_eq!(
+            server.client().request(json!({"type":"job.list"}))["jobs"],
+            json!([])
+        );
     }
-    assert!(!scratch.exists());
     server.client.take();
     assert_eq!(server.wait().code(), Some(0));
     fixture.clean(server.child.id());
 }
 
 #[test]
-fn handshake_versions_and_pool_lifecycle_are_explicit() {
+fn handshake_versions_and_deferred_pool_are_explicit() {
     let fixture = Fixture::new();
     for (request, expected) in [
         (json!({"type":"job.list"}), "hello_required"),
-        (json!({"type":"hello", "proto":1}), "unsupported_version"),
+        (json!({"type":"hello", "proto":2}), "unsupported_version"),
     ] {
         let mut server = Server::stdio(&fixture);
         expect_error(&server.client().request(request), expected);
@@ -489,36 +518,20 @@ fn handshake_versions_and_pool_lifecycle_are_explicit() {
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
     expect_error(&server.client().hello(), "unexpected_hello");
-    for workers in [0, 33] {
-        expect_error(
-            &server
-                .client()
-                .request(json!({"type":"pool.ensure", "workers":workers})),
-            "invalid_request",
-        );
+    for request in [
+        json!({"type":"pool.ensure", "workers":1}),
+        json!({"type":"pool.drop"}),
+    ] {
+        expect_error(&server.client().request(request), "policy_unsupported");
     }
+    let policy = register(server.client(), &fixture);
     expect_error(
         &server
             .client()
-            .request(json!({"type":"pool.ensure", "profile":"missing-profile"})),
-        "policy_rejected",
-    );
-    let ready = server
-        .client()
-        .request(json!({"type":"pool.ensure", "workers":1}));
-    expect_type(&ready, "pool.ready");
-    assert_eq!(ready["profile"], "python-code");
-    assert_eq!(ready["workers"], 1);
-    assert_eq!(ready["spare_pids"].as_array().unwrap().len(), 1);
-    assert!(ready["template_pid"].as_u64().unwrap() > 1);
-    let repeated = server
-        .client()
-        .request(json!({"type":"pool.ensure", "workers":1}));
-    assert_eq!(repeated["template_pid"], ready["template_pid"]);
-    assert_eq!(repeated["spare_pids"], ready["spare_pids"]);
-    expect_type(
-        &server.client().request(json!({"type":"pool.drop"})),
-        "pool.dropped",
+            .request(json!({"type":"job.run", "instance_id":policy.instance_id,
+            "generation":policy.generation, "code":"print('payload must not run')",
+            "pool":"python-code"})),
+        "policy_unsupported",
     );
     expect_error(
         &server.client().request(json!({"type":"unknown.method"})),
@@ -550,165 +563,188 @@ fn truncated_oversized_empty_and_invalid_json_frames_are_bounded_errors() {
 }
 
 #[test]
-fn register_and_run_reject_ambiguous_policy_unknown_generation_and_broadening() {
+fn register_and_run_reject_invalid_declarations_unknown_instances_and_job_fields() {
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
     for request in [
-        json!({"type":"policy.register", "profile":"default", "source":"schema=1"}),
-        json!({"type":"policy.register", "snapshot":{"schema":1,"generation":999}}),
+        json!({"type":"policy.register", "profile":"default", "source":"version=1"}),
+        json!({"type":"policy.register", "snapshot":{"version":1,"generation":999}}),
         json!({"type":"job.run", "generation":999, "argv":["/bin/true"]}),
         json!({"type":"job.wait", "job_id":"not-issued", "timeout_ms":1001}),
     ] {
         expect_type(&server.client().request(request), "error");
     }
-    let response = server.client().request(json!({"type":"policy.register",
-        "source":fs::read_to_string(&fixture.profile).unwrap(),
-        "workspace":fixture.root, "job_scratch":fixture.root.join("rejected"),
-        "project":"schema=1\n[net]\nmode='host'\n"}));
-    expect_type(&response, "error");
-    assert!(!fixture.root.join("rejected").exists());
-    let response = server.client().request(json!({"type":"job.list"}));
-    expect_type(&response, "job.list");
-    assert_eq!(response["jobs"], json!([]));
+    let invalid = server
+        .client()
+        .request(json!({"type":"policy.register", "source":"version=1"}));
+    expect_error(&invalid, "policy_invalid");
+    assert!(invalid["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| issue["path"] == "identity"));
+    let declared = Registration::from_reply(&server.client().request(json!({
+        "type":"policy.register", "source":PROFILE, "workspace":fixture.root,
+    })));
+    for (request, expected) in [
+        (
+            json!({"type":"job.run", "instance_id":"old-service", "generation":declared.generation,
+            "argv":["/bin/true"]}),
+            "unknown_policy",
+        ),
+        (
+            json!({"type":"job.run", "instance_id":declared.instance_id, "generation":declared.generation,
+            "argv":["/bin/true"], "restrictions":{"capability_add":["CAP_CHOWN"]}}),
+            "invalid_request",
+        ),
+    ] {
+        expect_error(&server.client().request(request), expected);
+    }
+    assert_eq!(
+        server.client().request(json!({"type":"job.list"}))["jobs"],
+        json!([])
+    );
 }
 
 #[test]
 fn wait_poll_kill_and_forget_observe_terminal_cleanup() {
-    let Some(_) = kernel() else { return };
+    if !execution_available() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let generation = register(server.client(), &fixture, "killed-job");
-    let id = run(server.client(), generation, LONG_JOB);
-    let pids = ready(&fixture.root.join("killed-job"));
+    let policy = register(server.client(), &fixture);
+    let job = run(server.client(), &policy, LONG_JOB);
+    wait_for_marker(&fixture.root.join("ready"));
+    let pids = job_tree_pids(server.client(), &job);
     expect_type(
         &server
             .client()
-            .request(json!({"type":"job.wait", "job_id":id, "timeout_ms":0})),
+            .request(json!({"type":"job.wait", "job_id":job.id, "timeout_ms":0})),
         "job.pending",
     );
-    expect_type(
+    expect_error(&policy.forget(server.client()), "policy_in_use");
+    expect_error(
         &server
             .client()
-            .request(json!({"type":"policy.forget", "generation":generation})),
-        "error",
+            .request(json!({"type":"job.forget", "job_id":job.id})),
+        "job_not_reaped",
     );
     expect_type(
         &server
             .client()
-            .request(json!({"type":"job.forget", "job_id":id})),
-        "error",
-    );
-    expect_type(
-        &server
-            .client()
-            .request(json!({"type":"job.kill", "job_id":id})),
+            .request(json!({"type":"job.kill", "job_id":job.id})),
         "job.killed",
     );
-    let result = done(server.client(), &id);
-    assert_eq!(result["reason"]["kind"], "killed", "{result}");
+    let result = done(server.client(), &policy, &job);
+    assert_eq!(result["reason"]["kind"], "killed");
     assert_eq!(result["exit_code"], 137);
-    reaped(&pids, &fixture.root.join("killed-job"));
+    assert_reaped(&pids);
     expect_type(
         &server
             .client()
-            .request(json!({"type":"job.forget", "job_id":id})),
+            .request(json!({"type":"job.forget", "job_id":job.id})),
         "job.forgotten",
     );
-    expect_type(
+    let forgotten = policy.forget(server.client());
+    expect_type(&forgotten, "policy.forgotten");
+    assert_eq!(forgotten["instance_id"], policy.instance_id);
+    assert_eq!(forgotten["generation"], policy.generation);
+    expect_error(
         &server
             .client()
-            .request(json!({"type":"policy.forget", "generation":generation})),
-        "policy.forgotten",
+            .request(json!({"type":"job.inspect", "job_id":job.id})),
+        "unknown_job",
     );
-    expect_type(
-        &server
-            .client()
-            .request(json!({"type":"job.inspect", "job_id":id})),
-        "error",
-    );
+    server.client.take();
+    assert_eq!(server.wait().code(), Some(0));
+    fixture.clean(server.child.id());
 }
 
 #[test]
 fn stdio_disconnect_cancels_and_reaps_the_owned_process_tree() {
-    let Some(_) = kernel() else { return };
+    if !execution_available() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let generation = register(server.client(), &fixture, "disconnect-job");
-    run(server.client(), generation, LONG_JOB);
-    let pids = ready(&fixture.root.join("disconnect-job"));
+    let policy = register(server.client(), &fixture);
+    let job = run(server.client(), &policy, LONG_JOB);
+    wait_for_marker(&fixture.root.join("ready"));
+    let pids = job_tree_pids(server.client(), &job);
     server.client.take();
     assert_eq!(server.wait().code(), Some(0), "{}", server.diagnostics());
-    reaped(&pids, &fixture.root.join("disconnect-job"));
+    assert_reaped(&pids);
     fixture.clean(server.child.id());
 }
 
 #[test]
 fn stdio_sigterm_reclaims_running_and_queued_jobs_during_wait() {
-    let Some(_) = kernel() else { return };
+    if !execution_available() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let generation = register(server.client(), &fixture, "shutdown-job");
-    let id = run(server.client(), generation, LONG_JOB);
-    let pids = ready(&fixture.root.join("shutdown-job"));
-    // Reusing one scratch-owning generation concurrently must fail rather
-    // than adopting the running job's directory or deleting its contents.
-    let duplicate = server
-        .client()
-        .request(json!({"type":"job.run", "generation":generation,
-        "argv":["/bin/echo", "must-not-execute"]}));
-    expect_type(&duplicate, "error");
-    assert_eq!(duplicate["exit_code"], 126);
-    assert!(fixture.root.join("shutdown-job/ready").exists());
-    let other_generation = register(server.client(), &fixture, "shutdown-other");
-    let queued_id = run(server.client(), other_generation, LONG_JOB);
-    // The MVP launcher executes jobs serially. Its queued plan already owns
-    // scratch and must be discarded during shutdown before entering exec.
-    assert!(fixture.root.join("shutdown-other/tmp").is_dir());
-    assert!(!fixture.root.join("shutdown-other/ready").exists());
-    let queued = server
-        .client()
-        .request(json!({"type":"job.inspect", "job_id":queued_id}));
-    expect_type(&queued, "job.info");
-    assert_eq!(queued["state"], "prepared");
+    let policy = register(server.client(), &fixture);
+    let first = run(server.client(), &policy, LONG_JOB);
+    wait_for_marker(&fixture.root.join("ready"));
+    let pids = job_tree_pids(server.client(), &first);
+    let second = run(
+        server.client(),
+        &policy,
+        &LONG_JOB.replace("ready", "ready-second"),
+    );
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.policy_hash, second.policy_hash);
+    expect_type(
+        &server
+            .client()
+            .request(json!({"type":"job.inspect", "job_id":second.id})),
+        "job.info",
+    );
     server
         .client()
-        .send(json!({"type":"job.wait", "job_id":id, "timeout_ms":1000}));
+        .send(json!({"type":"job.wait", "job_id":first.id, "timeout_ms":1000}));
     assert_eq!(
         server.signal(libc::SIGTERM).code(),
         Some(143),
         "{}",
         server.diagnostics()
     );
-    reaped(&pids, &fixture.root.join("shutdown-job"));
-    assert!(!fixture.root.join("shutdown-other").exists());
+    assert_reaped(&pids);
     fixture.clean(server.child.id());
 }
 
 #[test]
 fn sigterm_interrupts_a_full_stdio_response_pipe_after_job_cleanup() {
-    let Some(_) = kernel() else { return };
+    if !execution_available() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut server = Server::stdio(&fixture);
     expect_type(&server.client().hello(), "hello_ok");
-    let generation = register(server.client(), &fixture, "output-job");
-    let id = run(
+    let policy = register(server.client(), &fixture);
+    let job = run(
         server.client(),
-        generation,
+        &policy,
         "exec /usr/bin/python3 -I -c \"import sys; sys.stdout.buffer.write(b'x'*131072)\"",
     );
     server
         .client()
-        .send(json!({"type":"job.wait", "job_id":id, "timeout_ms":1000}));
+        .send(json!({"type":"job.wait", "job_id":job.id, "timeout_ms":1000}));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while fixture.root.join("output-job").exists() {
+    while fs::read_dir(fixture.root.join("automatic"))
+        .unwrap()
+        .count()
+        != 0
+    {
         assert!(Instant::now() < deadline, "output workload did not finish");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Do not consume stdout: a byte-array result exceeds pipe capacity.
     std::thread::sleep(Duration::from_millis(100));
     assert!(server.child.try_wait().unwrap().is_none());
     assert_eq!(

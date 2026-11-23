@@ -1,18 +1,14 @@
 //! One-shot CLI execution through the same Runtime used by other clients.
 //!
-//! Captured jobs replay bounded output after cleanup. Interactive policies use
-//! a private PTY with a live relay and foreground signal forwarding.
+//! Captured jobs replay bounded output after cleanup.
 
 use std::{
     error::Error,
-    ffi::{CString, OsStr, OsString},
-    fmt, fs,
+    ffi::{OsStr, OsString},
+    fmt,
     io::{self, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::fs::MetadataExt,
-    },
-    path::{Path, PathBuf},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
@@ -23,7 +19,7 @@ use std::{
 
 use hypershell_core::{
     audit::{AuditEvent, Context},
-    capabilities::{probe, ProbeReport},
+    backend::BackendProbe,
     execution::{ExecutionBackend, ExecutionError, JobSpec, Runtime, TerminationReason},
 };
 
@@ -89,13 +85,14 @@ impl InterruptibleWriter {
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        if flags & libc::O_ACCMODE == libc::O_RDONLY || flags & libc::O_PATH != 0 {
+        if flags & libc::O_ACCMODE == libc::O_RDONLY || crate::platform::is_path_descriptor(flags) {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         let original = fd_stat(fd)?;
         let kind = original.st_mode & libc::S_IFMT;
-        if matches!(kind, libc::S_IFIFO | libc::S_IFCHR) {
-            let path = CString::new(format!("/proc/self/fd/{fd}")).expect("numeric fd has no NUL");
+        let reopen = crate::platform::stdio_reopen_path(fd)
+            .filter(|_| matches!(kind, libc::S_IFIFO | libc::S_IFCHR));
+        if let Some(path) = reopen {
             // SAFETY: path is NUL-terminated and open needs no creation mode.
             // Following this procfd link is intentional; identity is checked.
             let reopened = unsafe {
@@ -140,7 +137,10 @@ impl InterruptibleWriter {
                 socket: false,
                 replay_after_signal: false,
             })
-        } else if matches!(kind, libc::S_IFSOCK | libc::S_IFREG | libc::S_IFBLK) {
+        } else if matches!(
+            kind,
+            libc::S_IFSOCK | libc::S_IFREG | libc::S_IFBLK | libc::S_IFIFO | libc::S_IFCHR
+        ) {
             Ok(Self {
                 fd,
                 _reopened: None,
@@ -438,15 +438,7 @@ fn run_inner(
     error_output: &mut InterruptibleWriter,
     audit: &mut Audit,
 ) -> io::Result<ExitCode> {
-    let options = profile::Options {
-        workspace: options.workspace.clone(),
-        job_scratch: Some(match &options.job_scratch {
-            Some(path) => path.clone(),
-            None => automatic_scratch()?,
-        }),
-        project: options.project.clone(),
-    };
-    let snapshot = match profile::load(selector, &options) {
+    let snapshot = match profile::prepare(selector, options, true, cwd) {
         Ok(snapshot) => snapshot,
         Err(profile::Error::Io(error)) => return Err(error),
         Err(profile::Error::Rejected(error)) => {
@@ -465,72 +457,15 @@ fn run_inner(
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
-    let observation = probe()?;
+    let (runtime, _, observation) = crate::platform::runtime()?;
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
-    let mut relay = if snapshot.process().interactive() {
-        match crate::pty::Relay::new() {
-            Ok(relay) => Some(relay),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                audit.policy(
-                    "run",
-                    &snapshot,
-                    &observation,
-                    None,
-                    Some(&error.to_string()),
-                    None,
-                )?;
-                writeln!(error_output, "hypershell: {error}")?;
-                return Ok(exit_status(126));
-            }
-            Err(error) => {
-                audit.policy(
-                    "run",
-                    &snapshot,
-                    &observation,
-                    None,
-                    Some(&error.to_string()),
-                    None,
-                )?;
-                return Err(error);
-            }
-        }
-    } else {
-        None
-    };
-    let runtime = match Runtime::new(observation.clone()) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            audit.policy(
-                "run",
-                &snapshot,
-                &observation,
-                None,
-                Some(&error.to_string()),
-                None,
-            )?;
-            return execution_failure(error_output, &error);
-        }
-    };
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
-    job.cwd = cwd.map(Path::to_path_buf);
-    job.terminal = relay.as_ref().map(|relay| relay.terminal.clone());
-    let result = run_job(
-        &runtime,
-        job,
-        output,
-        error_output,
-        relay.as_mut(),
-        audit,
-        &observation,
-    );
-    // Even output/audit failures and cancellation pass through shutdown. A
-    // cleanup failure is infrastructure failure regardless of the payload code.
+    job.timeout = options.timeout_ms.map(Duration::from_millis);
+    job.max_output_bytes = options.max_output_bytes;
+    let result = run_job(&runtime, job, output, error_output, audit, &observation);
     runtime.shutdown().map_err(io::Error::other)?;
-    if let Some(relay) = &mut relay {
-        relay.restore()?;
-    }
     result
 }
 
@@ -539,9 +474,8 @@ fn run_job(
     job: JobSpec,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
-    mut relay: Option<&mut crate::pty::Relay>,
     audit: &mut Audit,
-    observation: &ProbeReport,
+    observation: &BackendProbe,
 ) -> io::Result<ExitCode> {
     let prepared = match runtime.prepare(&job) {
         Ok(prepared) => prepared,
@@ -552,7 +486,6 @@ fn run_job(
                 observation,
                 None,
                 Some(&error.to_string()),
-                None,
             )?;
             return execution_failure(error_output, &error);
         }
@@ -561,22 +494,29 @@ fn run_job(
         "run",
         &job.snapshot,
         observation,
-        Some(prepared.enforcement_report()),
+        Some((
+            prepared.enforcement_report(),
+            prepared.policy_hash(),
+            prepared.id(),
+        )),
         None,
-        Some(prepared.id()),
     ) {
         // Failing the audit sink must prevent exec, while explicit discard
         // keeps failed lease cleanup observable instead of relying on Drop.
         prepared.discard().map_err(io::Error::other)?;
         return Err(error);
     }
+    for warning in job.snapshot.fs().missing_deny_warnings() {
+        if let Err(error) = writeln!(error_output, "hypershell: WARNING: {warning}") {
+            prepared.discard().map_err(io::Error::other)?;
+            return Err(error);
+        }
+    }
     if let Some(status) = interrupt_status() {
         prepared.discard().map_err(io::Error::other)?;
         return Ok(status);
     }
-    if let Some(relay) = &mut relay {
-        relay.activate()?;
-    }
+    let policy_hash = prepared.policy_hash().to_owned();
     let mut forwarding = ForwardingGuard::new();
     let handle = match runtime.execute(prepared) {
         Ok(handle) => handle,
@@ -584,7 +524,6 @@ fn run_job(
     };
     let mut deadline = None;
     let mut cancellation_requested = false;
-    let mut completed = None;
     let mut started = false;
     let result = loop {
         // started_pid is published only after the successful exec handshake.
@@ -592,7 +531,9 @@ fn run_job(
         if !started {
             if let Some(pid) = handle.pid() {
                 audit.enqueue(
-                    Context::policy("run", &job.snapshot).with_job(handle.id(), Some(pid)),
+                    Context::policy("run", &job.snapshot)
+                        .with_policy_hash(&policy_hash)
+                        .with_job(handle.id(), Some(pid)),
                     AuditEvent::SandboxStarted,
                 )?;
                 started = true;
@@ -609,97 +550,51 @@ fn run_job(
             if pending & bit == 0 {
                 continue;
             }
-            if signal == libc::SIGWINCH {
-                if let Some(relay) = &relay {
-                    if !relay.terminal.is_finished() {
-                        relay.resize()?;
-                    }
-                    continue;
-                }
-            }
-            if completed.is_none() {
-                forward_signal(
-                    &handle,
-                    if signal == libc::SIGHUP {
-                        libc::SIGTERM
-                    } else {
-                        signal
-                    },
-                )?;
-            }
-            if signal == libc::SIGTERM || (signal == libc::SIGINT && relay.is_none()) {
+            forward_signal(
+                &handle,
+                if signal == libc::SIGHUP {
+                    libc::SIGTERM
+                } else {
+                    signal
+                },
+            )?;
+            if signal != libc::SIGWINCH {
                 forwarding.exit_signal.get_or_insert(signal);
                 deadline.get_or_insert_with(|| Instant::now() + SIGNAL_GRACE);
-            }
-            if signal == libc::SIGHUP {
-                forwarding.exit_signal.get_or_insert(signal);
-                deadline.get_or_insert_with(|| Instant::now() + SIGNAL_GRACE);
-            }
-            // A signal can also cancel replay after cleanup. An interactive
-            // SIGINT while the job is live only addresses its foreground group.
-            if completed.is_some() && signal != libc::SIGWINCH {
-                forwarding.exit_signal.get_or_insert(signal);
             }
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            && !cancellation_requested
-            && completed.is_none()
-        {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) && !cancellation_requested {
             runtime
                 .terminate(handle.id(), TerminationReason::Killed)
                 .map_err(io::Error::other)?;
             cancellation_requested = true;
         }
-        if let Some(relay) = &mut relay {
-            if relay.pump(output, completed.is_some())? {
-                forwarding.exit_signal.get_or_insert(libc::SIGTERM);
-                if deadline.is_none() {
-                    if completed.is_none() {
-                        forward_signal(&handle, libc::SIGTERM)?;
+        match runtime.wait(&handle, WAIT_SLICE) {
+            Ok(result) => {
+                if !started {
+                    if let Some(pid) = handle.pid() {
+                        audit.enqueue(
+                            Context::policy("run", &job.snapshot)
+                                .with_policy_hash(&policy_hash)
+                                .with_job(handle.id(), Some(pid)),
+                            AuditEvent::SandboxStarted,
+                        )?;
                     }
-                    deadline = Some(Instant::now() + SIGNAL_GRACE);
                 }
-            }
-        }
-        if let Some(result) = completed.take() {
-            if relay.as_ref().is_none_or(|relay| relay.drained())
-                || (forwarding.exit_signal.is_some()
-                    && relay.as_ref().is_some_and(|relay| relay.output_pending()))
-            {
                 break result;
             }
-            completed = Some(result);
-            std::thread::sleep(Duration::from_millis(2));
-        } else {
-            match runtime.wait(
-                &handle,
-                if relay.is_some() {
-                    Duration::from_millis(5)
-                } else {
-                    WAIT_SLICE
-                },
-            ) {
-                Ok(result) => completed = Some(result),
-                Err(ExecutionError::WaitTimeout) => {}
-                Err(error) => return execution_failure(error_output, &error),
-            }
+            Err(ExecutionError::WaitTimeout) => {}
+            Err(error) => return execution_failure(error_output, &error),
         }
     };
-    if let Some(relay) = &mut relay {
-        relay.restore()?;
-    }
     forwarding.finish();
     output.replay_after_signal = true;
     error_output.replay_after_signal = true;
     audit.after_cleanup();
     audit.exited(&job.snapshot, &result)?;
-    let stdout_result = if relay.is_none() {
-        output
-            .write_all(&result.stdout)
-            .and_then(|()| output.flush())
-    } else {
-        Ok(())
-    };
+    let stdout_result = output
+        .write_all(&result.stdout)
+        .and_then(|()| output.flush());
     let stderr_result = error_output
         .write_all(&result.stderr)
         .and_then(|()| error_output.flush());
@@ -782,143 +677,4 @@ fn interrupt_status() -> Option<ExitCode> {
 
 pub(crate) fn interrupted_signal() -> i32 {
     INTERRUPTED.load(Ordering::Relaxed)
-}
-
-pub(crate) fn automatic_scratch() -> io::Result<PathBuf> {
-    unique_scratch_under(&std::env::temp_dir())
-}
-
-fn unique_scratch_under(parent: &Path) -> io::Result<PathBuf> {
-    // Use the resolved existing parent, so later no-symlink traversal sees
-    // exactly the directory whose ownership and write permissions we checked.
-    let parent = fs::canonicalize(parent).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "cannot resolve automatic scratch parent {}: {error}",
-                parent.display()
-            ),
-        )
-    })?;
-    // SAFETY: geteuid has no arguments and does not mutate process state.
-    let uid = unsafe { libc::geteuid() };
-    for ancestor in parent.ancestors() {
-        let metadata = fs::symlink_metadata(ancestor)?;
-        let reason = if !metadata.is_dir() {
-            Some("must be a directory")
-        } else if metadata.uid() != 0 && metadata.uid() != uid {
-            Some("must be owned by root or the current effective uid")
-        } else if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
-            Some("group/other write bits must be clear (mode & 0022 == 0) unless the sticky bit is set")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("untrusted automatic scratch parent {} (mode={:04o}, uid={}, euid={uid}): {reason}",
-                        ancestor.display(), metadata.mode() & 0o7777, metadata.uid()),
-            ));
-        }
-    }
-    for _ in 0..32 {
-        let mut random = [0_u8; 16];
-        let mut filled = 0;
-        while filled < random.len() {
-            check_cancelled()?;
-            // SAFETY: getrandom writes only the remaining live byte slice.
-            let count = unsafe {
-                libc::getrandom(
-                    random[filled..].as_mut_ptr().cast(),
-                    random.len() - filled,
-                    0,
-                )
-            };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if count == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "getrandom returned no bytes",
-                ));
-            }
-            filled += count as usize;
-        }
-        let suffix = u128::from_ne_bytes(random);
-        let candidate = parent.join(format!(
-            "hypershell-run-{uid}-{}-{suffix:032x}",
-            std::process::id()
-        ));
-        match fs::symlink_metadata(&candidate) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not choose an unused per-job scratch path",
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn automatic_scratch_names_are_unique_missing_and_bound_to_checked_parent() {
-        let first = automatic_scratch().unwrap();
-        let second = automatic_scratch().unwrap();
-        assert_ne!(first, second);
-        assert!(!first.exists());
-        assert!(!second.exists());
-        assert_eq!(
-            first.parent(),
-            Some(fs::canonicalize(std::env::temp_dir()).unwrap().as_path())
-        );
-    }
-
-    #[test]
-    fn automatic_scratch_rejects_writable_nonsticky_ancestors() {
-        let fixture = automatic_scratch().unwrap();
-        fs::create_dir(&fixture).unwrap();
-        let private = fixture.join("private");
-        fs::create_dir(&private).unwrap();
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o777)).unwrap();
-        let rejected = unique_scratch_under(&private).unwrap_err();
-        fs::remove_dir(&private).unwrap();
-        fs::remove_dir(&fixture).unwrap();
-        assert_eq!(rejected.kind(), io::ErrorKind::PermissionDenied);
-        let message = rejected.to_string();
-        assert!(message.contains(&format!("parent {} (mode=0777, uid=", fixture.display())));
-        assert!(message.contains(&format!("uid={}", unsafe { libc::geteuid() })));
-        assert!(message.contains("group/other write bits must be clear"));
-    }
-
-    #[test]
-    fn automatic_scratch_reports_non_directory_parent_and_resolution_failure() {
-        let fixture = automatic_scratch().unwrap();
-        fs::write(&fixture, b"not a directory").unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o600)).unwrap();
-        let rejected = unique_scratch_under(&fixture).unwrap_err();
-        fs::remove_file(&fixture).unwrap();
-        assert_eq!(rejected.kind(), io::ErrorKind::PermissionDenied);
-        assert!(rejected
-            .to_string()
-            .contains(&format!("parent {} (mode=0600, uid=", fixture.display())));
-        assert!(rejected.to_string().contains("must be a directory"));
-        let missing = unique_scratch_under(&fixture).unwrap_err();
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
-        assert!(missing.to_string().contains(&format!(
-            "cannot resolve automatic scratch parent {}:",
-            fixture.display()
-        )));
-    }
 }

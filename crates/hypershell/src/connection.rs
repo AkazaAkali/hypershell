@@ -1,4 +1,4 @@
-//! Shared proto=2 session semantics; platform modules own transport and cleanup.
+//! Shared session semantics.
 use hypershell_core::{
     control::Controller,
     protocol::{read_frame, write_frame, Message, Request, Response, PROTOCOL_VERSION},
@@ -6,7 +6,7 @@ use hypershell_core::{
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
-pub fn hello(report: &hypershell_core::capabilities::ProbeReport) -> Value {
+pub fn hello(report: &hypershell_core::backend::BackendProbe) -> Value {
     serde_json::json!({
         "proto": PROTOCOL_VERSION, "version": env!("CARGO_PKG_VERSION"), "probe": report,
         "features": Message::features()

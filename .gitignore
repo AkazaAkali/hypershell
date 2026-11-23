@@ -14,3 +14,5 @@ build/
 *.swp
 output/
 review/
+/release/
+/design/

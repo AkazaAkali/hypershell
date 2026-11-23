@@ -173,7 +173,18 @@ installation.
 
 ## Native macOS build
 
-On a native macOS 26 arm64 host, replace the musl target with `aarch64-apple-darwin` and omit the Linux linker `PATH` setup. The build embeds an OS-specific probe; after an OS upgrade, run `cargo clean -p hypershell-core` and rebuild.
+On a native arm64 macOS host, build for `aarch64-apple-darwin` without the Linux linker setup. The macOS backend embeds a Seatbelt probe compiled on that host and checks the kernel build when the probe runs. After an OS upgrade, run `cargo clean -p hypershell-backend-macos` and rebuild.
+
+```bash
+cargo build --release -p hypershell --target aarch64-apple-darwin
+cargo test -p hypershell-backend-macos --target aarch64-apple-darwin
+cargo test -p hypershell --target aarch64-apple-darwin --test macos_plan
+PYTHONPATH=python python3 -B tests/macos/test_seatbelt.py -v
+```
+
+The native acceptance suite checks the probe and isolated helper using disposable payloads. It also checks v1 declaration validation, protocol v3 registration, and CLI and SDK refusal before executing payloads whose private isolation requirements exceed Seatbelt's controls. Cross-target `cargo check` verifies Rust compilation and carries no native probe artifact. Run the acceptance suite on a native macOS host to verify Seatbelt behavior.
+
+See [macOS support gaps](macos-support-gaps.md) for the implementation and validation still pending on that platform.
 
 ## Packaging and verification
 

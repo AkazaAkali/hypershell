@@ -1,4 +1,4 @@
-//! CLI-owned profile discovery. Project files are always untrusted overlays.
+//! CLI-owned selection of one complete trusted policy.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -6,7 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
-    CompileContext, PolicyCompiler, PolicyError, PolicySnapshot, DEFAULT_PROFILE,
+    CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicyError,
+    PolicySnapshot, DEFAULT_PROFILE,
 };
 use serde::Serialize;
 
@@ -44,8 +45,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub struct Options {
     pub workspace: Option<PathBuf>,
-    pub job_scratch: Option<PathBuf>,
-    pub project: Option<PathBuf>,
+    pub agent_state: Option<PathBuf>,
+    pub restrictions: JobRestrictions,
+    pub timeout_ms: Option<u64>,
+    pub max_output_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -117,7 +120,7 @@ fn safe_name(selector: &OsStr) -> Result<&str, Error> {
 fn builtin_source(name: &str, source: &str) -> String {
     // AArch64 uses /lib for its loader. Only these trusted builtins select
     // native system paths; explicit/user profiles retain every requested path.
-    if cfg!(target_arch = "aarch64") && matches!(name, "python-code" | "agent-base") {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && is_builtin(name) {
         source.replace(", \"/lib64\"", "")
     } else {
         source.into()
@@ -199,58 +202,17 @@ pub fn list() -> Result<Vec<Entry>, Error> {
     Ok(entries.into_values().collect())
 }
 
-fn absolute(path: PathBuf, cwd: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    }
-}
-
-pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext, Option<String>), Error> {
-    let cwd = std::env::current_dir()?;
-    let workspace = absolute(
-        options.workspace.clone().unwrap_or_else(|| cwd.clone()),
-        &cwd,
-    );
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            "HOME is required for profile expansion",
-        ))
-    })?;
-    #[cfg(target_os = "linux")]
-    let uid = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self")?.uid()
+pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Error> {
+    let binding = |option: &Option<PathBuf>, name: &str| match option {
+        Some(path) if path.is_absolute() => Ok(path.clone()),
+        Some(_) => Err(Error::Rejected(format!("{name} requires an absolute path"))),
+        None => Ok(PathBuf::new()),
     };
-    #[cfg(not(target_os = "linux"))]
-    let uid = unsafe { libc::geteuid() };
     let context = CompileContext {
-        workspace,
-        job_scratch: absolute(
-            options.job_scratch.clone().unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("hypershell-check-{}", std::process::id()))
-            }),
-            &cwd,
-        ),
-        home,
-        uid,
-    };
-    let project_path = options
-        .project
-        .clone()
-        .unwrap_or_else(|| cwd.join("hypershell.toml"));
-    let project = match std::fs::read_to_string(&project_path) {
-        Ok(source) => Some(source),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && options.project.is_none() => {
-            // A dangling project symlink is an IO failure, not a missing overlay.
-            match std::fs::symlink_metadata(&project_path) {
-                Err(missing) if missing.kind() == io::ErrorKind::NotFound => None,
-                _ => return Err(error.into()),
-            }
-        }
-        Err(error) => return Err(error.into()),
+        workspace: binding(&options.workspace, "--workspace")?,
+        job_scratch: PathBuf::new(),
+        home: binding(&options.agent_state, "--agent-state")?,
+        uid: unsafe { libc::geteuid() },
     };
     let mut compiler = PolicyCompiler::new(user_directory());
     for (name, source) in BUILTINS {
@@ -258,16 +220,37 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext, Optio
             .register_builtin(name, &builtin_source(name, source))
             .map_err(Error::from)?;
     }
-    Ok((compiler, context, project))
+    Ok((compiler, context))
 }
 
 pub fn load(selector: Option<&OsStr>, options: &Options) -> Result<PolicySnapshot, Error> {
-    let (mut compiler, context, project) = setup(options)?;
+    prepare(selector, options, false, None)
+}
+
+pub fn prepare(
+    selector: Option<&OsStr>,
+    options: &Options,
+    register: bool,
+    cwd: Option<&Path>,
+) -> Result<PolicySnapshot, Error> {
+    let (mut compiler, context) = setup(options)?;
     let selector = selector.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
-    // Read chosen files here so filesystem failures retain exit code 125.
     let (name, source, _) = source(selector)?;
+    let declaration = PolicyDeclaration::parse(&source)?;
+    let generation = if register {
+        compiler.next_registration()?
+    } else {
+        0
+    };
     compiler
-        .compile_source(&name, &source, &context, project.as_deref())
+        .prepare_with_cwd(
+            &name,
+            &declaration,
+            &context,
+            generation,
+            &options.restrictions,
+            cwd,
+        )
         .map_err(Error::from)
 }
 
@@ -341,25 +324,16 @@ pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
     })
 }
 
-/// Parse the source profile as TOML once, replace its top-level `name`, and
-/// serialize. This correctly handles quoted keys and every legal spelling of
-/// `name`/`extends`, unlike the earlier hand-written line scanner. Comments and
-/// original formatting are intentionally not preserved.
-///
-/// Returns the rendered TOML plus whether the profile is self-contained (i.e.
-/// has no top-level `extends`).
 fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Error> {
+    PolicyDeclaration::parse(source)?;
     let mut document: toml::Value = toml::from_str(source)
         .map_err(|error| Error::Rejected(format!("cannot parse source profile TOML: {error}")))?;
-    let table = document
-        .as_table_mut()
-        .ok_or_else(|| Error::Rejected("source profile must be a TOML table".into()))?;
-    let self_contained = !table.contains_key("extends");
-    table.insert("name".to_owned(), toml::Value::String(name.to_owned()));
+    document["metadata"]["name"] = toml::Value::String(name.to_owned());
     let mut rendered = toml::to_string(&document)
         .map_err(|error| Error::Rejected(format!("cannot serialize profile TOML: {error}")))?;
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
-    Ok((rendered, self_contained))
+    PolicyDeclaration::parse(&rendered)?;
+    Ok((rendered, true))
 }

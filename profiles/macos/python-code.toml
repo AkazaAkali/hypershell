@@ -1,16 +1,99 @@
-schema = 1
+# P0 validates this declaration. macOS execution is deferred.
+
+version = 1
+
+[metadata]
 name = "python-code"
-[fs]
-backend = "scratch"
-readonly = ["/System", "/usr", "/bin", "/sbin", "/Library/Apple", "/opt/homebrew", "/private/etc", "/private/var/select"]
-writable = ["{job_scratch}"]
-tmp = "private"
-[net]
+description = "macOS declaration example for restricted Python execution"
+labels = ["code", "execution", "python", "macos"]
+owner = "hypershell"
+
+[runtime]
+backend = "macos.seatbelt"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "syscalls"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+PATH = "/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
+
+[filesystem]
+default = "deny"
+read_only = ["/System", "/usr/bin", "/bin"]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+follow_symlinks = "safe_only"
+devices_default = "deny"
+
+[isolation]
+process_view = "private"
+filesystem_view = "private"
+network_view = "isolated"
+ipc_scope = "private"
+hostname_scope = "private"
+user_scope = "unprivileged"
+
+[syscalls]
+preset = "code-execution"
+additional_deny = []
+action = "errno"
+notify = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+
+[resources]
+cpu_max = "100%"
+memory_max = "512MiB"
+swap_max = "0B"
+pids_max = 32
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "5m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[workspace]
 mode = "none"
-[unix]
-mode = "deny"
-[limits]
-max_output_bytes = 1048576
-[process]
-clean_env = true
-cleanup_scope = "process_group"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

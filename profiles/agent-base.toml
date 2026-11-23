@@ -1,37 +1,103 @@
-# Guard baseline only. Agent-specific state and credential paths need measurement.
-# WARNING: host networking leaves IMDS, localhost and private networks reachable.
-# This transitional network permission is D0-2, not restricted egress.
-schema = 1
+# Review the workspace contents and runtime dependencies before use.
+
+version = 1
+
+[metadata]
 name = "agent-base"
-abi_required = 3
-# Namespace isolation is mandatory. Landlock is an optional additional layer.
-landlock = "auto"
-supervisor_required = false
+description = "Linux isolation baseline for an agent process"
+labels = ["agent", "runtime"]
+owner = "hypershell"
 
-[fs]
-backend = "plain"
-# Built-in loading omits /lib64 on AArch64; `profile show agent-base` shows that
-# native source. Explicit/copied profiles are not rewritten: review their paths.
-readonly = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache"]
-writable = ["{workspace}", "{job_scratch}", "/dev/tty", "/dev/null"]
-deny = ["/var/run/docker.sock", "/run/docker.sock", "/run/user/{uid}/bus"]
-tmp = "private"
+[runtime]
+backend = "linux.process"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "capabilities.linux", "syscalls"]
+preferred_backends = []
 
-[net]
-mode = "host"
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
 
-[unix]
-mode = "deny"
+[identity.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
 
-[limits]
-max_memory = "2G"
-max_processes = 128
-max_output_bytes = 1048576
+[filesystem]
+default = "deny"
+read_only = ["/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+follow_symlinks = "safe_only"
+devices_default = "deny"
 
-[process]
-clean_env = true
-no_new_privs = true
-interactive = true
+[isolation]
+process_view = "private"
+filesystem_view = "private"
+network_view = "isolated"
+ipc_scope = "private"
+hostname_scope = "private"
+user_scope = "unprivileged"
 
-[degrade]
+[capabilities.linux]
+drop = ["ALL"]
+add = []
+
+[syscalls]
+preset = "agent-default"
+additional_deny = []
+action = "errno"
+notify = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
 allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+
+[resources]
+cpu_max = "100%"
+memory_max = "2GiB"
+swap_max = "0B"
+pids_max = 128
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "5m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[workspace]
+mode = "none"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

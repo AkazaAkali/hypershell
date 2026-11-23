@@ -1,5 +1,103 @@
-# UNVALIDATED PLACEHOLDER: OpenClaw compatibility has not been certified.
-# Fill private paths only after compatibility measurements; this is not production policy.
-schema = 1
+# OpenClaw application compatibility has not been verified.
+
+version = 1
+
+[metadata]
 name = "openclaw"
-extends = "agent-base"
+description = "Linux isolation template for OpenClaw"
+labels = ["agent", "runtime", "openclaw"]
+owner = "hypershell"
+
+[runtime]
+backend = "linux.process"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "capabilities.linux", "syscalls"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
+
+[filesystem]
+default = "deny"
+read_only = ["/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+follow_symlinks = "safe_only"
+devices_default = "deny"
+
+[isolation]
+process_view = "private"
+filesystem_view = "private"
+network_view = "isolated"
+ipc_scope = "private"
+hostname_scope = "private"
+user_scope = "unprivileged"
+
+[capabilities.linux]
+drop = ["ALL"]
+add = []
+
+[syscalls]
+preset = "agent-default"
+additional_deny = []
+action = "errno"
+notify = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+
+[resources]
+cpu_max = "100%"
+memory_max = "2GiB"
+swap_max = "0B"
+pids_max = 128
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "5m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[workspace]
+mode = "none"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

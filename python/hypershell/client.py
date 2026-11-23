@@ -18,7 +18,7 @@ from .errors import CleanupError, HypershellError, ProtocolError, RuntimeUnavail
 from ._runtime import RuntimeValidationError, expected_runtime_version, verified_runtime
 from ._version import VERSION
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 MAX_FRAME_BYTES = 8_388_608
 MAX_WAIT_MS = 1000
 STDERR_TAIL_BYTES = 65_536

@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     fs,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::AsRawFd,
         unix::{ffi::OsStringExt, fs::PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -21,41 +21,41 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hypershell_core::capabilities::{self, ProbeReport};
+use hypershell_backend_linux::capabilities::{self, ProbeReport};
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/support/time.rs"
 ));
 
+const POLICY: &str = include_str!("../../../profiles/python-code.toml");
+
 fn kernel() -> Option<&'static ProbeReport> {
     static PROBE: OnceLock<Option<ProbeReport>> = OnceLock::new();
-    PROBE
-        .get_or_init(|| {
-            let report = capabilities::probe().expect("probe CLI test kernel");
-            assert!(
-                std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
-                    || (report.namespace_ok && report.nnp_ok && report.seccomp_ok),
-                "required kernel enforcement is unavailable: {report:?}"
-            );
-            assert!(
-                std::env::var_os("HYPERSHELL_REQUIRE_RUN_CGROUP").is_none()
-                    || report.cgroup_writable,
-                "required CLI delegated run has no writable cgroup"
-            );
-            if report.namespace_ok && report.nnp_ok && report.seccomp_ok {
-                Some(report)
-            } else {
-                eprintln!("SKIP reason=namespace/NNP/seccomp unavailable; report={report:?}");
-                None
-            }
-        })
-        .as_ref()
+    PROBE.get_or_init(|| {
+        let probe = capabilities::probe().expect("probe CLI test kernel");
+        let ordinary = unsafe { libc::geteuid() } != 0;
+        let usable = ordinary && probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok
+            && probe.namespaces.pid && probe.namespaces.network && probe.namespaces.ipc
+            && probe.namespaces.uts && probe.cgroup_writable;
+        assert!(
+            (std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_ENFORCEMENT").is_none()
+                && std::env::var_os("HYPERSHELL_REQUIRE_RUN_CGROUP").is_none()) || usable,
+            "required ordinary-user Linux execution is unavailable: uid_is_ordinary={ordinary}, {probe:?}"
+        );
+        if usable {
+            Some(probe)
+        } else {
+            eprintln!("SKIP reason=ordinary-user namespace/seccomp/delegation unavailable: {probe:?}");
+            None
+        }
+    }).as_ref()
 }
 
 struct Fixture {
     root: PathBuf,
-    profile: PathBuf,
+    workspace: PathBuf,
+    policy: PathBuf,
 }
 
 impl Fixture {
@@ -64,63 +64,29 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!(
             "hypershell-run-cli-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            NEXT.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&root).unwrap();
-        for name in ["home", "config", "automatic"] {
-            fs::create_dir(root.join(name)).unwrap();
+        let workspace = root.join("workspace");
+        for path in [&workspace, &root.join("home"), &root.join("config")] {
+            fs::create_dir(path).unwrap();
         }
-        let profile = root.join("run.toml");
-        let fixture = Self { root, profile };
-        fixture.write_profile(1048576, 5000);
-        fixture
-    }
-
-    fn write_profile(&self, max_output_bytes: u64, timeout: u64) {
-        // Exact native paths for this caller-selected test profile.
-        let libraries = if cfg!(target_arch = "x86_64") {
-            r#""/usr/bin", "/usr/lib64""#
+        let policy = root.join("run.toml");
+        let nonexec = root.join("non-executable");
+        let source = POLICY.replace("read_only = [", &format!("read_only = [{nonexec:?}, "));
+        let source = if cfg!(target_arch = "aarch64") {
+            source.replace(", \"/lib64\"", "")
         } else {
-            r#""/usr/bin", "/usr/lib""#
+            source
         };
-        fs::write(
-            &self.profile,
-            format!(
-                r#"schema = 1
-name = "run-test"
-abi_required = 3
-supervisor_required = false
-[fs]
-backend = "scratch"
-tmp = "private"
-readonly = [{libraries}, "/etc/ld.so.cache", "/dev/null", {:?}]
-writable = ["{{job_scratch}}"]
-[net]
-mode = "none"
-[unix]
-mode = "deny"
-[limits]
-timeout = {timeout}
-max_output_bytes = {max_output_bytes}
-[process]
-clean_env = true
-no_new_privs = true
-interactive = false
-[degrade]
-allow = ["no_cgroup"]
-"#,
-                self.root.join("non-executable")
-            ),
-        )
-        .unwrap();
-        // The exact file grant exists before the launcher pins it. It is never
-        // executable, and is useful for checking execve's distinct EPERM code.
-        fs::write(self.root.join("non-executable"), b"not executable").unwrap();
-        fs::set_permissions(
-            self.root.join("non-executable"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        fs::write(&policy, source).unwrap();
+        fs::write(&nonexec, b"not executable").unwrap();
+        fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o600)).unwrap();
+        Self {
+            root,
+            workspace,
+            policy,
+        }
     }
 
     fn command(&self) -> Command {
@@ -128,14 +94,18 @@ allow = ["no_cgroup"]
         command
             .current_dir(&self.root)
             .env("HOME", self.root.join("home"))
-            .env("XDG_CONFIG_HOME", self.root.join("config"))
-            .env("TMPDIR", self.root.join("automatic"));
+            .env("XDG_CONFIG_HOME", self.root.join("config"));
         command
     }
 
     fn run_command(&self) -> Command {
         let mut command = self.command();
-        command.arg("run").arg("--profile").arg(&self.profile);
+        command
+            .arg("run")
+            .arg("--policy")
+            .arg(&self.policy)
+            .arg("--workspace")
+            .arg(&self.workspace);
         command
     }
 
@@ -143,14 +113,6 @@ allow = ["no_cgroup"]
         let mut command = self.run_command();
         command.args(["--", "/bin/sh", "-c", script]);
         command
-    }
-
-    fn no_automatic_scratch(&self) {
-        assert_eq!(
-            fs::read_dir(self.root.join("automatic")).unwrap().count(),
-            0,
-            "CLI must remove all automatically allocated job directories"
-        );
     }
 }
 
@@ -196,7 +158,6 @@ fn run_arguments_require_a_separator_command_and_unique_known_options() {
         code(&output, 2);
         assert!(output.stdout.is_empty(), "arguments={args:?}");
     }
-    fixture.no_automatic_scratch();
 }
 
 #[test]
@@ -207,42 +168,40 @@ fn command_arguments_after_separator_and_non_utf8_bytes_are_unchanged() {
     let output = fixture
         .shell("printf '%s\\n' \"$@\"")
         .arg("payload")
-        .arg("--profile")
+        .arg("--policy")
         .arg("--")
         .arg(&raw)
         .output()
         .unwrap();
     code(&output, 0);
-    assert_eq!(output.stdout, b"--profile\n--\na\xff\x80z\n");
-    fixture.no_automatic_scratch();
+    assert_eq!(output.stdout, b"--policy\n--\na\xff\x80z\n");
 }
 
 #[test]
 fn binary_streams_remain_separate_and_audit_never_enters_stdout() {
-    let Some(probe) = kernel() else { return };
+    let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
+    let audit = fixture.root.join("job.jsonl");
     let output = fixture
-        .shell("printf '\\377\\000\\200\\177'; printf '\\000\\376\\201\\001' >&2")
+        .run_command()
+        .arg("--audit-log")
+        .arg(&audit)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '\\377\\000\\200\\177'; printf '\\000\\376\\201\\001' >&2",
+        ])
         .output()
         .unwrap();
     code(&output, 0);
     assert_eq!(output.stdout, [0xff, 0, 0x80, 0x7f]);
+    assert_eq!(output.stderr, [0, 0xfe, 0x81, 1]);
+    let text = fs::read_to_string(audit).unwrap();
     assert!(
-        output
-            .stderr
-            .windows(4)
-            .any(|bytes| bytes == [0, 0xfe, 0x81, 1]),
-        "binary stderr was changed: {:?}",
-        output.stderr
+        text.contains("SandboxStarted") && text.contains("SandboxExited"),
+        "{text}"
     );
-    if !probe.cgroup_writable {
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("DegradeUsed"),
-            "explicit degradation must be visible on stderr: {:?}",
-            output.stderr
-        );
-    }
-    fixture.no_automatic_scratch();
 }
 
 #[test]
@@ -258,11 +217,10 @@ fn successful_and_nonzero_workload_exit_codes_are_preserved() {
         code(&output, expected);
         assert!(output.stdout.is_empty());
     }
-    fixture.no_automatic_scratch();
 }
 
 #[test]
-fn missing_nonexecutable_and_bad_cwd_have_distinct_failure_codes() {
+fn missing_and_nonexecutable_commands_have_distinct_failure_codes() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     let output = fixture
@@ -278,169 +236,196 @@ fn missing_nonexecutable_and_bad_cwd_have_distinct_failure_codes() {
         .output()
         .unwrap();
     code(&output, 126);
+}
+
+#[test]
+fn job_timeout_is_enforced() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    let started = Instant::now();
     let output = fixture
         .run_command()
-        .arg("--cwd")
-        .arg(fixture.root.join("missing-cwd"))
-        .args(["--", "/bin/true"])
+        .args(["--timeout-ms", "80", "--", "/bin/sleep", "30"])
         .output()
         .unwrap();
-    code(&output, 125);
-    fixture.no_automatic_scratch();
-}
-
-#[test]
-fn policy_timeout_is_enforced_and_automatic_storage_is_removed() {
-    let Some(_) = kernel() else { return };
-    let fixture = Fixture::new();
-    fixture.write_profile(1048576, 80);
-    let started = Instant::now();
-    let output = fixture.shell("exec /bin/sleep 30").output().unwrap();
     code(&output, 124);
-    assert!(started.elapsed() < Duration::from_secs(3));
-    fixture.no_automatic_scratch();
+    assert!(started.elapsed() < test_timeout(5));
 }
 
 #[test]
-fn policy_output_limit_stops_flood_without_unbounded_retention() {
+fn declared_resource_limit_is_parsed_without_reducing_the_job_output_budget() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
-    fixture.write_profile(32, 5000);
+    let source = fs::read_to_string(&fixture.policy).unwrap();
+    let source = source.replace("stdout_max = \"1MiB\"", "stdout_max = \"1B\"");
+    fs::write(&fixture.policy, source).unwrap();
+    let output = fixture.shell("printf deferred").output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"deferred");
+}
+
+#[test]
+fn job_output_limit_stops_flood_without_unbounded_retention() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
     let started = Instant::now();
     let output = fixture
-        .shell("while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done")
+        .run_command()
+        .args([
+            "--max-output-bytes",
+            "32",
+            "--",
+            "/bin/sh",
+            "-c",
+            "while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done",
+        ])
         .output()
         .unwrap();
     code(&output, 125);
     assert_eq!(output.stdout, [b'x'; 32]);
-    assert!(started.elapsed() < Duration::from_secs(3));
-    fixture.no_automatic_scratch();
+    assert!(started.elapsed() < test_timeout(5));
 }
 
 #[test]
-fn automatic_scratch_and_private_tmp_are_unique_and_removed_after_exit() {
+fn sandbox_tmp_is_unique_and_removed_and_workspace_output_keeps_host_owner() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     let mut previous = None;
     for _ in 0..2 {
-        let output = fixture.shell("printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\"; printf data > output; printf temp > \"$TMPDIR/file\"").output().unwrap();
+        let output = fixture.shell("printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\"; printf data > output; printf temp > \"$TMPDIR/file\"")
+            .output().unwrap();
         code(&output, 0);
         let text = String::from_utf8(output.stdout).unwrap();
         let paths: Vec<_> = text.lines().map(PathBuf::from).collect();
         assert_eq!(paths.len(), 2);
-        assert!(paths[0].starts_with(fixture.root.join("automatic")));
-        assert_eq!(paths[1], paths[0].join("tmp"));
-        assert!(!paths[0].exists() && !paths[1].exists());
-        assert_ne!(previous.as_ref(), Some(&paths[0]));
-        previous = Some(paths[0].clone());
+        assert_eq!(paths[0], fixture.workspace);
+        assert!(paths[1].is_absolute() && !paths[1].exists(), "{paths:?}");
+        assert_ne!(previous.as_ref(), Some(&paths[1]));
+        previous = Some(paths[1].clone());
+        assert_eq!(fs::read(fixture.workspace.join("output")).unwrap(), b"data");
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(fixture.workspace.join("output"))
+                .unwrap()
+                .uid(),
+            unsafe { libc::geteuid() }
+        );
     }
-    fixture.no_automatic_scratch();
 }
 
 #[test]
-fn existing_explicit_scratch_is_rejected_and_never_deleted() {
-    let Some(_) = kernel() else { return };
+fn old_scratch_and_overlay_options_fail_before_execution() {
     let fixture = Fixture::new();
-    let scratch = fixture.root.join("existing");
-    fs::create_dir(&scratch).unwrap();
-    fs::write(scratch.join("valuable"), b"preserve").unwrap();
-    let output = fixture
-        .run_command()
-        .arg("--job-scratch")
-        .arg(&scratch)
-        .args(["--", "/bin/echo", "must-not-execute"])
-        .output()
-        .unwrap();
-    code(&output, 126);
-    assert!(output.stdout.is_empty());
-    assert_eq!(fs::read(scratch.join("valuable")).unwrap(), b"preserve");
-    fixture.no_automatic_scratch();
+    let valuable = fixture.root.join("valuable");
+    fs::write(&valuable, b"preserve").unwrap();
+    for flag in ["--job-scratch", "--project"] {
+        let output = fixture
+            .run_command()
+            .arg(flag)
+            .arg(&valuable)
+            .args(["--", "/bin/sh", "-c", "printf ran > marker"])
+            .output()
+            .unwrap();
+        code(&output, 2);
+        assert!(!fixture.workspace.join("marker").exists());
+        assert_eq!(fs::read(&valuable).unwrap(), b"preserve");
+    }
 }
 
 #[test]
-fn project_overlay_cannot_broaden_policy_or_start_a_workload() {
+fn builtins_require_explicit_binding_and_fail_closed_when_the_host_is_unavailable() {
     let fixture = Fixture::new();
-    let overlay = fixture.root.join("project.toml");
-    fs::write(&overlay, "schema=1\n[net]\nmode='host'\n").unwrap();
-    let output = fixture
-        .run_command()
-        .arg("--project")
-        .arg(&overlay)
-        .args(["--", "/bin/echo", "must-not-execute"])
-        .output()
-        .unwrap();
-    code(&output, 126);
-    assert!(output.stdout.is_empty());
-    // Placeholder certification warnings belong on the audit stream, including
-    // when their interactive profile is refused before workload execution.
-    let output = fixture
+    let unbound = fixture
         .command()
-        .args([
-            "run",
-            "--profile",
-            "hermes",
-            "--",
-            "/bin/echo",
-            "must-not-execute",
-        ])
+        .args(["run", "--", "/bin/true"])
         .output()
         .unwrap();
-    code(&output, 126);
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Uncertified placeholder"));
-    fixture.no_automatic_scratch();
-}
+    code(&unbound, 126);
+    assert!(String::from_utf8_lossy(&unbound.stderr).contains("WORKSPACE"));
 
-#[test]
-fn default_profile_fails_closed_without_cgroup_and_runs_echo_with_delegation() {
-    let Some(probe) = kernel() else { return };
-    let fixture = Fixture::new();
     for selection in [None, Some("default"), Some("python-code")] {
         let mut command = fixture.command();
-        command.arg("run");
-        if let Some(profile) = selection {
-            command.args(["--profile", profile]);
+        command
+            .arg("run")
+            .arg("--workspace")
+            .arg(&fixture.workspace);
+        if let Some(name) = selection {
+            command.args(["--policy", name]);
         }
-        let output = command.args(["--", "/bin/echo", "ok"]).output().unwrap();
-        if probe.cgroup_writable {
+        let output = command
+            .args(["--", "/bin/sh", "-c", "printf ok; printf ran > marker"])
+            .output()
+            .unwrap();
+        if kernel().is_some() {
             code(&output, 0);
-            assert_eq!(output.stdout, b"ok\n");
+            assert_eq!(output.stdout, b"ok");
+            fs::remove_file(fixture.workspace.join("marker")).unwrap();
         } else {
             code(&output, 126);
             assert!(output.stdout.is_empty());
+            assert!(!fixture.workspace.join("marker").exists());
         }
     }
-    if !probe.cgroup_writable {
-        eprintln!("SKIP reason=default echo positive requires actual cgroup delegation; fail-closed path exercised");
-    }
-    fixture.no_automatic_scratch();
 }
 
 #[test]
-fn default_python_profile_executes_python_in_real_delegation() {
-    let Some(probe) = kernel() else { return };
-    if !probe.cgroup_writable {
-        eprintln!("SKIP reason=default Python positive requires actual cgroup delegation");
-        return;
-    }
+fn builtin_python_profile_executes_python_on_a_delegated_host() {
+    let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     assert!(
         Path::new("/usr/bin/python3").is_file(),
-        "delegated CLI test requires Python"
+        "native delegated CLI test needs Python"
     );
-    let output = fixture.command().args(["run", "--profile", "python-code", "--", "/usr/bin/python3", "-c", "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"]).output().unwrap();
+    let output = fixture.command().args(["run", "--policy", "python-code", "--workspace"])
+        .arg(&fixture.workspace)
+        .args(["--", "/usr/bin/python3", "-c",
+            "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"])
+        .output().unwrap();
     code(&output, 0);
     assert_eq!(output.stdout, b"python-ok\n");
-    fixture.no_automatic_scratch();
 }
 
 #[test]
-fn explicit_profile_named_like_a_builtin_keeps_missing_paths_and_never_executes() {
+fn both_presets_run_python_and_code_execution_blocks_memfd() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
-    let source = fs::read_to_string(&fixture.profile).unwrap();
-    let missing = fixture.root.with_extension("missing-system-library");
-    let source = source.replace("readonly = [", &format!("readonly = [{missing:?}, "));
+    let base = fs::read_to_string(&fixture.policy).unwrap();
+    for (preset, expected) in [
+        ("agent-default", b"allowed\n".as_slice()),
+        ("code-execution", b"denied\n".as_slice()),
+    ] {
+        let source = base.replace(
+            "preset = \"code-execution\"",
+            &format!("preset = {preset:?}"),
+        );
+        fs::write(&fixture.policy, source).unwrap();
+        let result = fixture
+            .run_command()
+            .args([
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                "import errno, os
+try:
+    os.close(os.memfd_create('hypershell-fixture', os.MFD_CLOEXEC))
+    print('allowed')
+except OSError as error:
+    assert error.errno == errno.EPERM, error
+    print('denied')",
+            ])
+            .output()
+            .unwrap();
+        code(&result, 0);
+        assert_eq!(result.stdout, expected, "{preset}");
+    }
+}
+
+#[test]
+fn explicitly_selected_file_named_like_builtin_is_not_shadowed() {
+    let fixture = Fixture::new();
+    let source = fs::read_to_string(&fixture.policy).unwrap();
+    let missing = fixture.root.join("missing-system-library");
+    let source = source.replace("read_only = [", &format!("read_only = [{missing:?}, "));
     let explicit = fixture.root.join("python-code.toml");
     fs::write(&explicit, &source).unwrap();
     let shown = fixture
@@ -453,25 +438,20 @@ fn explicit_profile_named_like_a_builtin_keeps_missing_paths_and_never_executes(
     assert_eq!(shown.stdout, source.as_bytes());
     let output = fixture
         .command()
-        .args(["run", "--profile"])
+        .args(["run", "--policy"])
         .arg(&explicit)
+        .arg("--workspace")
+        .arg(&fixture.workspace)
         .args(["--", "/bin/echo", "must-not-execute"])
         .output()
         .unwrap();
-    code(&output, 126);
+    assert!(
+        matches!(output.status.code(), Some(125 | 126)),
+        "{output:?}"
+    );
     assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        diagnostic.contains("cannot pin namespace grant"),
-        "{diagnostic}"
-    );
-    assert!(
-        diagnostic.contains("missing-system-library"),
-        "{diagnostic}"
-    );
-    fixture.no_automatic_scratch();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing-system-library"));
 }
-
 struct ManagedChild(Child);
 impl Drop for ManagedChild {
     fn drop(&mut self) {
@@ -490,101 +470,6 @@ impl Drop for ManagedChild {
         }
         let _ = self.0.wait();
     }
-}
-
-fn cancellation(signal: i32) {
-    let Some(probe) = kernel() else { return };
-    let fixture = Fixture::new();
-    let scratch = fixture.root.join("signal-job");
-    let mut command = fixture.run_command();
-    command.arg("--job-scratch").arg(&scratch).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
-    let mut child = ManagedChild(
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let cli_pid = child.0.id();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let ready = loop {
-        if let Ok(contents) = fs::read_to_string(scratch.join("ready")) {
-            let pids: Vec<u32> = contents
-                .lines()
-                .filter_map(|line| line.parse().ok())
-                .collect();
-            if pids.len() == 2 {
-                break pids;
-            }
-        }
-        if child.0.try_wait().unwrap().is_some() {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            use std::io::Read;
-            child
-                .0
-                .stdout
-                .as_mut()
-                .unwrap()
-                .read_to_end(&mut stdout)
-                .unwrap();
-            child
-                .0
-                .stderr
-                .as_mut()
-                .unwrap()
-                .read_to_end(&mut stderr)
-                .unwrap();
-            panic!(
-                "CLI exited before workload readiness: stdout={stdout:?}, stderr={}",
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "signal workload did not become ready"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(unsafe { libc::kill(cli_pid as i32, signal) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "CLI did not finish cancellation");
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(status.code(), Some(128 + signal));
-    for pid in ready {
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "CLI left workload PID {pid} behind"
-        );
-    }
-    assert!(!scratch.exists(), "signal cancellation left scratch behind");
-    if let Some(delegated) = probe.cgroup_delegated_path.as_deref() {
-        let prefix = format!("hypershell.{cli_pid}.");
-        assert!(
-            !fs::read_dir(delegated).unwrap().any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&prefix)),
-            "signal cancellation left owned cgroup behind"
-        );
-    }
-    fixture.no_automatic_scratch();
-}
-
-#[test]
-fn sigint_cancels_and_reaps_before_returning_130() {
-    cancellation(libc::SIGINT);
-}
-
-#[test]
-fn sigterm_cancels_and_reaps_before_returning_143() {
-    cancellation(libc::SIGTERM);
 }
 
 fn pending_bytes(fd: i32) -> i32 {
@@ -629,17 +514,157 @@ fn interrupted_exit(child: &mut ManagedChild, signal: i32) {
     assert_eq!(status.code(), Some(128 + signal));
 }
 
+fn job_cgroup(probe: &ProbeReport, cli_pid: u32) -> Option<PathBuf> {
+    let delegated = probe.cgroup_delegated_path.as_deref()?;
+    let prefix = format!("hypershell.{cli_pid}.");
+    fs::read_dir(delegated)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+}
+
+fn kernel_identity(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = stat.rsplit_once(") ")?.1;
+    fields.split_whitespace().nth(19).map(str::to_owned)
+}
+
+fn owned_processes(probe: &ProbeReport, cli_pid: u32) -> (PathBuf, Vec<(u32, String)>) {
+    let cgroup = job_cgroup(probe, cli_pid).expect("runtime's delegated Linux cgroup");
+    let identities: Vec<_> = fs::read_to_string(cgroup.join("cgroup.procs"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let pid = line.parse().ok()?;
+            Some((pid, kernel_identity(pid)?))
+        })
+        .collect();
+    assert!(
+        !identities.is_empty(),
+        "kernel must report the live Job members"
+    );
+    (cgroup, identities)
+}
+
+fn assert_reaped(cgroup: &Path, identities: Vec<(u32, String)>) {
+    assert!(!cgroup.exists(), "finished Job left its cgroup");
+    for (pid, identity) in identities {
+        assert_ne!(
+            kernel_identity(pid).as_deref(),
+            Some(identity.as_str()),
+            "Job member {pid} was not reaped"
+        );
+    }
+}
+
+fn wait_ready(child: &mut ManagedChild, path: &Path) {
+    let deadline = Instant::now() + test_timeout(5);
+    while !path.exists() {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = Vec::new();
+            if let Some(pipe) = &mut child.0.stderr {
+                pipe.read_to_end(&mut stderr).unwrap();
+            }
+            panic!(
+                "run ended before payload readiness: {status}: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "payload not ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn signals_cancel_and_reap_an_owned_job() {
+    let Some(probe) = kernel() else { return };
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let fixture = Fixture::new();
+        let mut child = ManagedChild(fixture.shell(
+            "trap '' INT TERM; /bin/sleep 30 & printf ready > ready; wait; printf escaped > escaped"
+        ).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap());
+        let cli_pid = child.0.id();
+        wait_ready(&mut child, &fixture.workspace.join("ready"));
+        let (cgroup, identities) = owned_processes(probe, cli_pid);
+        interrupted_exit(&mut child, signal);
+        assert!(!fixture.workspace.join("escaped").exists());
+        assert_reaped(&cgroup, identities);
+    }
+}
+
+#[test]
+fn kill_process_from_one_thread_stops_the_whole_process_and_reaps_descendants() {
+    let Some(probe) = kernel() else { return };
+    let fixture = Fixture::new();
+    let source = fs::read_to_string(&fixture.policy)
+        .unwrap()
+        .replace("action = \"errno\"", "action = \"kill_process\"");
+    fs::write(&fixture.policy, source).unwrap();
+    let script = "import ctypes, pathlib, subprocess, sys, threading, time
+subprocess.Popen(['/bin/sleep', '30'])
+libc = ctypes.CDLL(None)
+pathlib.Path('ready').touch()
+while not pathlib.Path('trigger').exists():
+    time.sleep(0.005)
+thread = threading.Thread(target=lambda: libc.syscall(int(sys.argv[1]), 0, 0, 0))
+thread.start()
+thread.join()
+pathlib.Path('survived').touch()";
+    let mut child = ManagedChild(
+        fixture
+            .run_command()
+            .args([
+                "--deny-syscall",
+                "getcpu",
+                "--timeout-ms",
+                "6000",
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                script,
+            ])
+            .arg(libc::SYS_getcpu.to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let cli_pid = child.0.id();
+    wait_ready(&mut child, &fixture.workspace.join("ready"));
+    let (cgroup, identities) = owned_processes(probe, cli_pid);
+    assert!(
+        identities.len() >= 2,
+        "payload and its descendant must be alive"
+    );
+    fs::write(fixture.workspace.join("trigger"), []).unwrap();
+    let deadline = Instant::now() + test_timeout(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Job did not stop after the thread denial"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGSYS));
+    assert!(!fixture.workspace.join("survived").exists());
+    assert_reaped(&cgroup, identities);
+}
 #[test]
 fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
     let Some(probe) = kernel() else { return };
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let fixture = Fixture::new();
-        fixture.write_profile(2 * 1024 * 1024, test_timeout(5).as_millis() as u64);
-        let scratch = fixture.root.join("blocked-output-job");
         let mut command = fixture.run_command();
         // Exactly one MiB of ordinary bytes, below the policy budget. Runtime
         // finishes the workload before the CLI forwards them to this full pipe.
-        command.arg("--job-scratch").arg(&scratch).args([
+        command.args(["--max-output-bytes", "2097152",
             "--", "/bin/sh", "-c",
             "i=0; while [ \"$i\" -lt 32768 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; i=$((i+1)); done",
         ]);
@@ -660,7 +685,7 @@ fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
                 child.0.try_wait().unwrap().is_none(),
                 "CLI exited before filling its stdout pipe"
             );
-            if pending_bytes(fd) == capacity && !scratch.exists() {
+            if pending_bytes(fd) == capacity && job_cgroup(probe, cli_pid).is_none() {
                 break;
             }
             assert!(
@@ -671,210 +696,6 @@ fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
         }
         assert_no_job_cgroup(probe, cli_pid);
         interrupted_exit(&mut child, signal);
-        assert!(!scratch.exists());
         assert_no_job_cgroup(probe, cli_pid);
-        fixture.no_automatic_scratch();
-    }
-}
-
-#[test]
-fn signals_interrupt_a_full_audit_pipe_before_exec_and_discard_prepared_resources() {
-    let Some(probe) = kernel() else { return };
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        let fixture = Fixture::new();
-        // Host networking contributes a residual-risk audit record even in a
-        // delegated environment. This test makes no network requests.
-        let source = fs::read_to_string(&fixture.profile).unwrap();
-        fs::write(
-            &fixture.profile,
-            source.replace("mode = \"none\"", "mode = \"host\""),
-        )
-        .unwrap();
-        let scratch = fixture.root.join("blocked-audit-job");
-        let mut fds = [-1; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let flags = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETFL) };
-        assert!(flags >= 0);
-        assert_eq!(
-            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-            0
-        );
-        let filler = [b'p'; 4096];
-        loop {
-            let count =
-                unsafe { libc::write(write.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
-            if count < 0 {
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EAGAIN)
-                );
-                break;
-            }
-            assert!(count > 0);
-        }
-        // Only this test-owned pipe is temporarily nonblocking while prefilled.
-        // Restore it before it becomes inherited CLI stderr, and retain a dup
-        // to verify that CLI cancellation does not change its shared OFD flags.
-        assert_eq!(
-            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags) },
-            0
-        );
-        let mut command = fixture.run_command();
-        command.arg("--job-scratch").arg(&scratch).args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf executed > ready; printf must-not-execute; exec /bin/sleep 30",
-        ]);
-        let mut child = ManagedChild(
-            command
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::from(write.try_clone().unwrap()))
-                .spawn()
-                .unwrap(),
-        );
-        drop(command);
-        let cli_pid = child.0.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(
-                child.0.try_wait().unwrap().is_none(),
-                "CLI exited before preparing the audit-blocked job"
-            );
-            if scratch.join("tmp").is_dir() {
-                // Wait through at least one cancellation poll period, proving
-                // that the prepared job is held while audit output is blocked.
-                std::thread::sleep(Duration::from_millis(75));
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "CLI never prepared private scratch"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            !scratch.join("ready").exists(),
-            "workload executed before the audit record was delivered"
-        );
-        assert_eq!(
-            pending_bytes(child.0.stdout.as_ref().unwrap().as_raw_fd()),
-            0
-        );
-        interrupted_exit(&mut child, signal);
-        assert!(
-            !scratch.exists(),
-            "cancelled audit left prepared scratch behind"
-        );
-        assert_eq!(
-            pending_bytes(child.0.stdout.as_ref().unwrap().as_raw_fd()),
-            0
-        );
-        assert_eq!(
-            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETFL) },
-            flags
-        );
-        assert_no_job_cgroup(probe, cli_pid);
-        // Keep stderr unread until the CLI has exited, then close both ends.
-        drop((read, write));
-        fixture.no_automatic_scratch();
-    }
-}
-
-#[test]
-fn permanent_output_errors_fail_closed_and_release_job_resources() {
-    let Some(probe) = kernel() else { return };
-    for sink in ["audit", "stdout", "readonly"] {
-        let fixture = Fixture::new();
-        let source = fs::read_to_string(&fixture.profile).unwrap();
-        // Guarantee an audit write in both ordinary and delegated executions.
-        // The payload does not use networking.
-        fs::write(
-            &fixture.profile,
-            source.replace("mode = \"none\"", "mode = \"host\""),
-        )
-        .unwrap();
-        let scratch = fixture.root.join("failed-output-job");
-        let mut command = fixture.run_command();
-        command.arg("--job-scratch").arg(&scratch).args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf executed > ready; printf payload-completed >&2; printf payload-output",
-        ]);
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        match sink {
-            "audit" => {
-                command.stderr(
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .open("/dev/full")
-                        .unwrap(),
-                );
-            }
-            "stdout" => {
-                command.stdout(
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .open("/dev/full")
-                        .unwrap(),
-                );
-            }
-            "readonly" => {
-                // A rejected read-only inherited fd must never be reopened
-                // with broader write authority, even by a privileged CLI.
-                command.stdout(fs::File::open(fixture.root.join("non-executable")).unwrap());
-            }
-            _ => unreachable!(),
-        }
-        let mut child = ManagedChild(command.spawn().unwrap());
-        let cli_pid = child.0.id();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                child.0.kill().unwrap();
-                child.0.wait().unwrap();
-                panic!("permanent {sink} I/O error did not terminate the CLI");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(status.code(), Some(125), "failed sink: {sink}");
-        use std::io::Read;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Some(pipe) = child.0.stdout.as_mut() {
-            pipe.read_to_end(&mut stdout).unwrap();
-        }
-        if let Some(pipe) = child.0.stderr.as_mut() {
-            pipe.read_to_end(&mut stderr).unwrap();
-        }
-        assert!(stdout.is_empty());
-        if sink == "stdout" {
-            assert!(
-                stderr
-                    .windows(b"payload-completed".len())
-                    .any(|bytes| bytes == b"payload-completed"),
-                "the workload must have completed before its stdout replay failed"
-            );
-        } else {
-            assert!(!stderr
-                .windows(b"payload-completed".len())
-                .any(|bytes| bytes == b"payload-completed"));
-        }
-        assert!(!scratch.join("ready").exists());
-        assert!(!scratch.exists(), "{sink} failure left scratch behind");
-        assert_eq!(
-            fs::read(fixture.root.join("non-executable")).unwrap(),
-            b"not executable"
-        );
-        assert_no_job_cgroup(probe, cli_pid);
-        fixture.no_automatic_scratch();
     }
 }

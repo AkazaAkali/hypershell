@@ -41,7 +41,7 @@ def send(value):
     while frame:
         frame = frame[os.write(1, frame):]
 hello = receive()
-hello_response = {"id": hello["id"], "type": "hello_ok", "proto": 2,
+hello_response = {"id": hello["id"], "type": "hello_ok", "proto": 3,
     "version": "0.1.0", "probe": {}, "features": ["exec",
     "policy.register", "policy.forget", "job.run", "job.wait", "job.kill",
     "job.list", "job.inspect", "job.forget"]}

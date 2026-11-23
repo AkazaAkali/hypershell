@@ -31,7 +31,7 @@ namespace directory grant contains a nested mount: /usr
 
 - 不引入外部 `bwrap` 二进制，也不为缺少新挂载 API 的内核提供降级路径。
 - 不改变“目录授权覆盖其内容、共享对象上的宿主修改对载荷可见、不是快照”的既有语义。
-- 不解决 `fs.deny` 落在 allow 根内部时 Landlock 无法表达排除的限制（策略编译已拒绝该组合）。
+- 递归授权本身不定义目录拒绝；Policy v1 另在任务私有 mount namespace 安装遮蔽。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 - 不把宽 `/`、`/proc`、`/sys` 授权变为合法；这些仍在路径层拒绝。
 - 不保证透明复制宿主挂载传播关系或共享组。
 
@@ -72,7 +72,7 @@ namespace directory grant contains a nested mount: /usr
 ### 4.3 与 Landlock / deny 的关系
 
 - namespace 与 Landlock 仍基于同一源 FD；Landlock 按路径规则附加限制，不替代本节的挂载边界。
-- 策略编译若发现 `fs.deny` 落在某个 allow 根内部，仍按现有逻辑拒绝（Landlock 无法表达该排除）。嵌套挂载不改变这条规则。
+- Policy v1 在任务私有 mount namespace 安装授权后遮蔽 `filesystem.deny` 命中的目录及其子树。其他授权路径各自匹配。缺失路径警告后跳过。
 
 ### 4.4 `/dev` 与危险视图
 

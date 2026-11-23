@@ -1,9 +1,14 @@
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use hypershell_core::policy::PolicySnapshot;
+use hypershell_core::{
+    execution::{ExecutionBackend, JobSpec},
+    policy::{PolicyDeclaration, PolicyError},
+};
 use serde::Serialize;
+use serde_json::{json, Value};
 
 pub fn reject(error: crate::profile::Error) -> io::Result<ExitCode> {
     match error {
@@ -69,52 +74,171 @@ pub fn show(output: &mut impl Write, selector: &OsStr, json: bool) -> io::Result
     Ok(ExitCode::SUCCESS)
 }
 
-#[derive(Serialize)]
-struct ValidationReport<'a> {
-    profile: &'a str,
-    scope: &'static str,
-    policy_compiled: bool,
-    execution_policy_compiled: bool,
-    snapshot: &'a PolicySnapshot,
-    warnings: Vec<&'static str>,
-}
-
 pub fn validate(
     output: &mut impl Write,
     selector: &OsStr,
     json: bool,
     options: &crate::profile::Options,
 ) -> io::Result<ExitCode> {
-    let snapshot = match crate::profile::load(Some(selector), options) {
-        Ok(snapshot) => snapshot,
+    policy_report(output, selector, json, false, options)
+}
+
+pub fn policy_report(
+    output: &mut impl Write,
+    selector: &OsStr,
+    json_output: bool,
+    explain: bool,
+    options: &crate::profile::Options,
+) -> io::Result<ExitCode> {
+    let (name, source, origin) = match crate::profile::source(selector) {
+        Ok(source) => source,
         Err(error) => return reject(error),
     };
-    let report = ValidationReport {
-        profile: snapshot.profile_name(),
-        scope: "policy_validation",
-        policy_compiled: true,
-        execution_policy_compiled: false,
-        snapshot: &snapshot,
-        warnings: crate::profile::warnings(snapshot.profile_name()),
-    };
-    if json {
-        serde_json::to_writer(&mut *output, &report)?;
-        writeln!(output)?;
-    } else {
-        writeln!(output, "profile: {}", snapshot.profile_name())?;
-        writeln!(
-            output,
-            "Policy compiled; execution enforcement is not installed."
-        )?;
-        for warning in &report.warnings {
-            writeln!(output, "WARNING: {warning}")?;
+    let declaration = match PolicyDeclaration::parse(&source) {
+        Ok(declaration) => declaration,
+        Err(PolicyError::Schema(errors)) if json_output => {
+            let issues: Vec<_> = errors.issues.iter().map(|issue| json!({
+                "path": issue.path, "message": issue.message, "suggestion": issue.suggestion,
+            })).collect();
+            write_report(
+                output,
+                &json!({"schema_valid": false, "issues": issues}),
+                true,
+            )?;
+            return Ok(ExitCode::from(126));
         }
-        write!(output, "snapshot: ")?;
-        serde_json::to_writer(&mut *output, &snapshot)?;
-        writeln!(output)?;
+        Err(error) => return reject(error.into()),
+    };
+    let bindings = declaration.active_bindings();
+    let missing_bindings: Vec<_> = bindings
+        .iter()
+        .copied()
+        .filter(|name| match *name {
+            "WORKSPACE" => options.workspace.is_none(),
+            "AGENT_STATE" => options.agent_state.is_none(),
+            _ => false,
+        })
+        .collect();
+    let document = declaration.document();
+    let deferred = hypershell_core::policy::v1::CONTROL_NAMES
+        .iter()
+        .filter(|name| {
+            matches!(
+                **name,
+                "network"
+                    | "execution"
+                    | "workspace"
+                    | "secrets"
+                    | "audit"
+                    | "updates"
+            )
+        });
+    let mut dispositions = serde_json::Map::new();
+    for name in deferred {
+        dispositions.insert((*name).to_owned(), json!("deferred"));
     }
-    output.flush()?;
-    Ok(ExitCode::SUCCESS)
+    dispositions.insert("resources.disk_max".into(), json!("deferred"));
+    if let Some(backend) = &document.backend {
+        if backend.linux.is_some() {
+            dispositions.insert("backend.linux".into(), json!("deferred"));
+        }
+        if backend.microvm.is_some() {
+            dispositions.insert("backend.microvm".into(), json!("deferred"));
+        }
+    }
+    let mut report = json!({
+        "profile": name,
+        "origin": origin,
+        "registration": "unregistered",
+        "generation": null,
+        "schema_valid": true,
+        "document_hash": declaration.document_hash(),
+        "policy_hash": null,
+        "runtime": document.runtime,
+        "active_bindings": bindings,
+        "missing_bindings": missing_bindings,
+        "deferred": dispositions,
+        "enforcement_installed": false,
+        "task_context": if missing_bindings.is_empty() { "not_verified" } else { "unbound" },
+        "execution": "not_verified",
+    });
+    let preparation = if !explain {
+        Ok(())
+    } else if !missing_bindings.is_empty() {
+        Err((
+            126,
+            format!("missing trusted bindings: {}", missing_bindings.join(", ")),
+        ))
+    } else {
+        explain_preparation(&mut report, &name, &declaration, options)
+    };
+    let status = match preparation {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, message)) => {
+            report["execution"] = json!("unavailable");
+            report["preparation_error"] = json!(message);
+            ExitCode::from(code)
+        }
+    };
+    write_report(output, &report, json_output)?;
+    Ok(status)
+}
+
+fn explain_preparation(
+    report: &mut Value,
+    name: &str,
+    declaration: &PolicyDeclaration,
+    options: &crate::profile::Options,
+) -> Result<(), (u8, String)> {
+    let (compiler, context) = crate::profile::setup(options).map_err(|error| match error {
+        crate::profile::Error::Rejected(message) => (126, message),
+        crate::profile::Error::Io(error) => (125, error.to_string()),
+    })?;
+    let snapshot = compiler
+        .prepare(name, declaration, &context, 0, &options.restrictions)
+        .map_err(|error| (if error.is_io() { 125 } else { 126 }, error.to_string()))?;
+    let (runtime, descriptor, probe) =
+        crate::platform::runtime().map_err(|error| (125, error.to_string()))?;
+    report["native_backend"] = json!(descriptor);
+    report["probe"] = json!(probe);
+
+    // Compile and discard a normal noninteractive job plan without launching
+    // it. Some backends validate its executable as part of preparation.
+    let argv = ["/usr/bin/true"];
+    report["preparation_argv"] = json!(argv);
+    let prepared = runtime.prepare(&JobSpec::new(Arc::new(snapshot), argv));
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            runtime
+                .shutdown()
+                .map_err(|error| (125, error.to_string()))?;
+            return Err((error.exit_code() as u8, error.to_string()));
+        }
+    };
+    let hash = prepared.policy_hash().to_owned();
+    let details = prepared.enforcement_report().clone();
+    let discarded = prepared.discard();
+    let shutdown = runtime.shutdown();
+    discarded
+        .and(shutdown)
+        .map_err(|error| (125, error.to_string()))?;
+    report["backend"] = json!(details.backend);
+    report["preparation"] = json!(details);
+    report["task_context"] = json!("bound");
+    report["execution"] = json!("prepared");
+    report["policy_hash"] = json!(hash);
+    Ok(())
+}
+
+fn write_report(output: &mut impl Write, report: &Value, compact: bool) -> io::Result<()> {
+    if compact {
+        serde_json::to_writer(&mut *output, report)?;
+    } else {
+        serde_json::to_writer_pretty(&mut *output, report)?;
+    }
+    writeln!(output)?;
+    output.flush()
 }
 
 pub fn init(
@@ -138,21 +262,9 @@ pub fn init(
             report.from,
             report.origin
         )?;
-        if report.self_contained {
-            writeln!(
-                output,
-                "Self-contained profile: edit it and run with `--profile {}`.",
-                report.profile
-            )?;
-        } else {
-            writeln!(
-                output,
-                "Note: this template copies `extends`, so it can only tighten the parent; use `--from python-code` for a fully editable template."
-            )?;
-        }
         writeln!(
             output,
-            "Validate with `hypershell profile validate {}`.",
+            "Validate with `hypershell policy check {}`.",
             report.profile
         )?;
     }

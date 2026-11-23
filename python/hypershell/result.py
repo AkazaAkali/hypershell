@@ -23,10 +23,21 @@ def integer(value: Any, name: str, minimum: int = 0, maximum: int = U64_MAX) -> 
     return value
 
 
-def profile_hash(value: Any) -> str:
+def digest(value: Any, name: str) -> str:
     if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
-        raise ProtocolError("invalid result profile_hash")
+        raise ProtocolError(f"invalid policy {name}")
     return value
+
+
+def policy_reference(value: dict[str, Any]) -> tuple[str, int, str]:
+    instance_id = value.get("instance_id")
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ProtocolError("expected an opaque instance_id")
+    return (
+        instance_id,
+        integer(value.get("generation"), "generation", 1),
+        digest(value.get("document_hash"), "document_hash"),
+    )
 
 
 def duration(value: Any, name: str) -> float:
@@ -40,8 +51,10 @@ class Result:
     job_id: str
     id: int
     pid: int | None
+    instance_id: str
     generation: int
-    profile_hash: str
+    document_hash: str
+    policy_hash: str
     exit_code: int
     reason: dict[str, Any]
     stdout: bytes
@@ -54,6 +67,7 @@ class Result:
     state_history: tuple[str, ...]
     cgroup_stats: dict[str, Any] | None
     enforcement: dict[str, Any]
+    execution: Any
     cleanup: dict[str, Any]
 
     @property
@@ -80,9 +94,14 @@ class Result:
         return self.exit_code == 0 and self.cleanup_completed
 
     @classmethod
-    def from_wire(cls, job_id: str, data: dict[str, Any]) -> "Result":
+    def from_wire(cls, envelope: dict[str, Any]) -> "Result":
+        if not isinstance(envelope, dict):
+            raise ProtocolError("invalid job.done envelope")
+        job_id, data = envelope.get("job_id"), envelope.get("result")
         if not isinstance(job_id, str) or not job_id or not isinstance(data, dict):
             raise ProtocolError("invalid job.done result")
+        instance_id, generation, document_hash = policy_reference(envelope)
+        policy_hash = digest(envelope.get("policy_hash"), "policy_hash")
         try:
             streams = []
             for name in ("stdout", "stderr"):
@@ -129,15 +148,19 @@ class Result:
             pid = data["pid"]
             if pid is not None:
                 integer(pid, "pid", 1, (1 << 32) - 1)
+            if (integer(data["generation"], "generation", 1) != generation
+                    or digest(data["profile_hash"], "policy_hash") != policy_hash):
+                raise ProtocolError("job.done result does not match its policy reference")
             return cls(job_id=job_id, id=integer(data["id"], "id", 1), pid=pid,
-                       generation=integer(data["generation"], "generation", 1),
-                       profile_hash=profile_hash(data["profile_hash"]),
+                       instance_id=instance_id, generation=generation,
+                       document_hash=document_hash, policy_hash=policy_hash,
                        exit_code=integer(data["exit_code"], "exit_code", maximum=255),
                        reason=dict(reason), stdout=streams[0], stderr=streams[1],
                        elapsed=duration(data["elapsed"], "elapsed"),
                        preparation_duration=duration(data["preparation_duration"], "preparation_duration"),
                        queue_duration=duration(data["queue_duration"], "queue_duration"),
                        max_output_bytes=budget, reaped=reaped, state_history=tuple(history),
-                       cgroup_stats=data["cgroup_stats"], enforcement=data["enforcement"], cleanup=cleanup)
+                       cgroup_stats=data["cgroup_stats"], enforcement=data["enforcement"],
+                       execution=data["execution"], cleanup=cleanup)
         except KeyError as error:
             raise ProtocolError(f"missing result field: {error.args[0]}") from error

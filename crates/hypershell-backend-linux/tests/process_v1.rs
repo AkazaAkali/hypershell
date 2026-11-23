@@ -1,0 +1,495 @@
+#![cfg(target_os = "linux")]
+
+use hypershell_backend_linux::{
+    capabilities::{self, ProbeReport},
+    enforcement::{
+        LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
+    },
+};
+use hypershell_core::policy::{
+    CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicySnapshot,
+};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture {
+    workspace: PathBuf,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let timer = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "hypershell-linux-v1-test-{}-{timer}",
+            std::process::id(),
+        ));
+        fs::create_dir(&root).unwrap();
+        let workspace = root.join("work");
+        fs::create_dir(&workspace).unwrap();
+        Self { workspace, root }
+    }
+
+    fn source(&self, deny: &[&str], extra_reads: &[&Path]) -> String {
+        let system: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
+            .into_iter()
+            .filter(|path| Path::new(path).exists())
+            .chain(["${WORKSPACE}/readonly"])
+            .chain(extra_reads.iter().map(|path| path.to_str().unwrap()))
+            .collect();
+        include_str!("../../../profiles/default.toml")
+            .lines()
+            .map(|line| {
+                if line.starts_with("read_only = ") {
+                    format!("read_only = {system:?}")
+                } else if line.starts_with("deny = ") {
+                    format!("deny = {deny:?}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn snapshot(
+        &self,
+        deny: &[&str],
+    ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
+        self.snapshot_with_reads(deny, &[])
+    }
+
+    fn snapshot_with_reads(
+        &self,
+        deny: &[&str],
+        reads: &[&Path],
+    ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
+        let declaration = PolicyDeclaration::parse(&self.source(deny, reads))?;
+        let context = CompileContext {
+            workspace: self.workspace.clone(),
+            job_scratch: self.root.clone(),
+            home: PathBuf::new(),
+            uid: unsafe { libc::geteuid() },
+        };
+        PolicyCompiler::new(None)
+            .prepare(
+                "test-policy",
+                &declaration,
+                &context,
+                1,
+                &JobRestrictions::default(),
+            )
+            .map(Arc::new)
+    }
+
+    fn work(&self, name: &str) -> PathBuf {
+        self.workspace.join(name)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn mutable_nested_deny_blocks_only_the_selected_subtree() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::create_dir_all(fixture.work("project/.ssh/inner")).unwrap();
+    fs::create_dir(fixture.work("project/.ssh-old")).unwrap();
+    fs::write(fixture.work("project/.ssh/config"), b"fixture").unwrap();
+    fs::write(fixture.work("project/.ssh-old/config"), b"sibling").unwrap();
+    fs::hard_link(
+        fixture.work("project/.ssh/config"),
+        fixture.work("hardlink"),
+    )
+    .unwrap();
+    fs::copy(fixture.work("project/.ssh/config"), fixture.work("copy")).unwrap();
+    std::os::unix::fs::symlink("project/.ssh", fixture.work("selected")).unwrap();
+    std::os::unix::fs::symlink("project/.ssh/config", fixture.work("blocked_link")).unwrap();
+    std::os::unix::fs::symlink("copy", fixture.work("allowed_link")).unwrap();
+    let snapshot = fixture
+        .snapshot(&["${WORKSPACE}/selected", "${WORKSPACE}/project/.ssh/inner"])
+        .unwrap();
+
+    let code = r#"
+from pathlib import Path
+import errno
+import os
+for name in ('project/.ssh/config', 'selected/config', 'blocked_link'):
+    try:
+        Path(name).read_bytes()
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.ENOENT), error
+    else:
+        raise AssertionError(name)
+assert Path('project/.ssh-old/config').read_bytes() == b'sibling'
+for name in ('hardlink', 'copy', 'allowed_link'):
+    assert Path(name).read_bytes() == b'fixture', name
+try:
+    os.rename('project', 'moved')
+except OSError as error:
+    assert error.errno == errno.EBUSY, error
+else:
+    raise AssertionError('writable ancestor moved within the task')
+Path('ordinary').write_bytes(b'present')
+os.rename('ordinary', 'output')
+"#;
+    let plan = LaunchPlan::prepare(
+        snapshot,
+        LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let evidence = &plan.enforcement_report().unwrap().filesystem_deny;
+    assert_eq!(
+        evidence["masked"],
+        serde_json::json!([fixture.work("project/.ssh")])
+    );
+    assert_eq!(evidence["warnings"], serde_json::json!([]));
+    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let outcome = Launcher::new()
+        .unwrap()
+        .execute_controlled(plan, control)
+        .unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(fixture.work("output")).unwrap(), b"present");
+    assert_eq!(
+        fs::read(fixture.work("project/.ssh/config")).unwrap(),
+        b"fixture"
+    );
+}
+
+#[test]
+fn missing_denies_only_warn_and_allow_a_later_entry() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::write(fixture.work("regular"), b"file").unwrap();
+    std::os::unix::fs::symlink("absent", fixture.work("dangling")).unwrap();
+    let snapshot = fixture
+        .snapshot(&[
+            "${WORKSPACE}/absent",
+            "${WORKSPACE}/dangling",
+            "${WORKSPACE}/regular/no-directory",
+        ])
+        .unwrap();
+    let command = "mkdir absent && printf ok > absent/item && test \"$(cat dangling/item)\" = ok";
+    let plan = LaunchPlan::prepare(snapshot, LaunchSpec::new(["/usr/bin/bash", "-c", command]))
+        .and_then(|plan| plan.compile_enforcement(&probe))
+        .unwrap();
+    let evidence = &plan.enforcement_report().unwrap().filesystem_deny;
+    assert_eq!(evidence["masked"], serde_json::json!([]));
+    assert_eq!(
+        evidence["ignored_missing"],
+        serde_json::json!([
+            fixture.work("absent"),
+            fixture.work("dangling"),
+            fixture.work("regular/no-directory"),
+        ])
+    );
+    let warnings = evidence["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 3);
+    assert!(warnings.iter().all(|warning| warning
+        .as_str()
+        .unwrap()
+        .contains("ignored missing directory")));
+    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(fixture.work("absent/item")).unwrap(), b"ok");
+}
+
+#[test]
+fn replacing_a_prepared_deny_target_stops_launch() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::create_dir(fixture.work("private")).unwrap();
+    let snapshot = fixture.snapshot(&["${WORKSPACE}/private"]).unwrap();
+    let plan = LaunchPlan::prepare(
+        snapshot,
+        LaunchSpec::new(["/usr/bin/bash", "-c", ": > payload-executed"]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    fs::rename(fixture.work("private"), fixture.work("previous")).unwrap();
+    fs::create_dir(fixture.work("private")).unwrap();
+    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+    assert!(
+        matches!(
+            outcome.reason,
+            LaunchReason::SetupFailed {
+                stage: Stage::Namespace,
+                errno: libc::ESTALE,
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(!fixture.work("payload-executed").exists());
+}
+
+#[test]
+fn deny_of_an_existing_file_is_unsupported_even_through_a_symlink() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::write(fixture.work("file"), b"fixture").unwrap();
+    std::os::unix::fs::symlink("file", fixture.work("link")).unwrap();
+    for deny in ["${WORKSPACE}/file", "${WORKSPACE}/link"] {
+        let error = fixture.snapshot(&[deny]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                hypershell_core::policy::PolicyError::Unsupported(ref issue)
+                    if issue.contains("directory targets only")
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn validates_all_path_entries_and_preserves_fixed_job_environment() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let snapshot = fixture.snapshot(&[]).unwrap();
+    let mut launch = LaunchSpec::new(["true"]);
+    launch.env.insert("PATH".into(), "/usr/bin:relative".into());
+    let error = LaunchPlan::prepare(snapshot, launch).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("conflicts with the fixed policy value"));
+
+    let source = fixture.source(&[], &[]).replace(
+        r#"PATH = "/usr/local/bin:/usr/bin:/bin""#,
+        r#"PATH = "/usr/bin:relative""#,
+    );
+    let mut compiler = PolicyCompiler::new(None);
+    let snapshot = compiler
+        .compile_source(
+            "invalid-path",
+            &source,
+            &CompileContext {
+                workspace: fixture.workspace.clone(),
+                job_scratch: fixture.root.clone(),
+                home: PathBuf::new(),
+                uid: unsafe { libc::geteuid() },
+            },
+            None,
+        )
+        .unwrap();
+    let error = LaunchPlan::prepare(Arc::new(snapshot), LaunchSpec::new(["true"])).unwrap_err();
+    assert!(
+        matches!(error, LaunchError::InvalidPlan(message) if message.contains("every task PATH entry"))
+    );
+}
+
+fn delegated_probe() -> Option<ProbeReport> {
+    let probe = capabilities::probe().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || !probe.namespace_ok || !probe.cgroup_writable || !probe.namespaces.pid {
+        assert!(
+            std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
+            "real non-root task lifecycle required, probe={probe:?}",
+        );
+        eprintln!("SKIP reason=Linux namespace/cgroup ordinary-user runner unavailable");
+        return None;
+    }
+    Some(probe)
+}
+
+#[test]
+fn delegated_ordinary_user_exec_applies_filesystem_resources_and_lifecycle() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let uid = unsafe { libc::geteuid() };
+
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::write(fixture.work("readonly/value"), b"original").unwrap();
+    let script = fixture.work("task");
+    fs::write(
+        &script,
+        br#"#!/usr/bin/bash
+set -eu
+[[ "$$" == 2 && "$PPID" == 1 && "$(umask)" == 0077 ]]
+[[ ! -e /proc/self/status && -d "$TMPDIR" ]]
+[[ "$(cat readonly/value)" == original ]]
+if printf replaced > readonly/value; then exit 42; fi
+[[ ! -v TMP && ! -v TEMP ]]
+printf '%s' "$PWD" > cwd-record
+printf '%s' "$TMPDIR" > scratch-record
+(sleep 60 &)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot(&[]).unwrap(),
+        LaunchSpec::new(["/usr/bin/bash", "./task"]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    assert!(plan.enforcement_report().unwrap().resource_limits_enforced);
+    let cgroup = plan.cgroup_path().unwrap().to_owned();
+    for (name, expected) in [
+        ("memory.max", "536870912"),
+        ("memory.swap.max", "0"),
+        ("memory.oom.group", "1"),
+        ("pids.max", "32"),
+        ("cpu.max", "100000 100000"),
+    ] {
+        let value = fs::read_to_string(cgroup.join(name)).unwrap();
+        assert_eq!(value.trim(), expected, "{name}");
+    }
+    let launcher = Launcher::new().unwrap();
+    let result = launcher.execute(plan).unwrap();
+    assert_eq!(
+        result.reason,
+        LaunchReason::Exited { code: 0 },
+        "stderr={:?}",
+        String::from_utf8_lossy(&result.stderr),
+    );
+    assert_eq!(
+        fs::read(fixture.work("readonly/value")).unwrap(),
+        b"original"
+    );
+    let cwd = fs::read_to_string(fixture.work("cwd-record")).unwrap();
+    assert_eq!(Path::new(&cwd), fixture.workspace);
+    let marker = fs::metadata(fixture.work("cwd-record")).unwrap();
+    assert_eq!(marker.uid(), uid);
+    assert_eq!(marker.mode() & 0o777, 0o600);
+    let scratch = fs::read_to_string(fixture.work("scratch-record")).unwrap();
+    assert!(!Path::new(&scratch).exists());
+    assert!(!cgroup.exists());
+}
+
+#[test]
+fn direct_script_reopens_the_pinned_file_at_its_original_path() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let programs = fixture.root.join("programs");
+    fs::create_dir(&programs).unwrap();
+    let script = programs.join("task");
+    let interpreter = programs.join("interpreter");
+    fs::write(
+        &script,
+        format!(
+            "#!{}\nprintf '%s\\n%s\\n' \"$0\" \"$1\" > script-result\n",
+            interpreter.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &interpreter,
+        br#"#!/usr/bin/bash
+set -eu
+: > interpreter-ready
+while [[ ! -e resume ]]; do /usr/bin/sleep 0.01; done
+/usr/bin/stat -c '%d:%i' "$1" > reopened-object
+exec /usr/bin/bash "$@"
+"#,
+    )
+    .unwrap();
+    for program in [&script, &interpreter] {
+        fs::set_permissions(program, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let original = fs::metadata(&script).unwrap();
+    let plan = LaunchPlan::prepare(
+        fixture
+            .snapshot_with_reads(&[], &[&script, &interpreter])
+            .unwrap(),
+        LaunchSpec::new([script.as_os_str(), "argument".as_ref()]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let cgroup = plan.cgroup_path().unwrap().to_owned();
+    let launcher = Launcher::new().unwrap();
+    let result = thread::scope(|scope| {
+        let executing = scope.spawn(|| {
+            let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(8)), None));
+            launcher.execute_controlled(plan, control).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fixture.work("interpreter-ready").exists() {
+            assert!(!executing.is_finished(), "script interpreter exited early");
+            assert!(
+                Instant::now() < deadline,
+                "script interpreter did not start"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::rename(&script, programs.join("original")).unwrap();
+        fs::write(&script, b"printf changed > replacement-ran\n").unwrap();
+        fs::write(fixture.work("resume"), []).unwrap();
+        executing.join().unwrap()
+    });
+    assert_eq!(
+        result.reason,
+        LaunchReason::Exited { code: 0 },
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.work("script-result")).unwrap(),
+        format!("{}\nargument\n", script.display())
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.work("reopened-object")).unwrap(),
+        format!("{}:{}\n", original.dev(), original.ino())
+    );
+    assert!(!fixture.work("replacement-ran").exists());
+    assert!(!cgroup.exists());
+}
+
+#[test]
+fn direct_script_under_a_shared_directory_is_refused_before_execution() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let script = fixture.work("task");
+    fs::write(&script, b"#!/usr/bin/bash\n: > unexpected\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+    // A nested file bind cannot stabilize the directory entries in the shared
+    // parent mount. Even with an exact allow, this route must fail closed.
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot_with_reads(&[], &[&script]).unwrap(),
+        LaunchSpec::new([script.as_os_str()]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let cgroup = plan.cgroup_path().unwrap().to_owned();
+    let result = Launcher::new().unwrap().execute(plan).unwrap();
+    assert_eq!(
+        result.reason,
+        LaunchReason::SetupFailed {
+            stage: Stage::ScriptPath,
+            errno: libc::EOPNOTSUPP
+        }
+    );
+    assert_eq!(result.exit_code, 126);
+    assert!(!fixture.work("unexpected").exists());
+    assert!(!cgroup.exists());
+}

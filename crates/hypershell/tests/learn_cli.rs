@@ -68,13 +68,11 @@ impl Fixture {
     fn validate(&self, selector: &Path) -> Value {
         let output = self
             .command()
-            .args(["profile", "validate"])
+            .args(["policy", "check"])
             .arg(selector)
             .arg("--json")
             .arg("--workspace")
             .arg(&self.root)
-            .arg("--job-scratch")
-            .arg(self.root.join("scratch"))
             .output()
             .unwrap();
         code(&output, 0);
@@ -329,23 +327,29 @@ print('tracee-output')
         );
     }
     let document: toml::Value = toml::from_str(&draft).unwrap();
-    assert_eq!(document["schema"].as_integer(), Some(1));
-    assert_eq!(document["extends"].as_str(), Some("python-code"));
-    assert!(
-        document.get("fs").is_none(),
+    assert_eq!(document["version"].as_integer(), Some(1));
+    assert_eq!(document["metadata"]["name"].as_str(), Some("learned-draft"));
+    let baseline = include_str!("../../../profiles/python-code.toml");
+    let baseline = if cfg!(target_arch = "aarch64") {
+        baseline.replace(", \"/lib64\"", "")
+    } else {
+        baseline.to_owned()
+    };
+    let mut baseline_policy: toml::Value = toml::from_str(&baseline).unwrap();
+    baseline_policy["metadata"]["name"] = toml::Value::String("learned-draft".into());
+    assert_eq!(
+        document, baseline_policy,
         "observations must not grant permissions"
     );
-    assert!(document.get("net").is_none());
-    assert!(document.get("unix").is_none());
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let baseline = fixture.validate(Path::new("python-code"));
     let generated = fixture.validate(&path);
-    for field in ["fs", "net", "unix", "limits", "process", "requirements"] {
-        assert_eq!(generated["snapshot"][field], baseline["snapshot"][field]);
-    }
+    assert_eq!(baseline["schema_valid"], true);
+    assert_eq!(generated["schema_valid"], true);
+    assert_ne!(generated["document_hash"], baseline["document_hash"]);
     assert_eq!(
         fs::read_dir(fixture.root.join("config")).unwrap().count(),
         0
@@ -390,9 +394,20 @@ listener.close()
         "{draft}"
     );
     let report = fixture.validate(&fixture.root.join("network.toml"));
-    assert_eq!(report["snapshot"]["net"]["mode"], "none");
-    assert_eq!(report["snapshot"]["unix"]["mode"], "deny");
-    assert_eq!(report["snapshot"]["requirements"]["abi_required"], 3);
+    assert_eq!(report["schema_valid"], true);
+    let document: toml::Value = toml::from_str(&draft).unwrap();
+    assert_eq!(
+        document["isolation"]["network_view"].as_str(),
+        Some("isolated")
+    );
+    assert_eq!(
+        document["network"]["egress"]["default"].as_str(),
+        Some("deny")
+    );
+    assert!(document["network"]["egress"]["allow"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

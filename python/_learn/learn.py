@@ -249,27 +249,27 @@ def parse_trace(text):
             "successful_calls": calls, "failed_calls": failures}
 
 
-def render_draft(observations):
+def render_draft(observations, baseline):
     lines = [
         "# WARNING: DRAFT; manual review required. Learning ran UNCONFINED with a trusted command.",
         "# Never automatically enabled. Every observed permission below is a COMMENT.",
-        "# This file activates only the existing python-code baseline when explicitly loaded.",
+        "# The complete policy below copies the python-code baseline.",
         "# Trace/command completed successfully; observations are neither minimal nor complete.",
         "# Only successful open/openat/openat2/creat/connect/bind calls were collected.",
         "# Missing: mmap/stat/access/exec/path mutations, failed attempts, and unexecuted branches.",
         "# FD paths are observations subject to races; device, ioctl and directory rights need review.",
         "# Review exact paths and merge with baseline; never widen to ancestors automatically.",
-        "schema = 1", 'name = "learned-draft"', 'extends = "python-code"', "",
+        baseline.replace('name = "python-code"', 'name = "learned-draft"', 1).rstrip(), "",
         "# Successful calls: {}. Failed calls (not grants): {}.".format(
             observations["successful_calls"], observations["failed_calls"]),
         "# Suggested filesystem observations (all inactive; preserve baseline when reviewing):",
-        "# [fs]",
+        "# [filesystem]",
     ]
-    for kind in ("readonly", "writable"):
-        lines.append("# " + kind + " = [")
+    for kind, field in (("readonly", "read_only"), ("writable", "read_write")):
+        lines.append("# " + field + " = [")
         lines.extend("#   " + json.dumps(path, ensure_ascii=True) + "," for path in observations[kind])
         lines.append("# ]")
-    lines.extend(["", "# Network remains none; Unix sockets remain deny through python-code.",
+    lines.extend(["", "# Network observations leave the baseline isolation and rules unchanged.",
                   "# Successful endpoint observations only; no host/network rule is inferred:"])
     lines.extend("# " + json.dumps(item, ensure_ascii=True, sort_keys=True)
                  for item in observations["network"])
@@ -486,6 +486,7 @@ def collect(command, timeout, stopped):
 
 def parse_args(arguments):
     parser = argparse.ArgumentParser(description="Collect an unconfined, manually reviewed policy draft")
+    parser.add_argument("--baseline", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--timeout", type=int, default=10)
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -517,7 +518,7 @@ def collect_draft(args, reserved, stopped):
         print("hypershell learn: command failed; no draft written", file=sys.stderr)
         return result if 0 < result <= 255 else 128 - result
     observations = parse_trace(trace)
-    reserved.publish(render_draft(observations), stopped)
+    reserved.publish(render_draft(observations, args.baseline), stopped)
     if stopped[0]:
         reserved.published = False
         raise InterruptedError(stopped[0])

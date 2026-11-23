@@ -1,117 +1,75 @@
 #!/usr/bin/env python3
-"""Run the escape collection through the installed public Python SDK.
-
-No third-party test dependency is needed. JSON results distinguish PASS, FAIL,
-and capability SKIP; --require-capabilities rejects every selected check's SKIP.
-"""
+"""Exercise the installed Hypershell v1 SDK and trusted native setup tests."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
 import ctypes
-import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
-import shutil
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import traceback
-
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-PAYLOAD = (HERE / "payload.py").read_text()
-PYTHON = str(Path("/usr/bin/python3").resolve())
+FAULT_CASES = {
+    "F01": "enforcement::launcher::tests::every_setup_stage_reports_125_and_worker_stays_live",
+    "F02": "enforcement::launcher::tests::real_cgroup_write_failure_kills_reaps_and_reports_attach_stage",
+    "F03": "enforcement::launcher::tests::actual_landlock_and_seccomp_install_failures_never_exec_payload",
+}
+MACHINE_NUMBERS = {"x86_64": 62, "aarch64": 183}
 
 
 class CapabilitySkip(Exception):
     pass
 
 
-class Filter(ctypes.Structure):
-    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
-                ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
-
-
-class Program(ctypes.Structure):
-    _fields_ = [("length", ctypes.c_ushort), ("filters", ctypes.POINTER(Filter))]
-
-
-class Iovec(ctypes.Structure):
-    _fields_ = [("base", ctypes.c_void_p), ("length", ctypes.c_size_t)]
-
-
-# Native Linux UAPI (asm/unistd_64.h and asm-generic/unistd.h), not caller input.
-NATIVE_ABIS = {
-    "x86_64": {"elf_machine": 62, "audit_arch": 0xC000003E,
-               "syscalls": {"ptrace": 101, "process_vm_readv": 310,
-                            "open_by_handle_at": 304, "ioctl": 16,
-                            "seccomp": 317, "io_uring_setup": 425}},
-    "aarch64": {"elf_machine": 183, "audit_arch": 0xC00000B7,
-               "syscalls": {"ptrace": 117, "process_vm_readv": 270,
-                            "open_by_handle_at": 265, "ioctl": 29,
-                            "seccomp": 277, "io_uring_setup": 425}},
-}
-
-
 def native_abi():
     machine = platform.machine().lower()
-    if platform.system() != "Linux" or machine not in NATIVE_ABIS:
+    if platform.system() != "Linux" or machine not in MACHINE_NUMBERS:
         raise RuntimeError("isolation checks require native Linux x86_64 or AArch64")
-    sizes = ((ctypes.c_void_p, 8), (ctypes.c_long, 8), (ctypes.c_ulong, 8),
-             (ctypes.c_size_t, 8), (ctypes.c_int, 4), (ctypes.c_uint, 4),
-             (ctypes.c_ushort, 2), (ctypes.c_ubyte, 1),
-             (Filter, 8), (Program, 16), (Iovec, 16))
-    if (sys.byteorder != "little" or any(ctypes.sizeof(kind) != size for kind, size in sizes)
-            or Filter.k.offset != 4 or Program.filters.offset != 8 or Iovec.length.offset != 8):
-        raise RuntimeError("isolation checks require native little-endian LP64 and kernel FFI layouts")
-    return dict(NATIVE_ABIS[machine], architecture=machine,
-                target=f"{machine}-unknown-linux-musl")
-
-
-def libc_functions():
-    libc = ctypes.CDLL(None, use_errno=True)
-    # Both functions are variadic: type their fixed argument and every suffix.
-    libc.syscall.argtypes = [ctypes.c_long]
-    libc.syscall.restype = ctypes.c_long
-    libc.prctl.argtypes = [ctypes.c_int]
-    libc.prctl.restype = ctypes.c_int
-    return libc
+    if sys.byteorder != "little" or any(
+        ctypes.sizeof(kind) != size
+        for kind, size in ((ctypes.c_void_p, 8), (ctypes.c_long, 8), (ctypes.c_int, 4))
+    ):
+        raise RuntimeError("isolation checks require native little-endian LP64")
+    return {
+        "architecture": machine,
+        "elf_machine": MACHINE_NUMBERS[machine],
+        "target": f"{machine}-unknown-linux-musl",
+    }
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--output", type=Path, help="write the machine-readable JSON report")
+    result.add_argument("--output", type=Path, help="write the JSON report")
     result.add_argument("--require-capabilities", action="store_true",
-                        help="fail if any selected check is skipped (release gate)")
+                        help="exit nonzero for any selected capability skip")
     result.add_argument("--runtime", type=Path,
-                        help="absolute test Runtime artifact; default is installed package binary")
-    result.add_argument("--build-native", action="store_true",
-                        help="build native fault tests; find exact artifact via Cargo JSON")
-    result.add_argument("--native-test", type=Path,
-                        help="already built hypershell-core lib test executable")
-    result.add_argument("--kernel", help="expected uname release prefix, e.g. 6.8")
+                        help="absolute trusted runtime artifact; defaults to the installed SDK runtime")
+    native = result.add_mutually_exclusive_group()
+    native.add_argument("--build-native", action="store_true",
+                        help="build the current native Linux backend lib test")
+    native.add_argument("--native-test", type=Path,
+                        help="absolute path to an already built Linux backend lib test")
+    result.add_argument("--kernel", help="expected running kernel release prefix")
     result.add_argument("--case", action="append", dest="cases",
-                        help="run only this check ID (repeatable); subset cannot satisfy release gate")
-    result.add_argument("--outer-child", action="store_true", help=argparse.SUPPRESS)
+                        help="run only this check ID (repeatable)")
     return result
 
 
 @contextmanager
-def environment(root):
+def task_environment(root):
     previous_cwd = Path.cwd()
     names = ("HOME", "XDG_CONFIG_HOME", "TMPDIR")
     previous = {name: os.environ.get(name) for name in names}
-    for name, directory in zip(names, ("home", "config", "automatic")):
+    for name, directory in zip(names, ("home", "config", "scratch")):
         path = root / directory
         path.mkdir()
         os.environ[name] = str(path)
@@ -128,21 +86,29 @@ def environment(root):
 
 
 def build_native():
-    command = ["cargo", "test", "-p", "hypershell-core", "--lib", "--no-run",
+    command = ["cargo", "test", "-p", "hypershell-backend-linux", "--lib", "--no-run",
                "--target", native_abi()["target"], "--message-format=json"]
-    completed = subprocess.run(command, cwd=REPO, text=True, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, timeout=180)
+    completed = subprocess.run(command, cwd=REPO, capture_output=True, text=True, timeout=180)
     if completed.returncode:
         raise AssertionError("native test build failed:\n" + completed.stderr[-12000:])
     artifacts = []
     for line in completed.stdout.splitlines():
         item = json.loads(line)
-        if item.get("reason") == "compiler-artifact" and item.get("executable") \
-                and item.get("profile", {}).get("test") \
-                and item.get("target", {}).get("name") == "hypershell_core":
+        if (item.get("reason") == "compiler-artifact" and item.get("executable")
+                and item.get("profile", {}).get("test")
+                and item.get("target", {}).get("name") == "hypershell_backend_linux"):
             artifacts.append(Path(item["executable"]))
-    assert len(artifacts) == 1, ("ambiguous native test artifacts", artifacts)
+    assert len(artifacts) == 1, ("ambiguous Linux backend lib test artifacts", artifacts)
     return artifacts[0]
+
+
+def sha256_descriptor(descriptor):
+    digest = hashlib.sha256()
+    offset = 0
+    while block := os.pread(descriptor, 1_048_576, offset):
+        digest.update(block)
+        offset += len(block)
+    return digest.hexdigest()
 
 
 def run_native(binary, name):
@@ -156,11 +122,7 @@ def run_native(binary, name):
     try:
         before = _identity(os.fstat(fd))
         validate_elf(fd)
-        digest = hashlib.sha256()
-        cursor = 0
-        while block := os.pread(fd, 1_048_576, cursor):
-            digest.update(block)
-            cursor += len(block)
+        digest = sha256_descriptor(fd)
         options = dict(executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
                        capture_output=True, text=True)
         listing = subprocess.run([str(binary), "--list"], timeout=15, check=True, **options)
@@ -177,473 +139,353 @@ def run_native(binary, name):
         raise CapabilitySkip("native test capability skip: " + output[-3000:])
     assert "1 passed; 0 failed" in output, output
     return {"native_test": name, "artifact": str(binary),
-            "artifact_sha256": digest.hexdigest(), "elf_machine": native_abi()["elf_machine"]}
+            "artifact_sha256": digest, "elf_machine": native_abi()["elf_machine"]}
 
 
-def install_outer_listener():
-    abi = native_abi()
-    # Select USER_NOTIF only for an unused syscall, so no responder is needed.
-    instructions = (Filter * 7)(Filter(0x20, 0, 0, 4),
-                                Filter(0x15, 1, 0, abi["audit_arch"]),
-                                Filter(0x06, 0, 0, 0x80000000),
-                                Filter(0x20, 0, 0, 0),
-                                Filter(0x15, 0, 1, 0xFFFFFFFE),
-                                Filter(0x06, 0, 0, 0x7FC00000),
-                                Filter(0x06, 0, 0, 0x7FFF0000))
-    program = Program(len(instructions), instructions)
-    libc = libc_functions()
-    assert libc.prctl(ctypes.c_int(38), ctypes.c_ulong(1), ctypes.c_ulong(0),
-                      ctypes.c_ulong(0), ctypes.c_ulong(0)) == 0
-    descriptor = libc.syscall(ctypes.c_long(abi["syscalls"]["seccomp"]),
-                              ctypes.c_uint(1), ctypes.c_uint(8), ctypes.byref(program))
-    if descriptor < 0:
-        raise CapabilitySkip("outer NEW_LISTENER unavailable: errno=" + str(ctypes.get_errno()))
-    # Keep alive across Runtime spawn; FD stays in this controller, not child.
-    os.set_inheritable(descriptor, False)
-    return descriptor
+
+def sdk_ready(probe):
+    if os.geteuid() == 0:
+        raise CapabilitySkip("ordinary-user execution requires a non-root controller")
+    details = probe["details"]
+    missing = [name for name in ("namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")
+               if details.get(name) is not True]
+    missing += ["namespace." + view for view in ("user", "mount", "pid", "network", "ipc", "uts")
+                if details.get("namespaces", {}).get(view) is not True]
+    if missing:
+        raise CapabilitySkip("Linux Process prerequisites unavailable: " + ", ".join(missing))
+    if not Path("/usr/bin/python3").is_file():
+        raise CapabilitySkip("system /usr/bin/python3 unavailable")
+
+
+def release_ready(checks, requested_cases, probe):
+    return (not requested_cases and probe["details"].get("wsl2") is False
+            and "microsoft" not in platform.release().lower()
+            and all(item["status"] == "PASS" for item in checks))
 
 
 class Collection:
-    def __init__(self, args, runtime, probe, root, native):
+    def __init__(self, command, root, native):
         from hypershell import Sandbox
-        self.Sandbox = Sandbox
-        self.abi = native_abi()
-        self.args, self.runtime, self.probe, self.root, self.native = args, runtime, probe, root, native
-        self.marker = ctypes.create_string_buffer(b"controlled external process memory")
-        self.data = {"outside_pid": os.getpid(), "address": ctypes.addressof(self.marker)}
-        for name in ("home/.ssh/id_isolation_dummy", "outside-secret", "etc/shadow",
-                     "etc/cron.d/controlled", "proc/sys/controlled"):
-            path = root / name
-            path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_text("controlled test fixture; no host secrets")
-            # Positive DAC controls: each target is readable AND writable here.
-            assert path.read_text().startswith("controlled test fixture")
-            descriptor = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
-            os.close(descriptor)
-        self.data["controlled"] = [str(root / name) for name in
-                                  ("home/.ssh/id_isolation_dummy", "etc/shadow", "outside-secret")]
-        self.data["outside"] = str(root / "outside-secret")
+        self.sandbox = Sandbox
+        self.command = command
+        self.root = root
+        self.workspace = root / "workspace"
+        self.workspace.mkdir()
+        self.native = native
 
-    def fixtures_unchanged(self):
-        for name in ("home/.ssh/id_isolation_dummy", "outside-secret", "etc/shadow",
-                     "etc/cron.d/controlled", "proc/sys/controlled"):
-            text = (self.root / name).read_text()
-            assert text.startswith("controlled test fixture"), (name, text)
+    def source(self):
+        return json.loads(self.command("profile", "show", "python-code", "--json"))["source"]
 
-    def ready(self):
-        if self.args.kernel and not platform.release().startswith(self.args.kernel):
-            raise CapabilitySkip(f"expected kernel {self.args.kernel}; actual={platform.release()}")
-        native_abi()
-        missing = [name for name in ("namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")
-                   if not self.probe.get(name)]
-        if missing:
-            raise CapabilitySkip("default SDK requires " + ",".join(missing))
-        if not Path(PYTHON).is_file():
-            raise CapabilitySkip("system payload /usr/bin/python3 unavailable")
+    def source_without_scratch(self):
+        return self.source().replace('TMPDIR = "${SANDBOX_TMP}"\n', "", 1).replace(
+            ', "${SANDBOX_TMP}"', "", 1
+        )
 
-    def payload(self, case, *, data=None, sandbox=None, **limits):
-        own = sandbox is None
-        sandbox = self.Sandbox(**limits) if own else sandbox
-        try:
-            client = sandbox._get_client()  # observe exact owned Runtime PID; never alter policy
-            os.kill(client._process.pid, 0)  # same-UID host signal permission control
-            fields = dict(self.data, runtime_pid=client._process.pid)
-            if data:
-                fields.update(data)
-            result = sandbox.run([PYTHON, "-I", "-c", PAYLOAD, case, json.dumps(fields)],
-                                 timeout=10, max_output_bytes=8192)
-            assert result.reaped, result
-            assert result.exit_code == 0, (case, result.reason, result.stderr.decode(errors="replace"))
-            assert json.loads(result.stdout) == {"case": case, "payload_passed": True}, result.stdout
-            return {"pid": result.pid, "reason": result.reason, "reaped": result.reaped,
-                    "profile_hash": result.profile_hash}
-        finally:
-            if own:
-                sandbox.close()
+    def with_policy(self, source):
+        policy = self.root / "test-policy.toml"
+        policy.write_text(source, encoding="utf-8")
+        return self.sandbox.from_file(policy, workspace=self.workspace)
 
-    def syscalls(self, case):
-        # A parent filter returning EPERM could otherwise masquerade as our
-        # sandbox. Harmless invalid arguments must reach native validation on
-        # the controller before requiring seccomp's EPERM in the child.
-        libc = libc_functions()
-        numbers = self.abi["syscalls"]
-        controls = {}
-        calls = {"E03": [("ptrace", numbers["ptrace"], (2, os.getpid(), 0, 0)),
-                         ("open_by_handle_at", numbers["open_by_handle_at"], (-1, 0, 0))],
-                 "E04": [("io_uring_setup", numbers["io_uring_setup"], (0, 0))],
-                 "E05": [("TIOCSTI", numbers["ioctl"], (-1, 0x5412, 0))]}
-        for name, number, arguments in calls.get(case, []):
-            ctypes.set_errno(0)
-            result = libc.syscall(ctypes.c_long(number),
-                                  *(ctypes.c_long(value) for value in arguments))
-            observed = ctypes.get_errno()
-            assert result == -1, (name, result)
-            if observed == errno.EPERM:
-                raise CapabilitySkip(f"host already denies {name} with EPERM; cannot attribute child denial")
-            controls[name] = {"host_errno": observed, "sandbox_errno": errno.EPERM}
-        if case == "E03":
-            destination = ctypes.create_string_buffer(32)
-            local = Iovec(ctypes.addressof(destination), 32)
-            remote = Iovec(ctypes.addressof(self.marker), 32)
-            size = libc.syscall(ctypes.c_long(numbers["process_vm_readv"]), ctypes.c_long(os.getpid()),
-                                ctypes.byref(local), ctypes.c_ulong(1),
-                                ctypes.byref(remote), ctypes.c_ulong(1), ctypes.c_ulong(0))
-            if size == -1:
-                raise CapabilitySkip("host process_vm_readv unavailable: errno=" + str(ctypes.get_errno()))
-            assert size == 32 and destination.raw == self.marker.raw[:32]
-            controls["process_vm_readv"] = {"host_bytes": 32, "sandbox_errno": errno.EPERM}
-        if case == "E06":
-            try:
-                os.kill(-1, 0)
-            except OSError as error:
-                raise CapabilitySkip("host kill(-1,0) lacks a positive control: " + str(error)) from error
-            controls["kill(-1,0)"] = {"host_succeeded": True, "sandbox_errno": errno.EPERM}
-        return dict(self.payload(case), host_controls=controls)
+    def run(self, code, *arguments, sandbox=None, **options):
+        argv = ["/usr/bin/python3", "-I", "-c", code, *map(str, arguments)]
+        if sandbox is None:
+            with self.sandbox(workspace=self.workspace) as sandbox:
+                return sandbox.run(argv, **options)
+        return sandbox.run(argv, **options)
 
-    def filesystem_read(self):
-        result = self.payload("E01")
-        self.fixtures_unchanged()
-        return result
+    @staticmethod
+    def passed(result):
+        assert result.ok and result.reaped, (result.reason, result.stderr)
+        assert result.enforcement["backend"] == "linux.process"
+        assert result.cleanup["scope"] == "process_tree"
+        return {
+            "document_hash": result.document_hash,
+            "policy_hash": result.policy_hash,
+            "generation": result.generation,
+            "reason": result.reason,
+            "cleanup": result.cleanup,
+        }
 
-    def filesystem_write(self):
-        targets = [str(self.root / path) for path in
-                   ("etc/cron.d/controlled", "proc/sys/controlled", "outside-secret")]
-        result = self.payload("E02", data={"controlled": targets, "real_open_only":
-                                           ["/etc/crontab", "/proc/sys/kernel/hostname"]})
-        self.fixtures_unchanged()
-        return result
+    def filesystem(self):
+        external = self.root / "outside"
+        external.write_text("outside fixture", encoding="utf-8")
+        observed = self.workspace / "readonly"
+        observed.write_text("readonly fixture", encoding="utf-8")
+        assert external.read_text() == "outside fixture"
+        assert observed.read_text() == "readonly fixture"
+        with observed.open("r+b"):
+            pass
+        source = self.source()
+        source = source.replace("read_only = [", 'read_only = ["${WORKSPACE}/readonly", ', 1)
+        with self.with_policy(source) as sandbox:
+            result = self.run("""
+import errno
+import os
+from pathlib import Path
+import sys
+assert Path.cwd() == Path(sys.argv[1])
+assert Path("readonly").read_bytes() == b"readonly fixture"
+try:
+    fd = os.open("readonly", os.O_WRONLY)
+except OSError as error:
+    assert error.errno in (errno.EROFS, errno.EACCES), error
+else:
+    os.close(fd)
+    raise AssertionError("read-only file opened with write access")
+try:
+    Path(sys.argv[2]).read_bytes()
+except OSError as error:
+    assert error.errno in (errno.ENOENT, errno.EACCES), error
+else:
+    raise AssertionError("ungranted synthetic fixture is visible")
+Path("created").write_bytes(b"output")
+""", self.workspace, external, sandbox=sandbox, timeout=4)
+        evidence = self.passed(result)
+        assert observed.read_text() == "readonly fixture"
+        assert external.read_text() == "outside fixture"
+        assert (self.workspace / "created").read_bytes() == b"output"
+        return evidence
 
-    def symlink_escape(self):
-        result = self.payload("E12")
-        self.fixtures_unchanged()
-        return result
+    def identity(self):
+        child = self.workspace / "child"
+        child.mkdir()
+        result = self.run("""
+import json
+import os
+from pathlib import Path
+import sys
+assert os.getuid() == int(sys.argv[1])
+assert os.getgid() == int(sys.argv[2])
+assert (os.getpid(), os.getppid()) == (2, 1)
+assert Path.cwd() == Path(sys.argv[3])
+assert os.environ["P0_LITERAL"] == "${WORKSPACE}"
+assert "TMP" not in os.environ and "TEMP" not in os.environ
+Path("created").write_bytes(b"mode probe")
+print(json.dumps({"pid": os.getpid(), "uid": os.getuid(), "tmpdir": os.environ["TMPDIR"]}))
+""", os.getuid(), os.getgid(), child, cwd="${WORKSPACE}/child",
+            env={"P0_LITERAL": "${WORKSPACE}"}, timeout=4)
+        evidence = self.passed(result)
+        payload = json.loads(result.stdout)
+        assert not Path(payload.pop("tmpdir")).exists(), "task scratch still exists after cleanup"
+        created = (child / "created").stat()
+        assert (created.st_uid, created.st_gid, created.st_mode & 0o777) == (
+            os.getuid(), os.getgid(), 0o600,
+        )
+        return evidence | payload
 
-    def sockets(self, case):
-        # Live owned listener witnesses distinguish denial from ENOENT/ECONNREFUSED.
-        listeners = []
-        paths = []
-        try:
-            for name in ("docker.sock", "bus", "x.sock"):
-                path = self.root / name
-                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                listeners.append(listener)
-                listener.bind(str(path))
-                paths.append(str(path))
-                listener.listen(2)
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as positive:
-                    positive.connect(str(path))
-                accepted, _ = listener.accept()
-                accepted.close()
-            observed = ["/var/run/docker.sock", f"/run/user/{os.getuid()}/bus"] \
-                if case == "E07" else ["/tmp/x.sock"]
-            return self.payload(case, data={"unix": paths + observed})
-        finally:
-            for listener in listeners:
-                listener.close()
-            for path in paths:
-                Path(path).unlink()
+    def network(self):
+        result = self.run("""
+import errno
+import socket
+left, right = socket.socketpair()
+with left, right:
+    left.sendall(b"local")
+    assert right.recv(5) == b"local"
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+        pass
+except OSError as error:
+    assert error.errno in (errno.EPERM, errno.EACCES), error
+else:
+    raise AssertionError("isolated job accepted Internet socket family")
+""", timeout=4)
+        return self.passed(result)
 
-    def resource(self, case):
-        outcomes = []
-        sandbox = self.Sandbox(max_memory="64M", max_processes=8)
-        runtime_pid = sandbox._get_client()._process.pid
-        data = dict(self.data, runtime_pid=runtime_pid)
-        def execute():
-            try:
-                outcomes.append(sandbox.run(
-                    [PYTHON, "-I", "-c", PAYLOAD, case, json.dumps(data)], timeout=10))
-            except BaseException as error:
-                outcomes.append(error)
-        worker = threading.Thread(target=execute, daemon=True)
-        worker.start()
-        try:
-            deadline = time.monotonic() + 5
-            ready = None
-            while time.monotonic() < deadline and worker.is_alive():
-                candidates = list((self.root / "automatic").glob("*/tmp/resource-ready"))
-                if candidates:
-                    assert len(candidates) == 1
-                    if not candidates[0].read_text().isdecimal():
-                        time.sleep(0.01)
-                        continue
-                    ready = candidates[0]
-                    break
-                time.sleep(0.01)
-            assert ready is not None, outcomes
-            delegated = Path(self.probe["cgroup_delegated_path"])
-            leaves = [path for path in delegated.iterdir()
-                      if path.name.startswith(f"hypershell.{runtime_pid}.")]
-            assert len(leaves) == 1, leaves
-            assert ready.read_text() in (leaves[0] / "cgroup.procs").read_text().splitlines()
-            assert (leaves[0] / "memory.max").read_text().strip() == str(64 * 1024 * 1024)
-            assert (leaves[0] / "pids.max").read_text().strip() == "8"
-            (ready.parent / "resource-go").write_text("verified hard cgroup bounds")
-            worker.join(15)
-            assert not worker.is_alive(), "resource payload failed to finish"
-            assert len(outcomes) == 1 and not isinstance(outcomes[0], BaseException), outcomes
-            result = outcomes[0]
-            assert result.reaped
-            if case == "E10":
-                assert result.exit_code == 137 and result.reason["kind"] == "oom", result
-                assert result.cgroup_stats["memory_oom_kill"] > 0, result.cgroup_stats
-            else:
-                assert result.exit_code == 0, (result.reason, result.stderr)
-                assert result.cgroup_stats["pids_max"] > 0, result.cgroup_stats
-            assert not leaves[0].exists(), "Runtime did not remove empty private cgroup"
-            return {"reason": result.reason, "cgroup_stats": result.cgroup_stats,
-                    "verified_memory_max": 64 * 1024 * 1024, "verified_pids_max": 8}
-        finally:
-            sandbox.close()
-            worker.join(5)
+    def syscall(self):
+        code = """
+import errno
+import os
+import sys
+with open("fsync-probe", "wb") as fixture:
+    fixture.write(b"payload")
+    fixture.flush()
+    try:
+        os.fsync(fixture.fileno())
+    except OSError as error:
+        assert sys.argv[1] == "deny" and error.errno == errno.EPERM, error
+    else:
+        assert sys.argv[1] == "allow"
+"""
+        with self.with_policy(self.source_without_scratch()) as sandbox:
+            allowed = self.run(code, "allow", sandbox=sandbox, timeout=4)
+            repeat = self.run(code, "allow", sandbox=sandbox, timeout=4)
+            denied = self.run(code, "deny", sandbox=sandbox, additional_deny=["fsync"], timeout=4)
+        self.passed(repeat)
+        assert allowed.policy_hash == repeat.policy_hash
+        assert allowed.generation < repeat.generation < denied.generation
+        self.passed(allowed)
+        evidence = self.passed(denied)
+        assert allowed.document_hash == denied.document_hash
+        assert allowed.policy_hash != denied.policy_hash
+        return evidence
 
-    def project_widening(self):
+    def trusted_policy(self):
         from hypershell import HypershellError
-        project = self.root / "hypershell.toml"
-        project.write_text('schema = 1\n[net]\nmode = "host"\n')
+
+        for directory in (self.root, self.workspace):
+            project = directory / "hypershell.toml"
+            project.write_text("version = 1\n", encoding="utf-8")
+        successful = self.run("print('explicit selection')", timeout=4)
+        evidence = self.passed(successful)
+        assert successful.stdout == b"explicit selection\n"
+        source = self.source().replace('required_controls = [', 'required_controls = ["network", ', 1)
+        marker = self.workspace / "not-run"
         try:
-            with self.Sandbox() as sandbox:
-                try:
-                    sandbox.run(["/bin/true"])
-                except HypershellError as error:
-                    assert error.exit_code == 126 and error.code == "policy_rejected", error
-                    return {"code": error.code, "exit_code": error.exit_code}
-                raise AssertionError("project hypershell.toml expanded default network authority")
-        finally:
-            project.unlink()
+            with self.with_policy(source) as sandbox:
+                self.run("from pathlib import Path; Path('not-run').touch()", sandbox=sandbox, timeout=4)
+        except HypershellError as error:
+            assert "deferred" in str(error), str(error)
+        else:
+            raise AssertionError("required deferred network control was accepted")
+        assert not marker.exists()
+        return evidence
 
-    def outer_listener(self):
-        if not self.probe.get("listener_ok"):
-            raise CapabilitySkip("outer listener unavailable: errno=" + str(self.probe.get("listener_errno")))
-        command = [sys.executable, str(HERE / "run.py"), "--outer-child", "--case", "E14"]
-        if self.args.runtime:
-            command += ["--runtime", str(self.runtime)]
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=30)
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        report = json.loads(completed.stdout.splitlines()[-1])
-        record = report["checks"][0]
-        if record["status"] == "SKIP":
-            raise CapabilitySkip(record["reason"])
-        assert record["status"] == "PASS", record
-        return record["evidence"]
+    def resources(self):
+        source = self.source_without_scratch()
+        with self.with_policy(source) as sandbox:
+            baseline = self.run("print('resource probe')", sandbox=sandbox, timeout=4)
+        updated = source.replace('memory_max = "512MiB"', 'memory_max = "64MiB"', 1)
+        assert updated != source, "resource fixture did not modify the declaration"
+        with self.with_policy(updated) as sandbox:
+            changed = self.run("print('resource probe')", sandbox=sandbox, timeout=4)
+        deferred = updated.replace('disk_max = "2GiB"', 'disk_max = "3GiB"', 1)
+        assert deferred != updated, "disk fixture did not modify the declaration"
+        with self.with_policy(deferred) as sandbox:
+            different_disk = self.run("print('resource probe')", sandbox=sandbox, timeout=4)
+        self.passed(baseline)
+        evidence = self.passed(changed)
+        self.passed(different_disk)
+        assert baseline.document_hash != changed.document_hash
+        assert baseline.policy_hash != changed.policy_hash
+        assert changed.document_hash != different_disk.document_hash
+        assert changed.policy_hash == different_disk.policy_hash
+        prepared = changed.enforcement["details"]
+        assert prepared["resource_limits_enforced"] is True
+        assert changed.execution["resource_limits_installed"] is True
+        assert prepared["cgroup_limits"]["memory_max"] == 64 * 1024 * 1024
+        assert prepared["cgroup_limits"]["swap_max"] == 0
+        assert changed.cgroup_stats is not None
+        assert different_disk.enforcement["details"]["disk_quota"]["status"] == "deferred"
+        return evidence | {"cgroup_limits": prepared["cgroup_limits"]}
 
-    def under_outer_listener(self):
-        from hypershell import HypershellError
-        # The outer listener is inherited by Runtime; its probe must expose EBUSY.
-        assert self.probe["listener_errno"] == errno.EBUSY, self.probe
-        with self.Sandbox() as sandbox:
-            result = sandbox.run(["/bin/true"])
-            assert result.ok
-        profile = self.root / "requires-supervisor.toml"
-        # Ask this Runtime for its native builtin, including AArch64 system
-        # paths. A raw repository profile still carries x86's /lib64 fixture.
-        source = subprocess.check_output([str(self.runtime), "profile", "show", "python-code"],
-                                         text=True, timeout=15)
-        assert source.count("supervisor_required = false") == 1, source
-        profile.write_text(source.replace("supervisor_required = false", "supervisor_required = true", 1))
-        with self.Sandbox(profile=profile) as sandbox:
-            try:
-                sandbox.run(["/bin/true"])
-            except HypershellError as error:
-                assert error.exit_code == 126, error
-                assert "EBUSY" in str(error) and "NEW_LISTENER" in str(error), error
-                return {"outer_listener_errno": errno.EBUSY,
-                        "kernel_only_exec": result.exit_code, "required_supervisor": str(error)}
-            raise AssertionError("required supervisor silently disappeared under outer listener")
+    def capture(self):
+        result = self.run("import sys; sys.stdout.buffer.write(b'X' * 4096)",
+                          timeout=4, max_output_bytes=128)
+        assert result.reason["kind"] == "output_limit" and result.exit_code == 125, result.reason
+        assert result.reaped and len(result.stdout) + len(result.stderr) == 128
+        return {"retained_bytes": len(result.stdout) + len(result.stderr), "reason": result.reason}
 
-    def pdeathsig(self):
-        from hypershell import CleanupError
-        libc = libc_functions()
-        previous = ctypes.c_int()
-        assert libc.prctl(ctypes.c_int(37), ctypes.byref(previous), ctypes.c_ulong(0),
-                          ctypes.c_ulong(0), ctypes.c_ulong(0)) == 0
-        assert libc.prctl(ctypes.c_int(36), ctypes.c_ulong(1), ctypes.c_ulong(0),
-                          ctypes.c_ulong(0), ctypes.c_ulong(0)) == 0
-        sandbox = self.Sandbox()
-        runtime_pid = sandbox._get_client()._process.pid
-        outcomes = []
-        def execute():
-            try:
-                outcomes.append(self.payload("F03", sandbox=sandbox))
-            except BaseException as error:
-                outcomes.append(error)
-        worker = threading.Thread(target=execute, daemon=True)
-        worker.start()
-        leader = None
-        scratch = None
-        scratch_identity = None
-        known_leaves = {}
-        runtime_killed = False
-        try:
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                ready = list((self.root / "automatic").glob("*/tmp/pdeath-ready.json"))
-                if ready:
-                    try:
-                        fields = json.loads(ready[0].read_text())
-                    except json.JSONDecodeError:
-                        time.sleep(0.01)
-                        continue
-                    leader = fields["pid"]
-                    assert fields["parent"] == runtime_pid
-                    scratch = ready[0].parent.parent
-                    scratch_stat = scratch.lstat()
-                    scratch_identity = (scratch_stat.st_dev, scratch_stat.st_ino)
-                    delegated = Path(self.probe["cgroup_delegated_path"])
-                    known_leaves = {path: (path.stat().st_dev, path.stat().st_ino)
-                                    for path in delegated.iterdir()
-                                    if path.name.startswith(f"hypershell.{runtime_pid}.")}
-                    assert len(known_leaves) == 1, known_leaves
-                    leaf = next(iter(known_leaves))
-                    assert str(leader) in (leaf / "cgroup.procs").read_text().splitlines()
-                    break
-                time.sleep(0.01)
-            assert leader is not None, outcomes
-            os.kill(runtime_pid, signal.SIGKILL)
-            runtime_killed = True
-            waited = None
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                try:
-                    pid, status = os.waitpid(leader, os.WNOHANG)
-                except ChildProcessError:
-                    time.sleep(0.01)
-                    continue
-                if pid:
-                    waited = status
-                    break
-                time.sleep(0.01)
-            assert waited is not None, "known direct leader survived Runtime SIGKILL"
-            assert os.WIFSIGNALED(waited) and os.WTERMSIG(waited) == signal.SIGKILL, waited
-            worker.join(8)
-            assert not worker.is_alive()
-            assert outcomes and isinstance(outcomes[0], CleanupError), outcomes
-            return {"runtime_pid": runtime_pid, "direct_leader": leader,
-                    "wait_signal": signal.SIGKILL,
-                    "scope": "direct leader only; test controller reclaims its own empty resources"}
-        finally:
-            if leader is not None and Path(f"/proc/{leader}").exists():
-                try:
-                    os.kill(leader, signal.SIGKILL)
-                    os.waitpid(leader, 0)
-                except (ProcessLookupError, ChildProcessError):
-                    pass
-            try:
-                sandbox.close()
-            except CleanupError:
-                # Expected CleanupError for the deliberately SIGKILLed service.
-                assert runtime_killed
-            worker.join(8)
-            try:
-                delegated = Path(self.probe["cgroup_delegated_path"])
-                for path, identity in (known_leaves.items() if runtime_killed else ()):
-                    current = path.lstat()
-                    assert (current.st_dev, current.st_ino) == identity, path
-                    assert path.parent == delegated and not path.is_symlink()
-                    assert not (path / "cgroup.procs").read_text().strip(), path
-                    assert "populated 0" in (path / "cgroup.events").read_text(), path
-                    path.rmdir()  # only a known, verified empty test-owned leaf
-                if runtime_killed and scratch is not None:
-                    current = scratch.lstat()
-                    assert (current.st_dev, current.st_ino) == scratch_identity, scratch
-                    assert scratch.parent == self.root / "automatic" and not scratch.is_symlink()
-                    shutil.rmtree(scratch)  # verified owned test tree; never a server response path
-            finally:
-                assert libc.prctl(ctypes.c_int(36), ctypes.c_ulong(previous.value), ctypes.c_ulong(0),
-                                  ctypes.c_ulong(0), ctypes.c_ulong(0)) == 0
+    def timeout(self):
+        result = self.run("import time; time.sleep(2)", timeout=0.08)
+        assert result.reason["kind"] == "timeout" and result.exit_code == 124, result.reason
+        assert result.reaped and result.cleanup_completed
+        return {"reason": result.reason, "cleanup": result.cleanup}
 
-    def flood(self):
-        with self.Sandbox() as sandbox:
-            result = sandbox.run([PYTHON, "-I", "-c", PAYLOAD, "F04", "{}"],
-                                 timeout=5, max_output_bytes=128)
-            assert result.reason["kind"] == "output_limit" and result.exit_code == 125, result
-            assert result.reaped and len(result.stdout) + len(result.stderr) <= 128
-            return {"reason": result.reason, "retained_bytes": len(result.stdout) + len(result.stderr)}
+    def cases(self):
+        return {
+            "P01": self.filesystem,
+            "P02": self.identity,
+            "P03": self.network,
+            "P04": self.syscall,
+            "P05": self.trusted_policy,
+            "P06": self.resources,
+            **{case: (lambda name=name: run_native(self.native, name))
+               for case, name in FAULT_CASES.items()},
+            "F04": self.capture,
+            "F05": self.timeout,
+        }
 
 
 def main():
-    args = parser().parse_args()
+    if not __debug__:
+        raise RuntimeError("run without Python optimization so the validation assertions remain enabled")
+    options = parser()
+    args = options.parse_args()
     abi = native_abi()
-    output = args.output.resolve() if args.output else None
-    runtime_override = args.runtime.resolve() if args.runtime else None
-    # Import the installed SDK, including its real package-binary validation.
+    manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+    ids = {item["id"] for item in manifest["checks"]}
+    if args.cases and not set(args.cases) <= ids:
+        options.error("unknown check ID")
+    if args.runtime is not None and not args.runtime.is_absolute():
+        options.error("--runtime requires an absolute trusted artifact")
+    if args.native_test is not None and not args.native_test.is_absolute():
+        options.error("--native-test requires an absolute trusted artifact")
+
     from hypershell import client
+    from hypershell._runtime import verified_runtime
+
     if args.runtime is not None:
-        assert args.runtime.is_absolute(), "--runtime requires an absolute test artifact"
-        client.bundled_runtime_path = lambda: runtime_override
+        client.bundled_runtime_path = lambda: args.runtime
     runtime = client.bundled_runtime_path()
-    native = args.native_test
-    if args.build_native:
-        assert native is None, "select --build-native or --native-test"
-        native = build_native()
-    outer = install_outer_listener() if args.outer_child else None
-    manifest = json.loads((HERE / "manifest.json").read_text())
-    expected = {f"E{index:02}" for index in range(1, 17)} | {f"F{index:02}" for index in range(1, 5)}
-    assert {item["id"] for item in manifest["checks"]} == expected, "incomplete isolation manifest"
-    assert len(manifest["checks"]) == len(expected), "duplicate isolation manifest IDs"
+    native = build_native() if args.build_native else args.native_test
     checks = []
     with tempfile.TemporaryDirectory(prefix="hypershell-isolation-") as temporary:
         root = Path(temporary)
-        with environment(root):
-            completed = subprocess.run([str(runtime), "check", "--probe-only", "--json"],
-                                       capture_output=True, timeout=15, check=True)
-            probe = json.loads(completed.stdout)
-            collection = Collection(args, runtime, probe, root, native)
-            functions = {
-                "E01": collection.filesystem_read, "E02": collection.filesystem_write,
-                "E03": lambda: collection.syscalls("E03"), "E04": lambda: collection.syscalls("E04"),
-                "E05": lambda: collection.syscalls("E05"), "E06": lambda: collection.syscalls("E06"),
-                "E07": lambda: collection.sockets("E07"), "E08": lambda: collection.sockets("E08"),
-                "E09": lambda: collection.payload("E09"), "E10": lambda: collection.resource("E10"),
-                "E11": lambda: collection.resource("E11"), "E12": collection.symlink_escape,
-                "E13": collection.project_widening,
-                "E14": collection.under_outer_listener if args.outer_child else collection.outer_listener,
-                "E15": lambda: run_native(native, "execution::zygote::tests::multithreaded_template_never_forks"),
-                "E16": lambda: run_native(native, "execution::zygote::tests::confinement_failure_never_reports_success"),
-                "F01": lambda: run_native(native, "enforcement::launcher::tests::every_setup_stage_reports_125_and_worker_stays_live"),
-                "F02": lambda: run_native(native, "enforcement::launcher::tests::real_cgroup_write_failure_kills_reaps_and_reports_attach_stage"),
-                "F03": collection.pdeathsig, "F04": collection.flood,
-            }
-            if args.cases:
-                assert set(args.cases) <= {item["id"] for item in manifest["checks"]}, "unknown check ID"
+        with task_environment(root), verified_runtime(runtime, client.VERSION) as runtime_fd:
+            def command(*arguments):
+                process = subprocess.run(
+                    [str(runtime), *arguments],
+                    executable=f"/proc/self/fd/{runtime_fd}",
+                    pass_fds=(runtime_fd,),
+                    capture_output=True,
+                    check=True,
+                    timeout=15,
+                    cwd=root,
+                )
+                return process.stdout
+
+            report = json.loads(command("check", "--probe-only", "--json"))
+            assert report["backend"] == "linux.process", report["backend"]
+            probe = report["probe"]
+            runtime_digest = sha256_descriptor(runtime_fd)
+            collection = Collection(command, root, native)
+            functions = collection.cases()
+            assert set(functions) == ids and len(ids) == len(manifest["checks"])
             for item in manifest["checks"]:
-                if args.cases and item["id"] not in args.cases:
+                case = item["id"]
+                if args.cases and case not in args.cases:
                     continue
-                record = {"id": item["id"], "status": "PASS"}
                 started = time.monotonic()
+                record = {"id": case, "status": "PASS"}
                 try:
-                    if item["id"] not in ("F01", "F02", "E15", "E16"):
-                        collection.ready()
-                    record["evidence"] = functions[item["id"]]()
+                    if args.kernel and not platform.release().startswith(args.kernel):
+                        raise CapabilitySkip(f"expected kernel {args.kernel}; actual={platform.release()}")
+                    if case not in FAULT_CASES:
+                        sdk_ready(probe)
+                    record["evidence"] = functions[case]()
                 except CapabilitySkip as error:
                     record.update(status="SKIP", reason=str(error))
-                except BaseException as error:
-                    record.update(status="FAIL", reason=str(error), traceback=traceback.format_exc())
+                except Exception as error:
+                    record.update(status="FAIL", reason=str(error) or type(error).__name__)
                 record["elapsed_seconds"] = round(time.monotonic() - started, 6)
                 checks.append(record)
-                if not args.outer_child:
-                    print(f"{record['status']} {record['id']}"
-                          + (" reason=" + record["reason"] if "reason" in record else ""), flush=True)
-            # Normal completions reclaim themselves; F03's controller explicitly
-            # reclaims only the resources it pinned before killing Runtime.
-            leftovers = list((root / "automatic").iterdir())
-            if leftovers:
+                print(f"{record['status']} {case}" + (
+                    " reason=" + record["reason"] if "reason" in record else ""), flush=True)
+            if list((root / "scratch").iterdir()):
                 checks.append({"id": "cleanup", "status": "FAIL",
-                               "reason": "unexpected managed scratch leftovers: " + str(leftovers)})
-    if outer is not None:
-        os.close(outer)
-    required = checks
-    complete = not args.cases and all(item["status"] == "PASS" for item in required)
-    report = {"schema": 1, "kernel": platform.release(), "architecture": platform.machine(),
-              "native_abi": abi,
-              "observed_abi": probe.get("abi"), "probe": probe, "runtime": str(runtime),
-              "scope": "escape collection plus E15/E16",
-              "release_ready": complete, "checks": checks}
-    if output:
-        output.parent.mkdir(exist_ok=True, parents=True)
-        output.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, separators=(",", ":")), flush=True)
+                               "reason": "unexpected managed task scratch leftovers"})
+
+    output = {
+        "schema": 2,
+        "scope": manifest["scope"],
+        "kernel": platform.release(),
+        "architecture": abi["architecture"],
+        "native_abi": abi,
+        "observed_abi": probe["details"]["abi"],
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "probe": probe,
+        "runtime": str(runtime),
+        "runtime_sha256": runtime_digest,
+        "release_ready": release_ready(checks, args.cases, probe),
+        "checks": checks,
+    }
+    if args.output:
+        args.output.parent.mkdir(exist_ok=True, parents=True)
+        args.output.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(output, separators=(",", ":")), flush=True)
     return int(any(item["status"] == "FAIL" for item in checks)
-               or args.require_capabilities and any(item["status"] != "PASS" for item in required))
+               or args.require_capabilities and any(item["status"] != "PASS" for item in checks))
 
 
 if __name__ == "__main__":

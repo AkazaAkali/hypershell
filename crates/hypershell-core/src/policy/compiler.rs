@@ -1,684 +1,589 @@
-use super::{
-    source::{self, Document},
-    *,
-};
+use super::{v1::PolicyDocumentV1, *};
+use serde_json::json;
 use std::{
+    collections::BTreeSet,
     fs,
+    hash::{BuildHasher, RandomState},
     path::{Component, Path},
 };
 
+const DEFERRED: &[&str] = &[
+    "audit",
+    "execution",
+    "network",
+    "secrets",
+    "updates",
+    "workspace",
+];
+
 impl PolicyCompiler {
     pub(crate) fn load(&self, name: &str) -> Result<String, PolicyError> {
-        source::validate_name(name)?;
+        validate_profile_name(name).map_err(invalid)?;
         if let Some(text) = self.builtins.get(name) {
             return Ok(text.clone());
         }
-        let dir = self
+        let directory = self
             .user_dir
             .as_ref()
             .ok_or_else(|| invalid(format!("unknown profile {name}")))?;
-        let path = dir.join(format!("{name}.toml"));
-        // Registry names cannot turn into project-file or path references, and
-        // a symlink in the user registry cannot escape that trusted directory.
-        let root = canonical(dir)?;
-        let resolved = canonical(&path)?;
-        if !resolved.starts_with(&root) {
+        let root = canonical(directory)?;
+        let path = canonical(&root.join(format!("{name}.toml")))?;
+        if !path.starts_with(&root) {
             return Err(invalid("user profile symlink escapes its registry"));
         }
-        fs::read_to_string(&resolved).map_err(|source| PolicyError::Io {
-            path: resolved,
-            source,
+        fs::read_to_string(&path).map_err(|source| PolicyError::Io { path, source })
+    }
+
+    /// A successful registration freezes the declaration and receives an
+    /// instance-local ID. Pure validation and preparation never allocate IDs.
+    pub fn next_registration(&mut self) -> Result<u64, PolicyError> {
+        let generation = self.next_generation;
+        self.next_generation = generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("policy generation exhausted"))?;
+        Ok(generation)
+    }
+
+    pub fn prepare(
+        &self,
+        name: &str,
+        declaration: &PolicyDeclaration,
+        context: &CompileContext,
+        generation: u64,
+        job: &JobRestrictions,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        self.prepare_with_cwd(name, declaration, context, generation, job, None)
+    }
+
+    pub fn prepare_with_cwd(
+        &self,
+        name: &str,
+        declaration: &PolicyDeclaration,
+        context: &CompileContext,
+        generation: u64,
+        job: &JobRestrictions,
+        cwd: Option<&Path>,
+    ) -> Result<PolicySnapshot, PolicyError> {
+        let document = declaration.document();
+        validate_required_controls(document)?;
+        let drop = checked_set("job.capability_drop", &job.capability_drop, |name| {
+            name == "ALL" || v1::is_known_linux_capability(name)
+        })?;
+        if drop.contains("ALL") && drop.len() != 1 {
+            return Err(invalid("job.capability_drop: ALL must appear alone"));
+        }
+        checked_set(
+            "job.additional_deny",
+            &job.additional_deny,
+            hypershell_policy::syscalls::is_known_syscall,
+        )?;
+        if !document.syscalls.notify.is_empty() {
+            return Err(unsupported("syscalls.notify is deferred"));
+        }
+
+        let cwd = match cwd {
+            Some(path)
+                if path.is_absolute()
+                    && path.components().all(|part| {
+                        matches!(
+                            part,
+                            Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+                        )
+                    }) =>
+            {
+                TaskDirectory::Literal(path)
+            }
+            Some(path) => {
+                let expression = path
+                    .to_str()
+                    .filter(|text| variable_path(text).is_some() && v1::valid_path_expression(text))
+                    .ok_or_else(|| {
+                        invalid("job.cwd must be an absolute path or a trusted path expression")
+                    })?;
+                TaskDirectory::Expression(expression)
+            }
+            None => TaskDirectory::Expression(&document.identity.working_directory),
+        };
+        let bindings = Bindings::for_task(document, context, &cwd)?;
+        let fs = compile_filesystem(document, &bindings, job.filesystem.as_ref())?;
+        let cwd = match cwd {
+            TaskDirectory::Literal(path) => path.to_owned(),
+            TaskDirectory::Expression(text) => bindings.path(text)?,
+        };
+        let task = self.compile_task(document, &bindings, cwd)?;
+        Ok(PolicySnapshot {
+            schema: document.version,
+            generation,
+            profile_name: name.to_owned(),
+            document_hash: declaration.document_hash.clone(),
+            backend: document.runtime.backend.clone(),
+            task,
+            declaration: document.clone(),
+            context: context.clone(),
+            job: job.clone(),
+            fs,
+            limits: Limits {
+                max_memory: None,
+                max_processes: None,
+                max_output_bytes: None,
+                timeout_ms: None,
+            },
+            process: ProcessPolicy {
+                clean_env: document.identity.clear_environment,
+                no_new_privs: true,
+                interactive: false,
+                cleanup_scope: None,
+            },
+            workspace_root: context.workspace.clone(),
+            job_scratch_root: bindings.scratch,
+            enforcement: EnforcementCompilation::Pending,
         })
     }
 
-    pub(super) fn compile_impl(
-        &mut self,
-        name: &str,
-        text: &str,
-        context: &CompileContext,
-        project: Option<&str>,
-        cli: Option<&str>,
-    ) -> Result<PolicySnapshot, PolicyError> {
-        let context = CompileContext {
-            workspace: canonical(&context.workspace)?,
-            job_scratch: canonical(&context.job_scratch)?,
-            home: canonical(&context.home)?,
-            uid: context.uid,
+    fn compile_task(
+        &self,
+        document: &PolicyDocumentV1,
+        bindings: &Bindings<'_>,
+        cwd: PathBuf,
+    ) -> Result<TaskPolicy, PolicyError> {
+        let isolation = &document.isolation;
+        let identity = &document.identity;
+        let inherited_environment = if identity.clear_environment {
+            identity
+                .inherit_environment
+                .iter()
+                .filter_map(|key| {
+                    let key = OsString::from(key);
+                    Some((key.clone(), self.environment.get(&key)?.clone()))
+                })
+                .collect()
+        } else {
+            self.environment.clone()
         };
-        let mut stack = Vec::new();
-        let mut snapshot = self.resolve(name, text, &context, &mut stack)?;
-        for (label, overlay) in [("project", project), ("CLI", cli)] {
-            if let Some(text) = overlay {
-                let doc = source::parse(text)?;
-                if let Some(parent) = &doc.extends {
-                    // Replacing the selected baseline via an untrusted overlay
-                    // has subtle inheritance implications. Only an explicit
-                    // reference to that exact selected registry name is valid.
-                    if parent != name && parent != &snapshot.profile_name {
-                        return Err(invalid(format!(
-                            "{label} overlay cannot replace the selected base profile {name}"
-                        )));
+        let environment = identity
+            .environment
+            .iter()
+            .map(|(key, text)| Ok((OsString::from(key), bindings.environment(text)?)))
+            .collect::<Result<_, PolicyError>>()?;
+        Ok(TaskPolicy {
+            cwd,
+            inherited_environment,
+            environment,
+            umask: identity.umask,
+            pid_private: isolation.process_view == "private",
+            net_private: isolation.network_view == "isolated",
+            ipc_private: isolation.ipc_scope == "private",
+            uts_private: isolation.hostname_scope == "private",
+        })
+    }
+}
+
+fn validate_required_controls(document: &PolicyDocumentV1) -> Result<(), PolicyError> {
+    for control in &document.runtime.required_controls {
+        if control == "resources" {
+            return Err(unsupported(
+                "runtime.required_controls requires resources, but resources.disk_max is deferred until managed workspace quotas are available",
+            ));
+        }
+        if DEFERRED.contains(&control.as_str()) {
+            return Err(unsupported(format!(
+                "runtime.required_controls requires deferred control {control}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl PolicySnapshot {
+    pub(crate) fn effective_hash(&self, backend: &str, effective: &serde_json::Value) -> String {
+        digest::policy_hash(&json!({
+            "backend": backend,
+            "native": effective,
+            "identity_environment": {
+                "umask": self.task.umask,
+                "clear_environment": self.declaration.identity.clear_environment,
+                "inherit_environment": self.declaration.identity.inherit_environment,
+                "environment": self.task.environment.iter().map(|(key, value)| {
+                    (key.to_string_lossy().into_owned(), digest::hex_bytes(value.as_encoded_bytes()))
+                }).collect::<BTreeMap<_, _>>(),
+            },
+            "filesystem": {
+                "read_only_paths_hex": self.fs.readonly().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+                "read_write_paths_hex": self.fs.writable().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+                "default": self.declaration.filesystem.default,
+                "follow_symlinks": self.declaration.filesystem.follow_symlinks,
+                "devices_default": self.declaration.filesystem.devices_default,
+            },
+            "isolation": self.declaration.isolation,
+        }))
+    }
+}
+
+fn checked_set(
+    path: &str,
+    input: &[String],
+    valid: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>, PolicyError> {
+    let mut names = BTreeSet::new();
+    for (index, name) in input.iter().enumerate() {
+        if !valid(name) {
+            return Err(invalid(format!("{path}[{index}]: unknown name {name:?}")));
+        }
+        if !names.insert(name.clone()) {
+            return Err(invalid(format!("{path}[{index}]: duplicate name {name:?}")));
+        }
+    }
+    Ok(names)
+}
+
+fn compile_filesystem(
+    document: &PolicyDocumentV1,
+    bindings: &Bindings<'_>,
+    job: Option<&JobFilesystemRestrictions>,
+) -> Result<FsPolicy, PolicyError> {
+    let fields = &document.filesystem;
+    if fields.follow_symlinks != "safe_only" || fields.devices_default != "deny" {
+        return Err(unsupported(
+            "unsupported filesystem symlink or device policy",
+        ));
+    }
+    let expand = |values: &[String]| {
+        values
+            .iter()
+            .map(|text| bindings.path(text))
+            .collect::<Result<BTreeSet<_>, _>>()
+    };
+    let mut deny = expand(&fields.deny)?;
+    let mut readonly = expand(&fields.read_only)?;
+    let mut writable = expand(&fields.read_write)?;
+    if let Some(job) = job {
+        let narrow = |path, paths: &[String], grants: Vec<&PathBuf>| {
+            let requested = job_paths(path, paths)?;
+            for path in &requested {
+                let source = physical_location(path)?;
+                let mut covered = false;
+                for grant in &grants {
+                    if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
+                        covered = true;
+                        break;
                     }
-                    self.load(parent)?;
                 }
-                if doc
-                    .name
-                    .as_deref()
-                    .is_some_and(|n| n != snapshot.profile_name)
-                {
+                if !covered {
                     return Err(invalid(format!(
-                        "{label} overlay cannot rename the selected profile"
+                        "job.filesystem cannot grant access to {}",
+                        path.display()
                     )));
                 }
-                apply(&mut snapshot, doc, &context, true, false)?;
             }
-        }
-        // These defaults apply to custom and inherited policies alike. They
-        // are real deny inputs before normalization/hash, never a report-only
-        // promise that Landlock could enforce an exclusion inside a wide root.
-        let default_denies = expand_set(
-            vec![
-                "/var/run/docker.sock".into(),
-                "/run/docker.sock".into(),
-                "/run/user/{uid}/bus".into(),
-            ],
-            &context,
-        )?;
-        snapshot.fs.deny = union(&snapshot.fs.deny, &default_denies);
-        normalize_fs(&mut snapshot.fs)?;
-        let mut canonical_content = toml::Value::try_from(&snapshot)
-            .map_err(|e| invalid(format!("cannot canonicalize policy: {e}")))?;
-        let table = canonical_content
-            .as_table_mut()
-            .expect("snapshot is a TOML table");
-        table.remove("generation");
-        table.remove("profile_hash");
-        table.remove("enforcement");
-        let canonical_toml = toml::to_string(&canonical_content)
-            .map_err(|e| invalid(format!("cannot canonicalize policy: {e}")))?;
-        snapshot.profile_hash = blake3::hash(canonical_toml.as_bytes()).to_hex().to_string();
-        let next = self
-            .next_generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("policy generation exhausted"))?;
-        snapshot.generation = self.next_generation;
-        self.next_generation = next;
-        Ok(snapshot)
-    }
-
-    fn resolve(
-        &self,
-        name: &str,
-        text: &str,
-        context: &CompileContext,
-        stack: &mut Vec<String>,
-    ) -> Result<PolicySnapshot, PolicyError> {
-        if stack.len() >= 64 {
-            return Err(invalid("profile inheritance depth exceeds 64"));
-        }
-        if stack.iter().any(|entry| entry == name) {
-            return Err(invalid(format!(
-                "cyclic profile extends: {} -> {name}",
-                stack.join(" -> ")
-            )));
-        }
-        stack.push(name.into());
-        let doc = source::parse(text)?;
-        let root = doc.extends.is_none();
-        let mut snapshot = if let Some(parent) = &doc.extends {
-            let inherited = self.load(parent)?;
-            self.resolve(parent, &inherited, context, stack)?
-        } else {
-            PolicySnapshot {
-                schema: 1,
-                generation: 0,
-                profile_name: name.into(),
-                profile_hash: String::new(),
-                requirements: CapabilityRequirements {
-                    abi_required: 1,
-                    landlock: LandlockMode::Auto,
-                    net_mode: NetMode::None,
-                    supervisor_required: false,
-                    degrade_allow: vec![],
-                },
-                fs: FsPolicy {
-                    readonly: vec![],
-                    writable: vec![],
-                    deny: vec![],
-                    tmp: TmpMode::Private,
-                    backend: FsBackend::Plain,
-                },
-                net: NetPolicy {
-                    mode: NetMode::None,
-                    connect_tcp: vec![],
-                },
-                unix: UnixPolicy {
-                    mode: UnixMode::Deny,
-                },
-                limits: Limits {
-                    max_memory: None,
-                    max_processes: None,
-                    max_output_bytes: None,
-                    timeout_ms: None,
-                },
-                process: ProcessPolicy {
-                    clean_env: true,
-                    no_new_privs: true,
-                    interactive: false,
-                    cleanup_scope: None,
-                    #[cfg(target_os = "macos")]
-                    linux_requirements: false,
-                },
-                workspace_root: context.workspace.clone(),
-                job_scratch_root: context.job_scratch.clone(),
-                enforcement: EnforcementCompilation::Pending,
-            }
+            Ok(requested)
         };
-        snapshot.profile_name = doc.name.clone().unwrap_or_else(|| name.into());
-        apply(&mut snapshot, doc, context, false, root)?;
-        stack.pop();
-        Ok(snapshot)
-    }
-}
-
-fn apply(
-    snapshot: &mut PolicySnapshot,
-    doc: Document,
-    context: &CompileContext,
-    strict: bool,
-    root: bool,
-) -> Result<(), PolicyError> {
-    // An untrusted overlay and an inherited profile must never broaden the
-    // baseline; only the root profile may set values directly. Compute this and
-    // the error label once instead of repeating `strict || !root` per field.
-    let must_tighten = strict || !root;
-    let scope = scope_label(strict);
-    if let Some(fs) = doc.fs {
-        let old_read = union(&snapshot.fs.readonly, &snapshot.fs.writable);
-        if !root {
-            snapshot.fs.readonly = old_read.clone();
+        if let Some(paths) = &job.read_only {
+            readonly = narrow(
+                "job.filesystem.read_only",
+                paths,
+                readonly.iter().chain(&writable).collect(),
+            )?;
         }
-        if let Some(paths) = fs.readonly {
-            let paths = expand_set(paths, context)?;
-            if must_tighten {
-                ensure_subset(&paths, &old_read, scope, "fs.readonly")?;
-            }
-            snapshot.fs.readonly = if root {
-                paths
-            } else {
-                intersection(&old_read, &paths)
-            };
+        if let Some(paths) = &job.read_write {
+            writable = narrow(
+                "job.filesystem.read_write",
+                paths,
+                writable.iter().collect(),
+            )?;
         }
-        if let Some(paths) = fs.writable {
-            let paths = expand_set(paths, context)?;
-            if must_tighten {
-                ensure_subset(&paths, &snapshot.fs.writable, scope, "fs.writable")?;
-            }
-            snapshot.fs.writable = if root {
-                paths
-            } else {
-                intersection(&snapshot.fs.writable, &paths)
-            };
-        }
-        if let Some(paths) = fs.deny {
-            snapshot.fs.deny = union(&snapshot.fs.deny, &expand_set(paths, context)?);
-        }
-        if let Some(tmp) = fs.tmp {
-            if must_tighten && snapshot.fs.tmp == TmpMode::Private && tmp == TmpMode::Host {
-                return Err(invalid(format!(
-                    "{scope} broadens fs.tmp from private to host"
-                )));
-            }
-            if root || tmp == TmpMode::Private {
-                snapshot.fs.tmp = tmp;
-            }
-        }
-        if let Some(backend) = fs.backend {
-            if must_tighten && backend != snapshot.fs.backend {
-                return Err(invalid(format!("{scope} cannot replace fs.backend")));
-            }
-            snapshot.fs.backend = backend;
-        }
+        deny.extend(job_paths("job.filesystem.deny", &job.deny)?);
     }
-    if let Some(net) = doc.net {
-        let desired_mode = net.mode.unwrap_or(snapshot.net.mode);
-        let mut desired_ports = net.connect_tcp.unwrap_or_else(|| {
-            if desired_mode == NetMode::Restricted {
-                snapshot.net.connect_tcp.clone()
-            } else {
-                vec![]
-            }
-        });
-        desired_ports.sort_unstable();
-        desired_ports.dedup();
-        if desired_ports.contains(&0) {
-            return Err(invalid("connect_tcp ports must be in 1..=65535"));
-        }
-        if desired_mode != NetMode::Restricted && !desired_ports.is_empty() {
-            return Err(invalid("connect_tcp requires net.mode = restricted"));
-        }
-        if must_tighten
-            && (net_rank(desired_mode) > net_rank(snapshot.net.mode)
-                || (desired_mode == NetMode::Restricted
-                    && snapshot.net.mode == NetMode::Restricted
-                    && !desired_ports
-                        .iter()
-                        .all(|p| snapshot.net.connect_tcp.contains(p))))
-        {
-            // Inheritance must not silently clamp away an attempted widening:
-            // reject it just like an untrusted overlay would.
-            return Err(invalid("profile broadens network permissions"));
-        }
-        let mode = if root || net_rank(desired_mode) < net_rank(snapshot.net.mode) {
-            desired_mode
-        } else {
-            snapshot.net.mode
-        };
-        let ports = if mode != NetMode::Restricted {
-            vec![]
-        } else if root || snapshot.net.mode == NetMode::Host {
-            desired_ports
-        } else if desired_mode == NetMode::Host {
-            snapshot.net.connect_tcp.clone()
-        } else {
-            desired_ports
-                .into_iter()
-                .filter(|p| snapshot.net.connect_tcp.contains(p))
-                .collect()
-        };
-        snapshot.net = NetPolicy {
-            mode,
-            connect_tcp: ports,
-        };
+    if writable.contains(Path::new("/")) {
+        return Err(invalid(
+            "filesystem.read_write must not grant the host root",
+        ));
     }
-    snapshot.requirements.net_mode = snapshot.net.mode;
-    if let Some(unix) = doc.unix {
-        if let Some(mode) = unix.mode {
-            if must_tighten && snapshot.unix.mode == UnixMode::Deny && mode == UnixMode::Host {
-                return Err(invalid("profile broadens unix permissions"));
-            }
-            if root || mode == UnixMode::Deny {
-                snapshot.unix.mode = mode;
-            }
-        }
-    }
-    if let Some(limits) = doc.limits {
-        merge_limit(
-            &mut snapshot.limits.max_memory,
-            limits
-                .max_memory
-                .as_ref()
-                .map(|n| source::quantity(n, true))
-                .transpose()?,
-            must_tighten,
-            scope,
-            "max_memory",
-        )?;
-        merge_limit(
-            &mut snapshot.limits.max_processes,
-            limits
-                .max_processes
-                .map(|n| source::positive(n, "max_processes"))
-                .transpose()?,
-            must_tighten,
-            scope,
-            "max_processes",
-        )?;
-        merge_limit(
-            &mut snapshot.limits.max_output_bytes,
-            limits
-                .max_output_bytes
-                .map(|n| source::positive(n, "max_output_bytes"))
-                .transpose()?,
-            must_tighten,
-            scope,
-            "max_output_bytes",
-        )?;
-        merge_limit(
-            &mut snapshot.limits.timeout_ms,
-            limits
-                .timeout
-                .as_ref()
-                .map(|n| source::quantity(n, false))
-                .transpose()?,
-            must_tighten,
-            scope,
-            "timeout",
-        )?;
-    }
-    #[cfg(target_os = "macos")]
-    if doc.abi_required.is_some()
-        || doc.landlock.is_some()
-        || doc
-            .process
-            .as_ref()
-            .is_some_and(|p| p.no_new_privs.is_some())
-    {
-        snapshot.process.linux_requirements = true;
-    }
-    if let Some(process) = doc.process {
-        if let Some(scope) = process.cleanup_scope {
-            if scope != "process_tree" && scope != "process_group" {
-                return Err(invalid("invalid cleanup_scope"));
-            }
-            if strict
-                && snapshot
-                    .process
-                    .cleanup_scope
-                    .as_deref()
-                    .unwrap_or("process_tree")
-                    == "process_tree"
-                && scope == "process_group"
-            {
-                return Err(invalid("overlay weakens cleanup scope"));
-            }
-            snapshot.process.cleanup_scope = Some(scope);
-        }
-        for (current, next, field) in [
-            (
-                &mut snapshot.process.clean_env,
-                process.clean_env,
-                "clean_env",
-            ),
-            (
-                &mut snapshot.process.no_new_privs,
-                process.no_new_privs,
-                "no_new_privs",
-            ),
-        ] {
-            if let Some(next) = next {
-                if strict && *current && !next {
-                    return Err(invalid(format!("overlay disables process.{field}")));
-                }
-                *current = if root { next } else { *current || next };
-            }
-        }
-        if let Some(next) = process.interactive {
-            if strict && !snapshot.process.interactive && next {
-                return Err(invalid("overlay enables process.interactive"));
-            }
-            snapshot.process.interactive = if root {
-                next
-            } else {
-                snapshot.process.interactive && next
-            };
-        }
-    }
-    // Hypershell always requires NNP. A policy claiming otherwise cannot launch
-    // safely and is rejected rather than silently rewritten.
-    if !snapshot.process.no_new_privs {
-        return Err(invalid("process.no_new_privs must remain true"));
-    }
-    if let Some(abi) = doc.abi_required {
-        if strict && abi < snapshot.requirements.abi_required {
-            return Err(invalid("overlay lowers abi_required"));
-        }
-        snapshot.requirements.abi_required = snapshot.requirements.abi_required.max(abi);
-    }
-    if let Some(mode) = doc.landlock {
-        // A selected root profile may explicitly disable the optional layer.
-        // Inheritance and project/CLI overlays may only strengthen it; they
-        // must never silently erase a required or automatic protection.
-        if !root && landlock_rank(mode) < landlock_rank(snapshot.requirements.landlock) {
-            return Err(invalid("profile weakens landlock mode"));
-        }
-        snapshot.requirements.landlock = mode;
-    }
-    if let Some(required) = doc.supervisor_required {
-        if strict && snapshot.requirements.supervisor_required && !required {
-            return Err(invalid("overlay disables supervisor_required"));
-        }
-        snapshot.requirements.supervisor_required |= required;
-    }
-    if let Some(degrade) = doc.degrade {
-        if let Some(mut allow) = degrade.allow {
-            allow.sort_by_key(degradation_order);
-            allow.dedup();
-            if strict
-                && !allow
-                    .iter()
-                    .all(|d| snapshot.requirements.degrade_allow.contains(d))
-            {
-                return Err(invalid("overlay broadens degrade.allow"));
-            }
-            snapshot.requirements.degrade_allow = if root {
-                allow
-            } else {
-                allow
-                    .into_iter()
-                    .filter(|d| snapshot.requirements.degrade_allow.contains(d))
-                    .collect()
-            };
-        }
-    }
-    normalize_fs(&mut snapshot.fs)
-}
-
-fn net_rank(mode: NetMode) -> u8 {
-    match mode {
-        NetMode::None => 0,
-        NetMode::Restricted => 1,
-        NetMode::Host => 2,
-    }
-}
-
-fn landlock_rank(mode: LandlockMode) -> u8 {
-    match mode {
-        LandlockMode::Off => 0,
-        LandlockMode::Auto => 1,
-        LandlockMode::Required => 2,
-    }
-}
-
-fn merge_limit(
-    old: &mut Option<u64>,
-    next: Option<u64>,
-    reject_widen: bool,
-    scope: &str,
-    field: &str,
-) -> Result<(), PolicyError> {
-    if let Some(next) = next {
-        if reject_widen && old.is_some_and(|old| next > old) {
-            return Err(invalid(format!("{scope} increases limits.{field}")));
-        }
-        *old = Some(old.map_or(next, |old| old.min(next)));
-    }
-    Ok(())
-}
-
-fn scope_label(strict: bool) -> &'static str {
-    if strict {
-        "overlay"
-    } else {
-        "profile"
-    }
-}
-
-fn ensure_subset(
-    paths: &[PathBuf],
-    roots: &[PathBuf],
-    scope: &str,
-    field: &str,
-) -> Result<(), PolicyError> {
-    for path in paths {
-        if !roots.iter().any(|root| path.starts_with(root)) {
-            return Err(invalid(format!(
-                "{scope} broadens {field}: {}",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn union(left: &[PathBuf], right: &[PathBuf]) -> Vec<PathBuf> {
-    let mut result = left.to_vec();
-    result.extend_from_slice(right);
-    minimize(result)
-}
-
-fn intersection(left: &[PathBuf], right: &[PathBuf]) -> Vec<PathBuf> {
-    let mut result = vec![];
-    for a in left {
-        for b in right {
-            if a.starts_with(b) {
-                result.push(a.clone());
-            } else if b.starts_with(a) {
-                result.push(b.clone());
-            }
-        }
-    }
-    minimize(result)
-}
-
-fn minimize(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths.sort();
-    paths.dedup();
-    let mut result: Vec<PathBuf> = vec![];
-    for path in paths {
-        if !result.iter().any(|root| path.starts_with(root)) {
-            result.push(path);
-        }
-    }
-    result
-}
-
-fn normalize_fs(fs: &mut FsPolicy) -> Result<(), PolicyError> {
-    fs.deny = minimize(std::mem::take(&mut fs.deny));
-    for grants in [&mut fs.readonly, &mut fs.writable] {
-        *grants = minimize(std::mem::take(grants));
-        grants.retain(|path| !fs.deny.iter().any(|deny| path.starts_with(deny)));
-        for grant in grants.iter() {
-            if let Some(deny) = fs.deny.iter().find(|deny| deny.starts_with(grant)) {
-                return Err(invalid(format!("fs.deny {} lies inside allowed root {}; Landlock cannot express an exclusion beneath an allow root", deny.display(), grant.display())));
-            }
-        }
-    }
-    // Read-write permissions already include read permissions.
-    fs.readonly
-        .retain(|path| !fs.writable.iter().any(|root| path.starts_with(root)));
-    Ok(())
-}
-
-fn expand_set(paths: Vec<String>, context: &CompileContext) -> Result<Vec<PathBuf>, PolicyError> {
-    paths
-        .into_iter()
-        .map(|path| expand(&path, context))
-        .collect::<Result<Vec<_>, _>>()
-        .map(minimize)
-}
-
-fn expand(text: &str, context: &CompileContext) -> Result<PathBuf, PolicyError> {
-    if text.as_bytes().contains(&0) {
-        return Err(invalid("policy paths cannot contain NUL"));
-    }
-    let mut expanded = text.to_owned();
-    let anchor = if text == "~" || text.starts_with("~/") {
-        Some(&context.home)
-    } else if text == "{workspace}" || text.starts_with("{workspace}/") {
-        Some(&context.workspace)
-    } else if text == "{job_scratch}" || text.starts_with("{job_scratch}/") {
-        Some(&context.job_scratch)
-    } else if text == "{home}" || text.starts_with("{home}/") {
-        Some(&context.home)
-    } else {
-        None
-    };
-    if let Some(tail) = text.strip_prefix('~') {
-        if text != "~" && !text.starts_with("~/") {
-            return Err(invalid("only ~ and ~/ home expansion are supported"));
-        }
-        expanded = format!("{}{tail}", context.home.display());
-    }
-    for (token, path) in [
-        ("{workspace}", &context.workspace),
-        ("{job_scratch}", &context.job_scratch),
-        ("{home}", &context.home),
-    ] {
-        let replacement = path
-            .to_str()
-            .ok_or_else(|| invalid("compile context paths must be UTF-8"))?;
-        expanded = expanded.replace(token, replacement);
-    }
-    expanded = expanded.replace("{uid}", &context.uid.to_string());
-    if expanded.contains(['{', '}', '~']) {
+    if let Some(path) = readonly.intersection(&writable).next() {
         return Err(invalid(format!(
-            "unresolved placeholder in policy path {text:?}"
-        )));
-    }
-    let path = canonical(Path::new(&expanded))?;
-    if anchor.is_some_and(|anchor| !path.starts_with(anchor)) {
-        return Err(invalid(format!(
-            "symlink escapes placeholder root in {text:?}"
-        )));
-    }
-    Ok(path)
-}
-
-/// Resolve the longest existing ancestor, then append only absent normal path
-/// components. Broken symlinks fail instead of being mistaken for absent tails.
-fn canonical(path: &Path) -> Result<PathBuf, PolicyError> {
-    if !path.is_absolute() {
-        return Err(invalid(format!(
-            "policy path must be absolute: {}",
+            "filesystem lists grant conflicting access to {}",
             path.display()
         )));
     }
-    let mut lexical = PathBuf::from("/");
-    for part in path.components() {
-        match part {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(p) => lexical.push(p),
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(invalid(format!(
-                    "parent traversal is forbidden in policy paths: {}",
-                    path.display()
-                )))
+    let (deny, missing_denies) = resolve_directory_denies(deny, &bindings.scratch)?;
+    let verify = |grants: BTreeSet<PathBuf>| -> Result<Vec<PathBuf>, PolicyError> {
+        let mut verified = Vec::new();
+        for grant in grants {
+            if deny
+                .iter()
+                .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
+            {
+                continue;
             }
+            // Strict descendants stay in the normalized policy. The selected
+            // backend has to enforce them inside the mounted view or refuse
+            // preparation. Only a grant wholly covered by a deny is removed.
+            if grant != bindings.scratch {
+                fs::metadata(&grant).map_err(|source| PolicyError::Io {
+                    path: grant.clone(),
+                    source,
+                })?;
+            }
+            verified.push(grant);
+        }
+        Ok(verified)
+    };
+    Ok(FsPolicy {
+        readonly: verify(readonly)?,
+        writable: verify(writable)?,
+        deny,
+        missing_denies,
+        tmp: TmpMode::Host,
+        backend: FsBackend::Plain,
+    })
+}
+
+fn resolve_directory_denies(
+    paths: BTreeSet<PathBuf>,
+    scratch: &Path,
+) -> Result<(Vec<DirectoryDeny>, Vec<PathBuf>), PolicyError> {
+    let mut deny = Vec::new();
+    let mut missing = Vec::new();
+    for declared in paths {
+        let resolved = if declared == scratch {
+            // The trusted backend creates this exact managed directory before
+            // installing the task's filesystem view.
+            declared.clone()
+        } else {
+            let lookup = fs::canonicalize(&declared)
+                .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
+            match lookup {
+                Ok((path, metadata)) if metadata.is_dir() => path,
+                Ok(_) => {
+                    return Err(unsupported(format!(
+                        "filesystem.deny supports directory targets only: {:?}",
+                        declared
+                    )));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    missing.push(declared);
+                    continue;
+                }
+                Err(source) => {
+                    return Err(PolicyError::Io {
+                        path: declared,
+                        source,
+                    });
+                }
+            }
+        };
+        deny.push(DirectoryDeny { declared, resolved });
+    }
+    Ok((deny, missing))
+}
+
+fn job_paths(path: &str, input: &[String]) -> Result<BTreeSet<PathBuf>, PolicyError> {
+    checked_set(path, input, |text| {
+        text.starts_with('/') && v1::valid_path_expression(text)
+    })
+    .map(|paths| paths.into_iter().map(PathBuf::from).collect())
+}
+
+struct Bindings<'a> {
+    context: &'a CompileContext,
+    scratch: PathBuf,
+}
+
+enum TaskDirectory<'a> {
+    Literal(&'a Path),
+    Expression(&'a str),
+}
+
+impl<'a> Bindings<'a> {
+    fn for_task(
+        document: &PolicyDocumentV1,
+        context: &'a CompileContext,
+        cwd: &TaskDirectory<'_>,
+    ) -> Result<Self, PolicyError> {
+        let uses_tmp = binding_names(document).contains(&"SANDBOX_TMP")
+            || matches!(cwd, TaskDirectory::Expression(text) if variable_path(text).is_some_and(|(name, _)| name == "SANDBOX_TMP"));
+        let scratch = if uses_tmp {
+            let directory = if context.job_scratch.as_os_str().is_empty() {
+                std::env::temp_dir()
+            } else {
+                context.job_scratch.clone()
+            };
+            let directory = canonical(&directory)?;
+            directory.join(format!("hypershell-{}", random_id()))
+        } else {
+            PathBuf::new()
+        };
+        Ok(Self { context, scratch })
+    }
+
+    fn binding(&self, name: &str) -> Result<&Path, PolicyError> {
+        let path = match name {
+            "WORKSPACE" => &self.context.workspace,
+            "AGENT_STATE" => &self.context.home,
+            "SANDBOX_TMP" => &self.scratch,
+            _ => return Err(invalid(format!("unknown trusted binding {name}"))),
+        };
+        if path.as_os_str().is_empty() {
+            return Err(invalid(format!(
+                "task context is missing trusted binding ${{{name}}}"
+            )));
+        }
+        if !path.is_absolute()
+            || !path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+        {
+            return Err(invalid(format!(
+                "trusted binding {name} must be an absolute normalized directory"
+            )));
+        }
+        if name != "SANDBOX_TMP" && !path.is_dir() {
+            return Err(invalid(format!(
+                "trusted binding {name} must name an existing directory"
+            )));
+        }
+        Ok(path)
+    }
+
+    fn path(&self, text: &str) -> Result<PathBuf, PolicyError> {
+        if let Some((name, tail)) = variable_path(text) {
+            let base = self.binding(name)?;
+            if tail.is_empty() {
+                Ok(base.to_owned())
+            } else {
+                Ok(base.join(tail.trim_start_matches('/')))
+            }
+        } else {
+            Ok(PathBuf::from(text))
         }
     }
-    // Keep this standard-device grant bound to its literal name. Resolving a
-    // replaced /dev/null here could silently turn a plain-backend device grant
-    // into a grant for another object. Enforcement opens without symlinks and
-    // checks the exact descriptor's character-device identity before add_rule.
-    if lexical == Path::new("/dev/null") {
-        return Ok(lexical);
+
+    fn environment(&self, text: &str) -> Result<OsString, PolicyError> {
+        let mut rendered = OsString::new();
+        for part in environment_tokens(text) {
+            match part {
+                EnvPart::Text(text) => rendered.push(text),
+                EnvPart::Variable(name) => rendered.push(self.binding(name)?),
+            }
+        }
+        Ok(rendered)
     }
-    let mut ancestor = lexical.clone();
-    let mut missing = vec![];
-    loop {
-        match fs::symlink_metadata(&ancestor) {
-            Ok(_) => {
-                let mut resolved =
-                    fs::canonicalize(&ancestor).map_err(|source| PolicyError::Io {
-                        path: ancestor.clone(),
-                        source,
-                    })?;
-                for part in missing.iter().rev() {
-                    resolved.push(part);
+}
+
+pub(super) fn active_bindings(document: &PolicyDocumentV1) -> Vec<&'static str> {
+    let mut bindings = binding_names(document);
+    if let Some((name, _)) = variable_path(&document.identity.working_directory) {
+        bindings.insert(name);
+    }
+    v1::PATH_VARIABLES
+        .iter()
+        .copied()
+        .filter(|name| bindings.contains(name))
+        .collect()
+}
+
+fn binding_names(document: &PolicyDocumentV1) -> BTreeSet<&str> {
+    let paths = document
+        .filesystem
+        .read_only
+        .iter()
+        .chain(&document.filesystem.read_write)
+        .chain(&document.filesystem.deny);
+    let mut bindings: BTreeSet<&str> = paths
+        .filter_map(|text| variable_path(text).map(|(name, _)| name))
+        .collect();
+    for part in document
+        .identity
+        .environment
+        .values()
+        .flat_map(|text| environment_tokens(text))
+    {
+        if let EnvPart::Variable(name) = part {
+            bindings.insert(name);
+        }
+    }
+    bindings
+}
+
+fn variable_path(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("${")?.split_once('}')
+}
+
+enum EnvPart<'a> {
+    Text(&'a str),
+    Variable(&'a str),
+}
+
+fn environment_tokens(mut input: &str) -> impl Iterator<Item = EnvPart<'_>> {
+    std::iter::from_fn(move || {
+        if input.is_empty() {
+            return None;
+        }
+        if let Some(rest) = input.strip_prefix("$${") {
+            if let Some((name, _)) = rest.split_once('}') {
+                if v1::PATH_VARIABLES.contains(&name) {
+                    let len = name.len() + 4;
+                    let text = &input[1..len];
+                    input = &input[len..];
+                    return Some(EnvPart::Text(text));
                 }
-                if resolved.to_str().is_none() {
-                    return Err(invalid("policy paths must be UTF-8"));
-                }
-                return Ok(resolved);
             }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                let part = ancestor
-                    .file_name()
-                    .ok_or_else(|| PolicyError::Io {
-                        path: ancestor.clone(),
-                        source,
-                    })?
-                    .to_owned();
-                missing.push(part);
-                ancestor.pop();
+        }
+        if let Some((name, rest)) = variable_path(input) {
+            if v1::PATH_VARIABLES.contains(&name) {
+                input = rest;
+                return Some(EnvPart::Variable(name));
             }
-            Err(source) => {
-                return Err(PolicyError::Io {
-                    path: ancestor,
+        }
+        let next = input.as_bytes()[1..]
+            .iter()
+            .position(|byte| *byte == b'$')
+            .map_or(input.len(), |index| index + 1);
+        let text = &input[..next];
+        input = &input[next..];
+        Some(EnvPart::Text(text))
+    })
+}
+
+/// A process-local label for registration and exclusive resource names.
+pub(crate) fn random_id() -> String {
+    let left = RandomState::new().hash_one(0_u8);
+    let right = RandomState::new().hash_one(1_u8);
+    format!("{left:016x}{right:016x}")
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, PolicyError> {
+    fs::canonicalize(path).map_err(|source| PolicyError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Resolve an existing ancestor when checking that a Job narrows a grant.
+fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+                Ok(physical_location(parent)?.join(leaf))
+            } else {
+                Err(PolicyError::Io {
+                    path: path.to_owned(),
                     source,
                 })
             }
         }
+        Err(source) => Err(PolicyError::Io {
+            path: path.to_owned(),
+            source,
+        }),
     }
+}
+
+fn unsupported(message: impl Into<String>) -> PolicyError {
+    PolicyError::Unsupported(message.into())
 }

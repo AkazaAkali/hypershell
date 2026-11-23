@@ -23,9 +23,20 @@ if sys.platform != "linux":
 
 COLLECTOR = Path(__file__).resolve().parents[1] / "_learn" / "learn.py"
 SOURCE = COLLECTOR.read_text(encoding="utf-8")
+BASELINE = (COLLECTOR.parents[2] / "profiles" / "python-code.toml").read_text(encoding="utf-8")
 SPEC = importlib.util.spec_from_file_location("hypershell_private_learn", COLLECTOR)
 learn = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(learn)
+
+
+def run_main(arguments):
+    return learn.main(["--baseline", BASELINE, *arguments])
+
+
+def expected_draft():
+    policy = tomllib.loads(BASELINE)
+    policy["metadata"]["name"] = "learned-draft"
+    return policy
 
 
 def escaped(value):
@@ -150,9 +161,9 @@ def test_network_observations_and_socket_annotation_arrow():
 def test_draft_toml_has_no_active_observed_grants():
     result = learn.parse_trace(opened('/sensitive/中文/"\n\x7f', "O_RDWR"))
     result["network"].append({"operation": "connect", "family": "AF_INET", "port": 443, "address": "1.2.3.4"})
-    draft = learn.render_draft(result)
+    draft = learn.render_draft(result, BASELINE)
     assert draft.startswith("# WARNING: DRAFT")
-    assert tomllib.loads(draft) == {"schema": 1, "name": "learned-draft", "extends": "python-code"}
+    assert tomllib.loads(draft) == expected_draft()
     assert "incomplete" in draft or "neither minimal nor complete" in draft
     assert "1.2.3.4" in draft
     assert "device, ioctl" in draft
@@ -256,7 +267,7 @@ def test_close_failure_is_reported_without_traceback_and_closes_fds(tmp_path, mo
     monkeypatch.setattr(learn, "ReservedOutput", reserve)
     monkeypatch.setattr(learn, "collect", fail_collect)
     monkeypatch.setattr(os, "unlink", fail_unlink)
-    assert learn.main(["--output", str(output), "--", "/usr/bin/true"]) == 125
+    assert run_main(["--output", str(output), "--", "/usr/bin/true"]) == 125
     _, stderr = capfd.readouterr()
     assert "cleanup failed; reservation may remain" in stderr
     assert "Traceback" not in stderr
@@ -290,7 +301,7 @@ def test_cleanup_failure_does_not_suppress_unhandled_exception(tmp_path, monkeyp
     monkeypatch.setattr(learn, "collect", fail_collect)
     monkeypatch.setattr(learn.ReservedOutput, "close", fail_close)
     with pytest.raises(type(failure)) as result:
-        learn.main(["--output", str(output), "--", "/usr/bin/true"])
+        run_main(["--output", str(output), "--", "/usr/bin/true"])
     assert result.value is failure
     assert "cleanup failed; reservation may remain" in capfd.readouterr().err
     assert not output.exists()
@@ -302,7 +313,7 @@ def test_existing_output_prevents_command_execution(tmp_path, monkeypatch):
     output.write_text("existing")
     invoked = []
     monkeypatch.setattr(learn, "collect", lambda *_args: invoked.append(True))
-    assert learn.main(["--output", str(output), "--", "/usr/bin/true"]) == 125
+    assert run_main(["--output", str(output), "--", "/usr/bin/true"]) == 125
     assert not invoked
     assert output.read_text() == "existing"
 
@@ -318,7 +329,7 @@ def test_collection_failure_removes_reservation(tmp_path, monkeypatch, exception
         raise exception
 
     monkeypatch.setattr(learn, "collect", fail)
-    assert learn.main(["--output", str(output), "--", "/usr/bin/true"]) == expected
+    assert run_main(["--output", str(output), "--", "/usr/bin/true"]) == expected
     assert not output.exists()
 
 
@@ -326,7 +337,7 @@ def test_collection_failure_removes_reservation(tmp_path, monkeypatch, exception
 def test_command_failure_propagates_without_draft(tmp_path, monkeypatch, status, expected):
     output = tmp_path / "draft.toml"
     monkeypatch.setattr(learn, "collect", lambda *_args: (status, "", {"stdout": b"", "stderr": b""}))
-    assert learn.main(["--output", str(output), "--", "/usr/bin/true"]) == expected
+    assert run_main(["--output", str(output), "--", "/usr/bin/true"]) == expected
     assert not output.exists()
 
 
@@ -334,13 +345,13 @@ def test_strace_infrastructure_diagnostic_cannot_be_success(tmp_path, monkeypatc
     output = tmp_path / "draft.toml"
     monkeypatch.setattr(learn, "collect", lambda *_args: (
         1, "", {"stdout": b"", "stderr": b"strace: ptrace: Operation not permitted\n"}))
-    assert learn.main(["--output", str(output), "--", "/usr/bin/true"]) == 125
+    assert run_main(["--output", str(output), "--", "/usr/bin/true"]) == 125
     assert not output.exists()
 
 
 def test_missing_command_has_no_draft(tmp_path):
     output = tmp_path / "draft.toml"
-    assert learn.main(["--output", str(output), "--", str(tmp_path / "absent")]) == 127
+    assert run_main(["--output", str(output), "--", str(tmp_path / "absent")]) == 127
     assert not output.exists()
 
 
@@ -350,7 +361,7 @@ def test_missing_command_has_no_draft(tmp_path):
                                           ["--output", "/tmp/test", "--"]])
 def test_invalid_arguments(arguments):
     with pytest.raises(SystemExit) as result:
-        learn.parse_args(arguments)
+        learn.parse_args(["--baseline", BASELINE, *arguments])
     assert result.value.code == 2
 
 
@@ -391,7 +402,7 @@ def scaled_timeout(seconds):
 
 
 def collector_arguments(output, code, timeout, source=SOURCE):
-    return [sys.executable, "-I", "-S", "-u", "-c", source, "--output", str(output),
+    return [sys.executable, "-I", "-S", "-u", "-c", source, "--baseline", BASELINE, "--output", str(output),
             "--timeout", str(timeout), "--", sys.executable, "-I", "-S", "-c", code]
 
 
@@ -427,7 +438,7 @@ def test_real_trace_resolves_relative_unicode_symlink_and_writes_inactive_draft(
     draft = output.read_text()
     assert json.dumps(str(exact), ensure_ascii=True) in draft
     assert json.dumps(str(link), ensure_ascii=True) not in draft
-    assert tomllib.loads(draft) == {"schema": 1, "name": "learned-draft", "extends": "python-code"}
+    assert tomllib.loads(draft) == expected_draft()
     assert output.stat().st_mode & 0o777 == 0o600
 
 

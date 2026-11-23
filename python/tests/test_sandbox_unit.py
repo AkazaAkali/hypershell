@@ -6,7 +6,6 @@ import base64
 import copy
 import math
 from pathlib import Path
-import tomllib
 
 import pytest
 
@@ -16,6 +15,8 @@ from hypershell.errors import CleanupError, ProtocolError
 
 
 HASH = "a" * 64
+DOCUMENT_HASH = "b" * 64
+INSTANCE_ID = "runtime-instance"
 
 
 def wire_result(**changes):
@@ -37,9 +38,27 @@ def wire_result(**changes):
         "state_history": ["accepted", "prepared", "running", "exited", "reaped"],
         "cgroup_stats": None,
         "enforcement": {"assessment": {"status": "Ready"}},
+        "execution": {"installed": True},
     }
     value.update(changes)
     return value
+
+
+
+def done_response(job_id, result):
+    return {
+        "type": "job.done",
+        "job_id": job_id,
+        "instance_id": INSTANCE_ID,
+        "generation": result["generation"],
+        "document_hash": DOCUMENT_HASH,
+        "policy_hash": HASH,
+        "result": result,
+    }
+
+
+def result_from_wire(job_id, result):
+    return Result.from_wire(done_response(job_id, result))
 
 
 class FakeClient:
@@ -48,7 +67,7 @@ class FakeClient:
     instances = []
 
     def __init__(self):
-        self.handshake = {"type": "hello_ok", "proto": 2, "probe": {}}
+        self.handshake = {"type": "hello_ok", "proto": 3, "probe": {}}
         self.calls = []
         self.closed = False
         self.close_count = 0
@@ -68,13 +87,16 @@ class FakeClient:
         if kind == "policy.register":
             self.generation += 1
             self.live_policies.add(self.generation)
-            return {"type": "policy_ok", "generation": self.generation,
-                    "profile_hash": HASH, "snapshot": {"generation": self.generation}}
+            return {"type": "policy_ok", "generation": self.generation, "instance_id": INSTANCE_ID,
+                    "document_hash": DOCUMENT_HASH, "policy_hash": None}
         if kind == "job.run":
+            assert fields["instance_id"] == INSTANCE_ID
+            assert fields["generation"] == self.generation
             job_id = str(self.generation)
             self.live_jobs.add(job_id)
             return {"type": "job.started", "job_id": job_id,
-                    "generation": self.generation, "profile_hash": HASH,
+                    "generation": self.generation, "instance_id": INSTANCE_ID,
+                    "document_hash": DOCUMENT_HASH, "policy_hash": HASH,
                     "enforcement": {}}
         if kind == "job.wait":
             if self.pending:
@@ -84,14 +106,15 @@ class FakeClient:
             result = copy.deepcopy(self.done)
             result["generation"] = self.generation
             result["id"] = self.generation
-            return {"type": "job.done", "job_id": fields["job_id"], "result": result}
+            return done_response(fields["job_id"], result)
         if kind == "job.forget":
             self.live_jobs.remove(fields["job_id"])
             return {"type": "job.forgotten", "job_id": fields["job_id"]}
         if kind == "policy.forget":
             assert not self.live_jobs, "forget jobs before their policy"
             self.live_policies.remove(fields["generation"])
-            return {"type": "policy.forgotten", "generation": fields["generation"]}
+            assert fields["instance_id"] == INSTANCE_ID
+            return {"type": "policy.forgotten", "instance_id": INSTANCE_ID, "generation": fields["generation"]}
         raise AssertionError(f"unexpected request {kind}")
 
     def close(self):
@@ -128,7 +151,7 @@ def test_context_owns_one_service_and_preserves_argv():
         result = sandbox.run(argv, timeout=0.0011, max_output_bytes=128)
         client = FakeClient.instances[0]
         registration = next(fields for kind, fields in client.calls if kind == "policy.register")
-        assert "profile" not in registration and "source" not in registration
+        assert registration == {"profile": "python-code"}
         run = next(fields for kind, fields in client.calls if kind == "job.run")
         assert run["argv"] == argv
         assert run["timeout_ms"] == 2
@@ -138,36 +161,44 @@ def test_context_owns_one_service_and_preserves_argv():
     assert client.closed
 
 
-def test_sdk_options_are_a_tightening_overlay_not_a_replacement_source():
-    suspicious_path = '/usr/a"\n[degrade]\nallow=["no_cgroup"]\n#'
-    with Sandbox(profile="python-code", fs_readonly=[suspicious_path],
-                 fs_writable=[], network="none", unix="deny",
-                 max_memory="128M", max_processes=4, clean_env=True) as sandbox:
-        sandbox.run(["/bin/true"])
-        registration = FakeClient.instances[0].calls[0][1]
-    assert registration["profile"] == "python-code"
-    assert "source" not in registration
-    overlay = tomllib.loads(registration["project"])
-    assert overlay["schema"] == 1
-    assert overlay["fs"]["readonly"] == [suspicious_path]
-    assert overlay["fs"]["writable"] == []
-    assert overlay["net"]["mode"] == "none"
-    assert overlay["unix"]["mode"] == "deny"
-    assert overlay["process"]["clean_env"] is True
-    assert overlay["limits"] == {"max_memory": "128M", "max_processes": 4}
-    assert "degrade" not in overlay
+def test_bindings_and_job_input_are_sent_separately(tmp_path):
+    with Sandbox(profile="agent-base", workspace=tmp_path, agent_state=tmp_path / "state") as sandbox:
+        result = sandbox.run(
+            ["/bin/true"],
+            filesystem={"read_only": [], "deny": [tmp_path / "private"]},
+            capability_drop=["CAP_BPF"],
+            additional_deny=["ptrace"],
+        )
+        calls = FakeClient.instances[0].calls
+    assert calls[0] == ("policy.register", {
+        "profile": "agent-base", "workspace": str(tmp_path), "agent_state": str(tmp_path / "state"),
+    })
+    assert calls[1][1]["restrictions"] == {
+        "filesystem": {"read_only": [], "deny": [str(tmp_path / "private")]},
+        "capability_drop": ["CAP_BPF"], "additional_deny": ["ptrace"],
+    }
+    assert result.instance_id == INSTANCE_ID and result.document_hash == DOCUMENT_HASH
+    assert result.policy_hash == HASH
 
 
-def test_explicit_profile_file_is_sent_as_source(tmp_path):
+def test_explicit_profile_file_is_sent_as_complete_source(tmp_path):
     profile = tmp_path / "custom.toml"
-    source = 'schema=1\nname="custom"\n[net]\nmode="none"\n'
-    profile.write_text(source, encoding="utf-8")
-    with Sandbox(profile=profile) as sandbox:
+    source = (Path(__file__).resolve().parents[2] / "profiles/python-code.toml").read_bytes()
+    profile.write_bytes(source)
+    with Sandbox.from_file(profile, workspace=tmp_path) as sandbox:
         sandbox.run(["/bin/true"])
         registration = FakeClient.instances[0].calls[0][1]
-    assert registration["source"] == source
-    assert "profile" not in registration
-    assert tomllib.loads(registration["project"])["net"]["mode"] == "none"
+    assert registration == {"source": source.decode("utf-8"), "workspace": str(tmp_path)}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"workspace": "relative"}, {"agent_state": ""}, {"profile": ""},
+    {"fs_writable": []}, {"network": "none"}, {"project": "legacy"},
+])
+def test_invalid_bindings_and_removed_constructor_fields(kwargs):
+    with pytest.raises((TypeError, ValueError)):
+        Sandbox(**kwargs)
+    assert not FakeClient.instances
 
 
 def test_repeated_jobs_release_registry_slots_and_poll_pending():
@@ -218,7 +249,7 @@ def test_runtime_rejection_closes_service_and_prevents_reuse():
     sandbox.__enter__()
     client = FakeClient.instances[0]
     client.failure = ("policy.register", HypershellError(
-        "overlay broadens network", code="policy_rejected", exit_code=126))
+        "invalid v1 declaration", code="policy_rejected", exit_code=126))
     with pytest.raises(HypershellError) as caught:
         sandbox.run(["/bin/true"])
     assert caught.value.code == "policy_rejected"
@@ -229,9 +260,10 @@ def test_runtime_rejection_closes_service_and_prevents_reuse():
 
 
 @pytest.mark.parametrize("operation,field,value", [
-    ("job.run", "generation", 999), ("job.run", "profile_hash", "b" * 64),
+    ("job.run", "generation", 999), ("job.run", "instance_id", "foreign"),
+    ("job.run", "document_hash", "c" * 64), ("job.wait", "policy_hash", "c" * 64),
     ("job.wait", "job_id", "foreign"), ("job.forget", "job_id", "foreign"),
-    ("policy.forget", "generation", 999),
+    ("policy.forget", "generation", 999), ("policy.forget", "instance_id", "foreign"),
 ])
 def test_business_identity_checks_remain_after_transport_validation(operation, field, value):
     with Sandbox() as sandbox:
@@ -303,7 +335,7 @@ def test_nonzero_workload_results_are_normal_results(reason, exit_code):
 
 
 def test_result_preserves_binary_and_resource_evidence():
-    result = Result.from_wire("opaque-job", wire_result())
+    result = result_from_wire("opaque-job", wire_result())
     assert result.job_id == "opaque-job"
     assert result.stdout == b"\x00A\xff"
     assert result.stderr == b"\xfe\n"
@@ -312,7 +344,8 @@ def test_result_preserves_binary_and_resource_evidence():
     assert result.queue_duration == 0.01
     assert result.state_history[-1] == "reaped"
     assert result.enforcement == {"assessment": {"status": "Ready"}}
-    assert result.generation == 1 and result.profile_hash == HASH
+    assert result.execution == {"installed": True}
+    assert result.generation == 1 and result.policy_hash == HASH
 
 
 @pytest.mark.parametrize("changes", [{"stdout": [256]}, {"stderr": [-1]},
@@ -321,13 +354,14 @@ def test_result_preserves_binary_and_resource_evidence():
                                      {"reaped": 1}, {"elapsed": {"secs": 0, "nanos": 1_000_000_000}}])
 def test_malformed_result_fields_raise_protocol_error(changes):
     with pytest.raises(ProtocolError):
-        Result.from_wire("opaque-job", wire_result(**changes))
+        result_from_wire("opaque-job", wire_result(**changes))
 
 
-def test_executor_session_is_not_implemented():
+def test_executor_session_is_deferred():
     executor = Executor(profile="python-code", workers=2)
-    with pytest.raises(NotImplementedError, match="not implemented"):
+    with pytest.raises(HypershellError, match="deferred") as error:
         executor.session()
+    assert error.value.code == "policy_unsupported"
     executor.close()
     assert not FakeClient.instances
 
@@ -355,7 +389,7 @@ def test_repeated_close_keeps_cleanup_failure_visible(monkeypatch):
 @pytest.mark.parametrize("scope", ["process_tree", "process_group"])
 def test_cleanup_contract_does_not_depend_on_host_platform(scope):
     reaped = scope == "process_tree"
-    result = Result.from_wire("1", wire_result(reaped=reaped,
+    result = result_from_wire("1", wire_result(reaped=reaped,
         state_history=["accepted", "prepared", "running", "exited"] + (["reaped"] if reaped else []),
         cleanup={"scope":scope,"completed":True}))
     assert result.cleanup_completed
@@ -367,14 +401,14 @@ def test_cleanup_contract_does_not_depend_on_host_platform(scope):
     {"scope":"process_tree","completed":False}])
 def test_invalid_cleanup_evidence_is_rejected(cleanup):
     with pytest.raises(ProtocolError):
-        Result.from_wire("1", wire_result(cleanup=cleanup))
+        result_from_wire("1", wire_result(cleanup=cleanup))
 
 
 def test_missing_cleanup_evidence_is_rejected():
     result = wire_result()
     del result["cleanup"]
     with pytest.raises(ProtocolError, match="missing result field: cleanup"):
-        Result.from_wire("1", result)
+        result_from_wire("1", result)
 
 
 def test_run_forwards_cwd_and_env():
@@ -395,13 +429,13 @@ def test_run_rejects_non_string_env():
 def test_ok_reflects_cleanup_completed_for_process_group():
     # macOS reports a process_group scope with reaped=False; ok must still be
     # true when cleanup completed, and false when cleanup did not complete.
-    done = Result.from_wire("1", wire_result(
+    done = result_from_wire("1", wire_result(
         reaped=False,
         state_history=["accepted", "prepared", "running", "exited"],
         cleanup={"scope": "process_group", "completed": True}))
     assert done.cleanup_completed and not done.reaped
     assert done.ok
-    failed = Result.from_wire("1", wire_result(
+    failed = result_from_wire("1", wire_result(
         reaped=False,
         state_history=["accepted", "prepared", "running", "exited"],
         cleanup={"scope": "process_group", "completed": False}))
@@ -409,7 +443,9 @@ def test_ok_reflects_cleanup_completed_for_process_group():
 
 
 @pytest.mark.parametrize("fields", [
-    {"cwd": 1}, {"cwd": b"/tmp"}, {"cwd": "/tmp/\0bad"}, {"cwd": "\ud800"},
+    {"cwd": 1}, {"cwd": "relative"}, {"cwd": b"/tmp"}, {"cwd": "/tmp/\0bad"}, {"cwd": "\ud800"},
+    {"cwd": "${HOME}"}, {"cwd": "${WORKSPACE}foo"}, {"cwd": "${WORKSPACE}/../foo"},
+    {"cwd": "/tmp/../foo"}, {"cwd": "/tmp//foo"}, {"cwd": "/tmp/${WORKSPACE}"},
     {"env": []}, {"env": {"X": 1}}, {"env": {1: "value"}},
     *({"env": {key: "value"}} for key in ("", "X=Y", "X\0", "\ud800")),
     *({"env": {"X": value}} for value in ("bad\0value", "\ud800")),
@@ -449,3 +485,29 @@ def test_run_copies_environment_before_any_ipc():
         run = next(fields for kind, fields in client.calls if kind == "job.run")
         assert run["env"] == {"X": "original"}
 
+
+
+@pytest.mark.parametrize("fields", [
+    {"filesystem": []}, {"filesystem": {"mounts": []}},
+    {"filesystem": {"read_only": "bad"}}, {"filesystem": {"deny": ["relative"]}},
+    {"capability_drop": "ALL"}, {"additional_deny": [1]}, {"additional_deny": ["bad\0name"]},
+])
+def test_invalid_job_restrictions_fail_before_ipc(fields):
+    with pytest.raises((TypeError, ValueError)):
+        Sandbox().run(["/bin/true"], **fields)
+    assert not FakeClient.instances
+
+
+def test_nested_result_policy_hash_must_match_envelope():
+    response = done_response("1", wire_result(profile_hash="d" * 64))
+    with pytest.raises(ProtocolError, match="does not match"):
+        Result.from_wire(response)
+
+
+@pytest.mark.parametrize("cwd", [
+    "${WORKSPACE}", "${WORKSPACE}/project", "${AGENT_STATE}/subdir", "${SANDBOX_TMP}",
+])
+def test_job_cwd_preserves_trusted_expression_for_rust_resolution(cwd):
+    with Sandbox() as sandbox:
+        sandbox.run(["/bin/true"], cwd=cwd)
+        assert FakeClient.instances[0].calls[1][1]["cwd"] == cwd

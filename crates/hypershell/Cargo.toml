@@ -17,3 +17,9 @@ serde_json.workspace = true
 serde.workspace = true
 toml.workspace = true
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hypershell-backend-linux = { path = "../hypershell-backend-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hypershell-backend-macos = { path = "../hypershell-backend-macos" }

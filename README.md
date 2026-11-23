@@ -16,11 +16,7 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 | Linux AArch64 / x86_64 | User/mount namespaces, optional Landlock, seccomp, cgroup v2; static musl runtime |
 | macOS 26 arm64 | Native Seatbelt runtime |
 
-Unsupported policy requirements fail closed. See [security boundaries](SECURITY.md) and [enforcement](docs/enforcement.md).
-
-Linux uses namespace filesystem isolation in every mode. `landlock = "auto"` adds Landlock when available; `required` requires it and `off` disables only that additional layer. See [policy modes](docs/policy.md) and the [pending namespace test plan](docs/namespace-testing.md).
-
-On macOS, spawned tasks currently raise `CleanupError` because complete descendant cleanup cannot be confirmed. When an execution result was observed, inspect `error.details["result"]` for the exit reason and bounded output; cleanup remains unconfirmed and scratch is retained.
+Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md) and [P0 validation](docs/policy-v1-p0.md).
 
 ## Quick start
 
@@ -34,8 +30,9 @@ rustup target add aarch64-unknown-linux-musl
 RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
-./target/aarch64-unknown-linux-musl/release/hypershell check --profile python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run -- /bin/echo hello
+work="$(mktemp -d)"
+./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
+./target/aarch64-unknown-linux-musl/release/hypershell run --workspace "$work" -- /bin/echo hello
 ```
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).
@@ -49,14 +46,15 @@ python -m pip install -e 'python[test]'
 ```
 
 ```python
+from tempfile import TemporaryDirectory
 from hypershell import Sandbox
 
-with Sandbox(network="none") as sandbox:
+with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
     result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
     print(result.exit_code, result.stdout)   # result.stdout is bytes
 ```
 
-See [Python SDK](docs/python-sdk.md) for the full API, the Linux Executor and platform limits.
+See [Python SDK](docs/python-sdk.md) for the API and phase support.
 
 ## Documentation
 

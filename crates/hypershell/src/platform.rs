@@ -1,0 +1,94 @@
+//! Native dependency injection at the application entry point.
+
+use hypershell_core::{
+    backend::{Backend, BackendDescriptor, BackendProbe, BackendRegistry},
+    execution::Runtime,
+};
+use std::{ffi::CString, io, sync::Arc};
+
+#[cfg(target_os = "linux")]
+#[path = "learn.rs"]
+mod collector;
+
+#[cfg(target_os = "linux")]
+pub use collector::run as learn;
+
+#[cfg(target_os = "macos")]
+pub fn learn(
+    _output: &std::path::Path,
+    _timeout: u32,
+    _argv: Vec<std::ffi::OsString>,
+) -> io::Result<std::process::ExitCode> {
+    eprintln!("hypershell: the current platform does not provide a policy learner");
+    Ok(std::process::ExitCode::from(126))
+}
+
+#[cfg(target_os = "linux")]
+fn native() -> io::Result<Arc<dyn Backend>> {
+    use hypershell_backend_linux::LinuxBackend;
+    LinuxBackend::new()
+        .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
+        .map_err(io::Error::other)
+}
+
+#[cfg(target_os = "macos")]
+fn native() -> io::Result<Arc<dyn Backend>> {
+    use hypershell_backend_macos::MacosBackend;
+    MacosBackend::new()
+        .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
+        .map_err(io::Error::other)
+}
+
+pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
+    let backend = native()?;
+    let descriptor = backend.descriptor();
+    Ok((descriptor, backend.probe().map_err(io::Error::other)?))
+}
+
+pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
+    let backend = native()?;
+    let descriptor = backend.descriptor();
+    let probe = backend.probe().map_err(io::Error::other)?;
+    let registry = BackendRegistry::new(vec![backend]).map_err(io::Error::other)?;
+    Ok((
+        Runtime::new(registry).map_err(io::Error::other)?,
+        descriptor,
+        probe,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_path_descriptor(flags: libc::c_int) -> bool {
+    flags & libc::O_PATH != 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_path_descriptor(_flags: libc::c_int) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn stdio_reopen_path(fd: libc::c_int) -> Option<CString> {
+    Some(CString::new(format!("/proc/self/fd/{fd}")).expect("numeric descriptor"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn stdio_reopen_path(_fd: libc::c_int) -> Option<CString> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn handle_native_helper() -> Option<io::Result<()>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn handle_native_helper() -> Option<io::Result<()>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let selector = args.first()?.to_str()?;
+    match selector {
+        "__seatbelt_exec" => hypershell_backend_macos::exec_helper(&args[1..]),
+        "__seatbelt_probe" => Some(hypershell_backend_macos::probe_helper()),
+        _ => None,
+    }
+}

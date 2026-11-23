@@ -8,7 +8,10 @@ use crate::{
         ExecutionBackend, ExecutionError, JobHandle, JobSpec, JobState, PythonJob, Runtime,
         TerminationReason,
     },
-    policy::{CompileContext, PolicyCompiler, PolicySnapshot, DEFAULT_PROFILE},
+    policy::{
+        random_id, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicyError,
+        DEFAULT_PROFILE,
+    },
     protocol::{
         write_frame, Message, Request, Response, MAX_JOB_OUTPUT_BYTES, MAX_JOB_STDIN_BYTES,
     },
@@ -29,26 +32,34 @@ pub const MAX_WAIT_MS: u64 = 1000;
 struct RegisteredJob {
     handle: JobHandle,
     generation: u64,
-    profile_hash: String,
+    document_hash: String,
+    policy_hash: String,
+}
+
+struct RegisteredPolicy {
+    name: String,
+    declaration: PolicyDeclaration,
+    context: CompileContext,
 }
 
 struct Registry {
+    instance_id: String,
     compiler: PolicyCompiler,
-    policies: BTreeMap<u64, Arc<PolicySnapshot>>,
+    policies: BTreeMap<u64, RegisteredPolicy>,
     jobs: BTreeMap<String, RegisteredJob>,
-    next_scratch: u64,
 }
 
 struct Registration {
     profile: Option<String>,
     source: Option<String>,
     workspace: Option<PathBuf>,
-    job_scratch: Option<PathBuf>,
-    project: Option<String>,
+    agent_state: Option<PathBuf>,
 }
 
 struct RunRequest {
+    instance_id: String,
     generation: u64,
+    restrictions: JobRestrictions,
     argv: Vec<String>,
     python: Option<PythonJob>,
     pool: Option<String>,
@@ -79,7 +90,6 @@ fn decode_stdin(raw: Option<String>) -> Result<Option<Vec<u8>>, String> {
 pub struct Controller {
     runtime: Runtime,
     context: CompileContext,
-    project_source: Option<String>,
     registry: Mutex<Registry>,
 }
 
@@ -88,19 +98,17 @@ impl Controller {
         runtime: Runtime,
         compiler: PolicyCompiler,
         context: CompileContext,
-        project_source: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, PolicyError> {
+        Ok(Self {
             runtime,
             context,
-            project_source,
             registry: Mutex::new(Registry {
+                instance_id: random_id(),
                 compiler,
                 policies: BTreeMap::new(),
                 jobs: BTreeMap::new(),
-                next_scratch: 1,
             }),
-        }
+        })
     }
 
     pub fn handle(&self, request: Request) -> Response {
@@ -114,23 +122,25 @@ impl Controller {
                 profile,
                 source,
                 workspace,
-                job_scratch,
-                project,
+                agent_state,
             } => lock(&self.registry).register(
                 id,
                 Registration {
                     profile,
                     source,
                     workspace,
-                    job_scratch,
-                    project,
+                    agent_state,
                 },
                 &self.context,
-                self.project_source.as_deref(),
             ),
-            Message::PolicyForget { generation } => self.forget_policy(id, generation),
-            Message::JobRun {
+            Message::PolicyForget {
+                instance_id,
                 generation,
+            } => self.forget_policy(id, &instance_id, generation),
+            Message::JobRun {
+                instance_id,
+                generation,
+                restrictions,
                 argv,
                 code,
                 path,
@@ -151,7 +161,9 @@ impl Controller {
                     Ok(python) => self.run(
                         id,
                         RunRequest {
+                            instance_id,
                             generation,
+                            restrictions,
                             argv,
                             python,
                             pool,
@@ -170,7 +182,11 @@ impl Controller {
             Message::JobInspect { job_id } => {
                 let registry = lock(&self.registry);
                 match registry.jobs.get(&job_id) {
-                    Some(job) => Response::new(id, "job.info", job_info(&job_id, job)),
+                    Some(job) => Response::new(
+                        id,
+                        "job.info",
+                        job_info(&registry.instance_id, &job_id, job),
+                    ),
                     None => unknown_job(id),
                 }
             }
@@ -179,42 +195,25 @@ impl Controller {
                 let jobs: Vec<_> = registry
                     .jobs
                     .iter()
-                    .map(|(id, job)| job_info(id, job))
+                    .map(|(id, job)| job_info(&registry.instance_id, id, job))
                     .collect();
                 Response::new(id, "job.list", json!({ "jobs": jobs }))
             }
             Message::JobForget { job_id } => self.forget_job(id, &job_id),
-            Message::PoolEnsure { profile, workers } => {
-                let profile = profile.as_deref().unwrap_or("python-code");
-                let workers = workers.unwrap_or(2) as usize;
-                if !(1..=32).contains(&workers) {
-                    return invalid(id, "pool workers must be between 1 and 32");
-                }
-                if let Err(error) = lock(&self.registry).compiler.load(profile) {
-                    return Response::error(
-                        Some(id),
-                        "policy_rejected",
-                        error.to_string(),
-                        if error.is_io() { 125 } else { 126 },
-                    );
-                }
-                match self.runtime.pool_ensure(profile, workers) {
-                    Ok(info) => Response::new(id, "pool.ready", json!(info)),
-                    Err(error) => execution_error(id, &error),
-                }
-            }
-            Message::PoolDrop { profile } => {
-                let profile = profile.as_deref().unwrap_or("python-code");
-                match self.runtime.pool_drop(profile) {
-                    Ok(()) => Response::new(id, "pool.dropped", json!({"profile":profile})),
-                    Err(error) => execution_error(id, &error),
-                }
-            }
+            Message::PoolEnsure { .. } | Message::PoolDrop { .. } => Response::error(
+                Some(id),
+                "policy_unsupported",
+                "reusable worker pools are deferred",
+                126,
+            ),
         }
     }
 
-    fn forget_policy(&self, id: u64, generation: u64) -> Response {
+    fn forget_policy(&self, id: u64, instance_id: &str, generation: u64) -> Response {
         let mut registry = lock(&self.registry);
+        if registry.instance_id != instance_id {
+            return unknown_policy(id);
+        }
         if registry
             .jobs
             .values()
@@ -230,11 +229,21 @@ impl Controller {
         if registry.policies.remove(&generation).is_none() {
             return unknown_policy(id);
         }
-        Response::new(id, "policy.forgotten", json!({ "generation": generation }))
+        Response::new(
+            id,
+            "policy.forgotten",
+            json!({ "instance_id": instance_id, "generation": generation }),
+        )
     }
 
     fn run(&self, id: u64, request: RunRequest) -> Response {
         let mut registry = lock(&self.registry);
+        if registry.instance_id != request.instance_id {
+            return unknown_policy(id);
+        }
+        let Some(policy) = registry.policies.get(&request.generation) else {
+            return unknown_policy(id);
+        };
         if registry.jobs.len() >= MAX_REGISTERED_JOBS {
             return Response::error(
                 Some(id),
@@ -243,8 +252,18 @@ impl Controller {
                 126,
             );
         }
-        let Some(snapshot) = registry.policies.get(&request.generation).cloned() else {
-            return unknown_policy(id);
+        let snapshot = match registry.compiler.prepare_with_cwd(
+            &policy.name,
+            &policy.declaration,
+            &policy.context,
+            request.generation,
+            &request.restrictions,
+            request.cwd.as_deref(),
+        ) {
+            Ok(snapshot) => Arc::new(snapshot),
+            Err(error) => {
+                return policy_error(id, &error, Some(policy.declaration.document_hash()))
+            }
         };
         let max_output_bytes = match output_budget(
             request.max_output_bytes,
@@ -256,7 +275,6 @@ impl Controller {
         let mut spec = JobSpec::new(Arc::clone(&snapshot), request.argv);
         spec.python = request.python;
         spec.pool = request.pool;
-        spec.cwd = request.cwd;
         spec.env = request
             .env
             .unwrap_or_default()
@@ -270,9 +288,15 @@ impl Controller {
         // any resources. The same immutable snapshot reaches Runtime unchanged.
         let prepared = match self.runtime.prepare(&spec) {
             Ok(prepared) => prepared,
-            Err(error) => return execution_error(id, &error),
+            Err(error) => {
+                let mut response = execution_error(id, &error);
+                response.data["document_hash"] = json!(snapshot.document_hash());
+                response.data["policy_hash"] = Value::Null;
+                return response;
+            }
         };
         let enforcement = prepared.enforcement_report().clone();
+        let policy_hash = prepared.policy_hash().to_owned();
         let handle = match self.runtime.execute(prepared) {
             Ok(handle) => handle,
             Err(error) => return execution_error(id, &error),
@@ -283,7 +307,8 @@ impl Controller {
             RegisteredJob {
                 handle,
                 generation: snapshot.generation(),
-                profile_hash: snapshot.profile_hash().to_owned(),
+                document_hash: snapshot.document_hash().to_owned(),
+                policy_hash: policy_hash.clone(),
             },
         );
         Response::new(
@@ -291,8 +316,11 @@ impl Controller {
             "job.started",
             json!({
                 "job_id": job_id,
+                "instance_id": registry.instance_id,
                 "generation": snapshot.generation(),
-                "profile_hash": snapshot.profile_hash(),
+                "document_hash": snapshot.document_hash(),
+                "policy_hash": policy_hash,
+                "enforcement_installed": false,
                 "enforcement": enforcement,
             }),
         )
@@ -308,12 +336,18 @@ impl Controller {
         }
         // Never hold the registry lock across a wait: another connection must
         // remain able to inspect or cancel this job while its caller waits.
-        let handle = {
+        let (handle, instance_id, generation, document_hash, policy_hash) = {
             let registry = lock(&self.registry);
             let Some(job) = registry.jobs.get(job_id) else {
                 return unknown_job(id);
             };
-            job.handle.clone()
+            (
+                job.handle.clone(),
+                registry.instance_id.clone(),
+                job.generation,
+                job.document_hash.clone(),
+                job.policy_hash.clone(),
+            )
         };
         match self
             .runtime
@@ -322,7 +356,8 @@ impl Controller {
             Ok(result) => Response::new(
                 id,
                 "job.done",
-                json!({ "job_id": job_id, "result": result }),
+                json!({ "job_id": job_id, "instance_id": instance_id, "generation": generation,
+                    "document_hash": document_hash, "policy_hash": policy_hash, "result": result }),
             ),
             Err(ExecutionError::WaitTimeout) => Response::new(
                 id,
@@ -413,13 +448,7 @@ fn python_job(
 }
 
 impl Registry {
-    fn register(
-        &mut self,
-        id: u64,
-        request: Registration,
-        context: &CompileContext,
-        project_source: Option<&str>,
-    ) -> Response {
+    fn register(&mut self, id: u64, request: Registration, context: &CompileContext) -> Response {
         if self.policies.len() >= MAX_REGISTERED_POLICIES {
             return Response::error(
                 Some(id),
@@ -438,70 +467,57 @@ impl Registry {
         if let Some(workspace) = request.workspace {
             context.workspace = workspace;
         }
-        if let Some(job_scratch) = request.job_scratch {
-            context.job_scratch = job_scratch;
-        } else {
-            let Some(next) = self.next_scratch.checked_add(1) else {
-                return invalid(id, "automatic scratch sequence exhausted");
-            };
-            let Some(mut name) = context.job_scratch.file_name().map(ToOwned::to_owned) else {
-                return invalid(
-                    id,
-                    "automatic job_scratch requires a filename and existing parent",
-                );
-            };
-            name.push(format!(".policy-{}", self.next_scratch));
-            context.job_scratch.set_file_name(name);
-            self.next_scratch = next;
+        if let Some(agent_state) = request.agent_state {
+            context.home = agent_state;
         }
-        if !context.workspace.is_absolute() || !context.job_scratch.is_absolute() {
-            return invalid(id, "workspace and job_scratch must be absolute paths");
+        if [&context.workspace, &context.home]
+            .into_iter()
+            .any(|path| !path.as_os_str().is_empty() && !path.is_absolute())
+        {
+            return invalid(id, "workspace and agent_state must be absolute paths");
         }
-        let compiled = match request.source {
-            Some(source) => self.compiler.compile_source_with_overrides(
-                "ipc",
-                &source,
-                &context,
-                project_source,
-                request.project.as_deref(),
-            ),
-            None => self.compiler.compile_with_overrides(
-                request.profile.as_deref().unwrap_or(DEFAULT_PROFILE),
-                &context,
-                project_source,
-                request.project.as_deref(),
-            ),
-        };
-        let snapshot = match compiled {
-            Ok(snapshot) => Arc::new(snapshot),
-            Err(error) => {
-                return Response::error(
-                    Some(id),
-                    "policy_rejected",
-                    error.to_string(),
-                    if error.is_io() { 125 } else { 126 },
-                )
+        let (name, text) = match request.source {
+            Some(text) => ("ipc".to_owned(), text),
+            None => {
+                let name = request.profile.unwrap_or_else(|| DEFAULT_PROFILE.into());
+                match self.compiler.load(&name) {
+                    Ok(text) => (name, text),
+                    Err(error) => return policy_error(id, &error, None),
+                }
             }
+        };
+        let declaration = match PolicyDeclaration::parse(&text) {
+            Ok(declaration) => declaration,
+            Err(error) => return policy_error(id, &error, None),
+        };
+        let generation = match self.compiler.next_registration() {
+            Ok(generation) => generation,
+            Err(error) => return policy_error(id, &error, None),
         };
         let response = Response::new(
             id,
             "policy_ok",
             json!({
-                "generation": snapshot.generation(),
-                "profile_hash": snapshot.profile_hash(),
-                "snapshot": snapshot.as_ref(),
+                "instance_id": self.instance_id,
+                "generation": generation,
+                "document_hash": declaration.document_hash(),
+                "policy_hash": null,
             }),
         );
-        // Expansion can make a canonical snapshot larger than its source
-        // frame. Do not retain a policy whose generation cannot be returned.
-        // Its successful compilation may still consume a generation.
         if let Err(error) = write_frame(&mut std::io::sink(), &response) {
             return invalid(
                 id,
                 &format!("policy response exceeds the IPC frame limit: {error}"),
             );
         }
-        self.policies.insert(snapshot.generation(), snapshot);
+        self.policies.insert(
+            generation,
+            RegisteredPolicy {
+                name,
+                declaration,
+                context,
+            },
+        );
         response
     }
 }
@@ -521,7 +537,7 @@ fn output_budget(requested: Option<u64>, policy: Option<u64>) -> Result<u64, &'s
     }
 }
 
-fn job_info(job_id: &str, job: &RegisteredJob) -> Value {
+fn job_info(instance_id: &str, job_id: &str, job: &RegisteredJob) -> Value {
     let history = job.handle.history();
     let state = *history
         .last()
@@ -532,13 +548,47 @@ fn job_info(job_id: &str, job: &RegisteredJob) -> Value {
         "state": state,
         "state_history": history,
         "generation": job.generation,
-        "profile_hash": job.profile_hash,
+        "instance_id": instance_id,
+        "document_hash": job.document_hash,
+        "policy_hash": job.policy_hash,
         "reaped": state == JobState::Reaped,
     })
 }
 
 fn invalid(id: u64, message: &str) -> Response {
     Response::error(Some(id), "invalid_request", message, 126)
+}
+
+fn policy_error(id: u64, error: &PolicyError, document_hash: Option<&str>) -> Response {
+    let code = match error {
+        PolicyError::Unsupported(_) => "policy_unsupported",
+        PolicyError::Schema(_) => "policy_invalid",
+        _ => "policy_rejected",
+    };
+    let mut response = Response::error(
+        Some(id),
+        code,
+        error.to_string(),
+        if error.is_io() { 125 } else { 126 },
+    );
+    response.data["document_hash"] = json!(document_hash);
+    response.data["policy_hash"] = Value::Null;
+    if let PolicyError::Schema(errors) = error {
+        response.data["issues"] = Value::Array(
+            errors
+                .issues
+                .iter()
+                .map(|issue| {
+                    json!({
+                        "path": issue.path,
+                        "message": issue.message,
+                        "suggestion": issue.suggestion,
+                    })
+                })
+                .collect(),
+        );
+    }
+    response
 }
 
 fn unknown_policy(id: u64) -> Response {
@@ -557,7 +607,11 @@ fn unknown_job(id: u64) -> Response {
 fn execution_error(id: u64, error: &ExecutionError) -> Response {
     Response::error(
         Some(id),
-        "execution_failed",
+        if matches!(error, ExecutionError::Unsupported(_)) {
+            "policy_unsupported"
+        } else {
+            "execution_failed"
+        },
         error.to_string(),
         error.exit_code(),
     )
@@ -576,20 +630,23 @@ mod tests {
     fn registry() -> Registry {
         let mut compiler = PolicyCompiler::new(None);
         compiler
-            .register_builtin("python-code", "schema=1\n")
+            .register_builtin(
+                "python-code",
+                include_str!("../../../profiles/python-code.toml"),
+            )
             .unwrap();
         Registry {
+            instance_id: "test-instance".into(),
             compiler,
             policies: BTreeMap::new(),
             jobs: BTreeMap::new(),
-            next_scratch: 1,
         }
     }
 
     fn context() -> CompileContext {
         CompileContext {
             workspace: "/tmp".into(),
-            job_scratch: "/tmp/hypershell-control-test".into(),
+            job_scratch: "/tmp".into(),
             home: "/tmp".into(),
             uid: 1000,
         }
@@ -600,36 +657,24 @@ mod tests {
             profile: None,
             source: None,
             workspace: None,
-            job_scratch: None,
-            project: None,
+            agent_state: None,
         }
     }
 
     #[test]
     fn registered_policy_generations_are_persistent_and_invalid_source_consumes_none() {
         let mut registry = registry();
-        let first = registry.register(1, registration(), &context(), None);
+        let first = registry.register(1, registration(), &context());
         assert_eq!(first.kind, "policy_ok");
         assert_eq!(first.data["generation"], 1);
-        assert_eq!(first.data["snapshot"]["enforcement"], "pending");
+        assert_eq!(first.data["instance_id"], "test-instance");
+        assert_eq!(first.data["policy_hash"], Value::Null);
         let mut rejected = registration();
         rejected.source = Some("schema=999\n".into());
-        assert_eq!(
-            registry.register(2, rejected, &context(), None).kind,
-            "error"
-        );
-        let second = registry.register(3, registration(), &context(), None);
+        assert_eq!(registry.register(2, rejected, &context()).kind, "error");
+        let second = registry.register(3, registration(), &context());
         assert_eq!(second.data["generation"], 2);
-        assert_ne!(
-            first.data["snapshot"]["job_scratch_root"],
-            second.data["snapshot"]["job_scratch_root"]
-        );
-        assert!(!PathBuf::from(
-            second.data["snapshot"]["job_scratch_root"]
-                .as_str()
-                .unwrap()
-        )
-        .exists());
+        assert_eq!(first.data["document_hash"], second.data["document_hash"]);
     }
 
     #[test]
@@ -639,18 +684,18 @@ mod tests {
         ambiguous.profile = Some("python-code".into());
         ambiguous.source = Some("schema=1\n".into());
         assert_eq!(
-            registry.register(1, ambiguous, &context(), None).data["code"],
+            registry.register(1, ambiguous, &context()).data["code"],
             "invalid_request"
         );
         let mut relative = registration();
         relative.workspace = Some("relative".into());
         assert_eq!(
-            registry.register(2, relative, &context(), None).data["code"],
+            registry.register(2, relative, &context()).data["code"],
             "invalid_request"
         );
         assert!(registry.policies.is_empty());
         assert_eq!(
-            registry.register(3, registration(), &context(), None).data["generation"],
+            registry.register(3, registration(), &context()).data["generation"],
             1
         );
     }
@@ -660,53 +705,35 @@ mod tests {
         let mut registry = registry();
         for expected in 1..=MAX_REGISTERED_POLICIES as u64 {
             assert_eq!(
-                registry
-                    .register(expected, registration(), &context(), None)
-                    .data["generation"],
+                registry.register(expected, registration(), &context()).data["generation"],
                 expected
             );
         }
         assert_eq!(
-            registry
-                .register(200, registration(), &context(), None)
-                .data["code"],
+            registry.register(200, registration(), &context()).data["code"],
             "registry_full"
         );
         registry.policies.remove(&1);
         assert_eq!(
-            registry
-                .register(201, registration(), &context(), None)
-                .data["generation"],
+            registry.register(201, registration(), &context()).data["generation"],
             MAX_REGISTERED_POLICIES as u64 + 1
         );
     }
 
     #[test]
-    fn both_project_layers_can_only_tighten_the_selected_source() {
+    fn declaration_is_frozen_at_registration() {
         let mut registry = registry();
         let mut request = registration();
-        request.source = Some("schema=1\n[limits]\nmax_output_bytes=4096\n".into());
-        request.project = Some("schema=1\n[limits]\nmax_output_bytes=512\n".into());
-        let accepted = registry.register(
-            1,
-            request,
-            &context(),
-            Some("schema=1\n[limits]\nmax_output_bytes=1024\n"),
-        );
-        assert_eq!(accepted.data["snapshot"]["limits"]["max_output_bytes"], 512);
+        let source = include_str!("../../../profiles/python-code.toml");
+        request.source = Some(source.into());
+        let accepted = registry.register(1, request, &context());
         let mut request = registration();
-        request.source = Some("schema=1\n[limits]\nmax_output_bytes=4096\n".into());
-        request.project = Some("schema=1\n[limits]\nmax_output_bytes=2048\n".into());
+        request.source = Some(source.replace("name = \"python-code\"", "name = \"new\""));
+        let second = registry.register(2, request, &context());
+        assert_ne!(accepted.data["document_hash"], second.data["document_hash"]);
         assert_eq!(
-            registry
-                .register(
-                    2,
-                    request,
-                    &context(),
-                    Some("schema=1\n[limits]\nmax_output_bytes=1024\n")
-                )
-                .data["code"],
-            "policy_rejected"
+            registry.policies[&1].declaration.document_hash(),
+            accepted.data["document_hash"].as_str().unwrap(),
         );
     }
 

@@ -29,6 +29,8 @@ Linux 使用原生 user/mount namespace，不依赖外部 `bwrap` 二进制。�
 
 关闭 Landlock 时同样执行这些步骤。路径不存在可返回 ENOENT，只读挂载写入可返回 EROFS，附加 Landlock 可能返回 EACCES；调用方不能依赖统一的“权限拒绝 errno”。成功执行和实际内容完整性才是隔离测试的判据。
 
+Linux v1 的 `filesystem.deny` 在私有 mount namespace 内遮蔽已存在的目标目录及其子树。准备阶段规范化绝对路径并解析符号链接。安装覆盖挂载时核验实际目录项，失败时终止任务。准备时不存在的目标警告后跳过。目录遮蔽无需 Landlock，其他已授权的硬链接、副本或 bind 视图继续受各自路径的策略约束。后续宿主目录变动由共享挂载的内核语义决定，安装器不会持续监控或重新遮蔽路径。详见 [Policy v1](policy.md#目录拒绝规则)。
+
 ## 可选 Landlock 路径规则
 
 `auto` 仅在实际可用且满足 `abi_required` 时构建附加规则，否则记录 `LandlockUnavailable`；`required` 在条件不满足时拒绝；`off` 不构建或安装规则并记录 `LandlockDisabled`。选中 Landlock 后的规则构造、FD 处理或安装错误仍然失败关闭，不静默重试为关闭模式。较新内核 ABI 仍限制到本实现支持的 ABI3。报告包含 `filesystem_isolation`、`landlock_mode`、`landlock_enabled`、`landlock_reason`、`observed_abi` 与 `enforced_abi`，未启用时 `enforced_abi=0`。
@@ -39,7 +41,7 @@ ABI1 不请求 REFER，跨目录重命名/链接仍受该 ABI 的限制；ABI1/2
 
 每个规范化路径从 `/` 开始逐级 `openat(O_PATH|O_NOFOLLOW)`，逐级固定目录 fd；末端也拒绝 symlink inode。缺失根、链接替换、无效规则或 syscall 错误都失败关闭，不静默略过。Landlock 规则随已打开对象生效；宿主并发 rename 不保证名字不变。
 
-有效策略中的精确 `/dev/null` 无论 readonly 或 writable，都在实际传给 `landlock_add_rule` 的同一个 `O_PATH|O_NOFOLLOW` 固定 FD 上执行 `fstat`，要求类型为字符设备且 major/minor 为 `1:3`。普通文件、其他设备、symlink 或检查失败均拒绝执行；不先按路径检查后重新打开目标。内置基线通过显式 writable 授权取得 `/dev/null` 读写能力，不授权整个 `/dev`，也不授予设备节点创建权限。scratch 的该设备例外仍受有效策略约束，项目 deny 可移除授权。
+有效策略中的精确 `/dev/null` 无论 readonly 或 writable，都在实际传给 `landlock_add_rule` 的同一个 `O_PATH|O_NOFOLLOW` 固定 FD 上执行 `fstat`，要求类型为字符设备且 major/minor 为 `1:3`。普通文件、其他设备、symlink 或检查失败均拒绝执行；不先按路径检查后重新打开目标。内置基线通过显式 writable 授权取得 `/dev/null` 读写能力，不授权整个 `/dev`，也不授予设备节点创建权限。该设备例外仍受有效策略的授权范围约束。
 
 预先打开的文件 fd 不受路径规则或新根可达性约束，因此对额外 `keep_fds` 暂时拒绝。stdio 是调用方显式提供的能力，不能指向不应交给载荷的宿主文件；明确允许的现有设备也属于调用方授予的能力。Landlock ABI3 本身不覆盖所有 ioctl 或 chmod/chown/xattr 等元数据操作；只读挂载补足通过该挂载路径的写入限制，但不撤销 stdio 等预先授予的能力，也不阻止宿主修改共享文件。
 

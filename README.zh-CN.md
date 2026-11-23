@@ -16,11 +16,7 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 | Linux AArch64 / x86_64 | user/mount namespace、可选 Landlock、seccomp、cgroup v2；静态 musl Runtime |
 | macOS 26 arm64 | 原生 Seatbelt Runtime |
 
-不支持的要求会失败关闭。详见[安全边界](SECURITY.md)与[隔离机制](docs/enforcement.md)。
-
-Linux 始终使用 namespace 文件系统隔离；`landlock = "auto"` 默认在可用时叠加 Landlock，`required` 要求该增强层可用，`off` 仅关闭增强层。详见[策略模式](docs/policy.md)和[待执行的 namespace 测试计划](docs/namespace-testing.md)。
-
-在 macOS 上，已启动的任务目前会因无法确认完整后代清理而抛出 `CleanupError`。若已观察到执行结果，可从 `error.details["result"]` 查看退出原因及有界输出；清理仍未确认，scratch 会保留。
+Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)和 [P0 验收记录](docs/policy-v1-p0.md)。
 
 ## 快速开始
 
@@ -34,8 +30,9 @@ rustup target add aarch64-unknown-linux-musl
 RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
-./target/aarch64-unknown-linux-musl/release/hypershell check --profile python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run -- /bin/echo hello
+work="$(mktemp -d)"
+./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
+./target/aarch64-unknown-linux-musl/release/hypershell run --workspace "$work" -- /bin/echo hello
 ```
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
@@ -49,14 +46,15 @@ python -m pip install -e 'python[test]'
 ```
 
 ```python
+from tempfile import TemporaryDirectory
 from hypershell import Sandbox
 
-with Sandbox(network="none") as sandbox:
+with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
     result = sandbox.run(["/usr/bin/true"], timeout=2, max_output_bytes=65536)
     print(result.exit_code, result.stdout)   # result.stdout 为 bytes
 ```
 
-完整 API、Linux Executor 与平台限制见 [Python SDK](docs/python-sdk.md)。
+完整 API 和分阶段支持见 [Python SDK](docs/python-sdk.md)。
 
 ## 文档
 

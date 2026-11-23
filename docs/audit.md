@@ -1,14 +1,15 @@
 # JSONL 审计
 
-核心 `audit::{AuditSink, JsonlSink, Context, AuditEvent}` 定义类型化元数据事件。CLI `check`、`check --probe-only`、`run` 使用统一格式；没有在 child、launcher 握手或信号处理器内写日志。不修改 `serve`/Python SDK 的 proto=2，不向协议 stdout 混入审计，也不实现事件订阅。嵌入者可实现 AuditSink；调用者负责根据实际机制结果提交事件。
+核心 `audit::{AuditSink, JsonlSink, Context, AuditEvent}` 定义类型化元数据事件。CLI `check`、`check --probe-only` 和 `run` 使用同一格式。控制进程观察准备、安装和回收状态后写出日志。 `serve` 和 Python SDK 通过独立的 [proto=3](protocol.md) 传输任务结果。
 
 ## 输出与命令
 
 ```bash
 # /trusted/logs 是预先存在且载荷不可写的目录。
-hypershell check --profile python-code --json --audit-log /trusted/logs/check.jsonl
+work="$(mktemp -d)"
+hypershell check --profile python-code --workspace "$work" --json --audit-log /trusted/logs/check.jsonl
 hypershell check --probe-only --json --audit-log /trusted/logs/probe.jsonl
-hypershell run --audit-log /trusted/logs/run.jsonl -- /bin/true
+hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/true
 ```
 
 省略 `--audit-log` 时写 stderr；stdout 继续保留诊断报告或载荷字节。stderr 也可能包含警告、载荷 stderr、基础设施诊断和终止原因，整体不保证是纯 JSONL。显式文件只接收审计；交互 Guard 可用文件避免 JSON 干扰终端。`--audit-log` 必须在 run 的 `--` 之前；之后仍是载荷原始参数。缺值、空值、重复选项或在其它子命令使用返回 2。路径保留原生字节，不要求 UTF-8。
@@ -25,7 +26,7 @@ hypershell run --audit-log /trusted/logs/run.jsonl -- /bin/true
 | `runtime_pid` | 产生该记录的 CLI/嵌入宿主 PID |
 | `sequence` | 当前 sink 从 1 开始的连续序号；追加的新调用重新从 1 开始，不是全文件全局 ID |
 | `scope` | CLI 使用 `run`、`policy_check`、`probe_only` |
-| `profile`、`generation`、`profile_hash` | 不可变策略身份；没有策略时为 null |
+| `profile`、`generation`、`document_hash`、`policy_hash` | 策略来源、注册编号、声明摘要与有效策略摘要。按阶段填充，未取得的值为 null |
 | `job_id`、`pid` | 已知任务/子进程身份；未知时为 null |
 | `event` | 下表事件名，保持 PascalCase |
 
@@ -36,12 +37,10 @@ hypershell run --audit-log /trusted/logs/run.jsonl -- /bin/true
 | 事件 | 主要字段与触发条件 |
 |---|---|
 | `ProbeResult` | `probe` 为本次实际探测报告；不等于已安装隔离 |
-| `PolicyApplied` | `assessment`、`limits`、编译/安装/执行布尔、可选 `error`；记录有效 snapshot 的准备判定，包括拒绝 |
+| `PolicyApplied` | `preparation`、`limits`、编译/安装/执行布尔和可选 `error`。记录准备判定，包括拒绝 |
 | `SandboxStarted` | 只有 exec 握手确认后的 started PID 才可产生；`enforcement_installed=true` |
-| `ResourceLimit` | `resource`、`limit`、`observed`；仅在用户态限额原因或独占 cgroup 计数提供证据时产生 |
+| `ResourceLimit` | `resource`、`limit`、`observed`。本期记录任务超时和捕获输出预算命中 |
 | `SandboxExited` | `reason`、`exit_code`、`reaped`、`elapsed_ms`；这是 Runtime 终态结果，必须读 reaped 才能确认整个进程树已回收 |
-| `DegradeUsed` | 顶层 `degradation`、`reason` 保留既有格式；只有实际消耗显式降级授权才产生 |
-| `ResidualRisks` | `risks` 保留现有已知残留的结构化输出 |
 
 `check` 真实准备并 discard 资源后记录策略结果，`policy_compiled=true`、`execution_policy_compiled` 如实表示是否编译成功；`enforcement_installed=false`、`workload_executed=false`，不会记录 Started/Exited。清理失败也如实保留已完成编译、报告 FailClosed。`--probe-only` 只记录 ProbeResult，不伪造不存在的策略。无效 TOML、策略加载失败或无法获得探测报告时没有足够事实，不保证 PolicyApplied。
 
@@ -51,12 +50,10 @@ hypershell run --audit-log /trusted/logs/run.jsonl -- /bin/true
 
 | `resource` | `limit` 单位 | `observed` 单位/含义 |
 |---|---|---|
-| `timeout` | 策略毫秒 | null；命中证据是 Runtime Timeout 原因 |
+| `timeout` | 任务超时以毫秒设置 | 命中证据是 Runtime Timeout 原因 |
 | `output` | 合计字节预算 | 已保留的捕获字节，不是丢弃前的实际产出总量 |
-| `memory` | 策略内存字节 | `max(memory.events:oom, oom_kill)` 计数，不是峰值内存字节 |
-| `pids` | 策略最大进程数 | `pids.events:max` 计数，不是当时进程数 |
 
-pids 被拒后载荷可能自行处理并正常退出，仍记录命中；memory OOM 计数也可能增长而未 kill。任意 SIGKILL/SIGXCPU/SIGSYS 不会被猜成 OOM/CPU/策略拒绝，没有可靠来源的 SyscallDenied 不伪造。显式 kill/revoke、超时与输出等原因保持 Runtime 原约定。
+策略资源字段暂处于声明阶段。cgroup 在 P0 用于生命周期回收。记录运行时实际观察到的终止原因，普通信号和策略准备错误各有独立分类。
 
 ## 失败和完整性边界
 

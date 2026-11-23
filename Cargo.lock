@@ -80,6 +80,8 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 name = "hypershell"
 version = "0.1.0"
 dependencies = [
+ "hypershell-backend-linux",
+ "hypershell-backend-macos",
  "hypershell-core",
  "libc",
  "serde",
@@ -88,12 +90,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypershell-backend-linux"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hypershell-core",
+ "hypershell-policy",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hypershell-backend-macos"
+version = "0.1.0"
+dependencies = [
+ "hypershell-core",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "hypershell-core"
 version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
- "libc",
+ "hypershell-policy",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "hypershell-policy"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "serde",
  "serde_json",
  "toml",

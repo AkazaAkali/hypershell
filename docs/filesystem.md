@@ -14,7 +14,7 @@ plain 保留 snapshot 的原始路径与目录所有权，不创建或删除调�
 
 CompileContext 的 `job_scratch` 作为规范化 `job_scratch_root` 保存在不可变 snapshot 并纳入 hash。调用方为每个并行任务选择不同的、尚不存在的目录，父目录必须存在。ScratchBackend 只独占 mkdir(0700)，已存在的文件、目录或 symlink 一律拒绝且不接管/删除。相同 snapshot 可以在上次清理完成后顺序重用；并行准备同一路径拒绝。
 
-scratch 的 writable 授权必须位于任务根内，唯一的标准设备例外是有效策略中显式声明的精确路径 `/dev/null`；其他任务根外的 writable 仍被拒绝，readonly 系统路径按策略保留。该例外不隐式增加授权、不允许 `/dev` 宽授权，项目 deny 仍可移除 `/dev/null`。namespace 准备时在实际授权的固定 FD 上校验设备类型与设备号，校验失败则拒绝执行；启用 Landlock 时仍使用相同授权对象，见 [内核执行规则](enforcement.md)。默认 cwd 是 scratch 根。准备后的计划拥有目录 lease：未提交或编译失败时删除；fork 后标记 Active，只有进程树确认回收后才允许显式清理。回收失败保留目录并报告错误，不在后代仍可能运行时递归删除。
+scratch 的 writable 授权必须位于任务根内，唯一的标准设备例外是有效策略中显式声明的精确路径 `/dev/null`；其他任务根外的 writable 仍被拒绝，readonly 系统路径按策略保留。该例外要求显式授权，且不允许 `/dev` 宽授权。若不需要 `/dev/null`，可从授权列表排除。namespace 准备时在实际授权的固定 FD 上校验设备类型与设备号，校验失败则拒绝执行；启用 Landlock 时仍使用相同授权对象，见 [内核执行规则](enforcement.md)。默认 cwd 是 scratch 根。准备后的计划拥有目录 lease：未提交或编译失败时删除；fork 后标记 Active，只有进程树确认回收后才允许显式清理。回收失败保留目录并报告错误，不在后代仍可能运行时递归删除。
 
 隔离计划对 scratch 内授权从 lease 固定的根 FD 相对打开，不按可替换的完整名字重新绑定。删除同样以 parent/root FD 与 dev/ino/uid 校验为基础，迭代遍历并用 unlinkat 删除，不跟随 symlink、不 chmod 普通文件，不递归越过设备/owner 边界。根重命名或替换会报告错误且保留替换目标。必要时用 fchmodat2(AT_EMPTY_PATH) 恢复已固定目录的 owner 权限；生产 6.6 支持该操作，旧内核/外层 filter 无法恢复时明确报告清理失败。
 
@@ -34,6 +34,7 @@ private tmp 仍不把硬编码 `/tmp` 重定向；载荷应使用上述环境变
 
 嵌套授权按父路径优先挂载，后续目标必须在已挂载父对象内真实存在且不经过 symlink；目标缺失或变化会失败，不在宿主授权源内创建路径。`/bin`、`/sbin`、`/lib`、`/lib64` 只在宿主存在标准链接且其目标或目标下的对象已被授权时合成，链接本身不额外暴露宿主对象。namespace 的 staging 使用自有且权限精确为 0700 的空目录，释放时校验对象身份并非递归删除；它与任务 scratch 是不同的资源。不支持 real/effective UID 或 GID 不同的 setuid 包装启动；删除 owner 权限位的异常 umask 也会使 staging 准备失败。
 
+Linux v1 中，授权树内的目录拒绝通过任务私有 mount namespace 遮蔽该目录及其子树。整个 grant 落入拒绝子树时，该 grant 不会暴露。准备阶段解析 `deny` 的符号链接。访问时由内核继续解析链接，最终到达哪个授权路径就受该路径约束。硬链接、副本、bind 别名及同一来源的其他 grant 路径按各自声明处理。Runtime 不枚举拒绝子树的文件，也不要求该文件系统不可变。必要的祖先目录可通过同路径私有挂载固定，任务对这些挂载点的重命名可能受限。文件级拒绝不受支持。准备时不存在的目标警告后跳过，运行期间出现的新目录不会触发重新安装。详见 [Policy v1](policy.md#目录拒绝规则)。
 
 ## macOS scratch 清理
 

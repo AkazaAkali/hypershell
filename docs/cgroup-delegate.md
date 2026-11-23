@@ -9,7 +9,7 @@
 ```bash
 HYPERSHELL_BIN="$PWD/target/aarch64-unknown-linux-musl/release/hypershell"
 cat /proc/self/cgroup
-"$HYPERSHELL_BIN" check --profile python-code --json
+"$HYPERSHELL_BIN" check --profile python-code --workspace "$PWD" --json
 ```
 
 默认 profile 应达到 `assessment.status = "Ready"`，且 `execution_enforcement.resource_limits_enforced = true`。查看 `probe.cgroup_writable`、`probe.cgroup_error` 和 `preparation_error` 可区分委托探测与实际资源准备失败。`check` 会创建并释放诊断/计划资源，不运行载荷。仅运行 `check --probe-only` 返回零，或只看到 `cgroup.controllers` 中的控制器名称，都不足以证明该 profile 可执行。
@@ -18,13 +18,13 @@ cat /proc/self/cgroup
 
 ```bash
 systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 -- \
-  "$HYPERSHELL_BIN" check --profile python-code --json
+  "$HYPERSHELL_BIN" check --profile python-code --workspace "$PWD" --json
 # 仅在上述 profile 检查成功后，使用相同上下文执行。
 systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 -- \
-  "$HYPERSHELL_BIN" run -- /bin/echo hello
+  "$HYPERSHELL_BIN" run --profile python-code --workspace "$PWD" -- /bin/echo hello
 ```
 
-`systemd-run --user ... /bin/true` 只验证用户管理器能启动进程，不验证可用控制器、写入权限或 Hypershell 的资源准备。`--same-dir` 保留项目策略发现所用的工作目录；绝对路径避免依赖服务管理器的 PATH。参数语义见 [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)。
+`systemd-run --user ... /bin/true` 只验证用户管理器能启动进程，不验证可用控制器、写入权限或 Hypershell 的资源准备。`--same-dir` 保留调用时的工作目录，可信工作区绑定仍显式传入。参数语义见 [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)。
 
 SDK 应包裹实际 Python 应用；仅在一个临时服务中运行检查，不会改变原 shell 或后续直接启动的应用。例如，在已安装 SDK 的 virtualenv 中运行测试，并显式保留构建工具 PATH：
 
@@ -80,23 +80,22 @@ sudo systemctl daemon-reload
 
 | 控制文件 | 配置 |
 |---|---|
-| `memory.max` | snapshot 的 `max_memory` 向下取整到内存页；未请求时为 `max` |
-| `memory.swap.max` | `0` |
+| `memory.max` | 策略 `resources.memory_max` 的字节数 |
+| `memory.swap.max` | 策略 `resources.swap_max` 的字节数，零表示禁用 swap |
 | `memory.oom.group` | `1` |
-| `pids.max` | snapshot 的 `max_processes`；未请求时为 `max` |
+| `pids.max` | 策略 `resources.pids_max` |
+| `cpu.max` | 固定 100,000 微秒周期，配额微秒由 `resources.cpu_max` 的百分比精确换算 |
 
 所有控制文件在父进程配置，子进程只使用预先打开的 fd。优先 `clone3(CLONE_INTO_CGROUP | CLONE_PIDFD)`；不支持时使用 fork 语义并写已打开的 `cgroup.procs`。父进程确认附着成功与子进程 ready 后才发送 go，写入失败则终止并回收，不执行载荷。
 
-内存限额不会向上取整；不足一页的值直接拒绝。编译器检查所有 cgroup2 挂载点，拒绝可写路径覆盖其父目录、挂载点或子树，避免载荷修改限额或迁出叶子。执行前也拒绝作为 stdio 继承的可写 cgroup 控制 fd；普通终端、pipe 与普通文件不受该项限制。
+内存和 swap 的正容量须为整页，读取到的控制值须与请求一致。编译器检查所有 cgroup2 挂载点，拒绝可写路径覆盖其父目录、挂载点或子树，避免载荷修改限额或迁出叶子。执行前也拒绝作为 stdio 继承的可写 cgroup 控制 fd；普通终端、pipe 与普通文件不受该项限制。
 
 `plan.cgroup_path` 可在执行前检查本次计划拥有的叶子，`enforcement_report.resource_limits_enforced` 表示已准备实际 cgroup 限额。计划编译不接受调用方提供的任意 `CgroupTarget` 作为已实施限额的证明；`with_cgroup` 不允许保持旧编译状态，不能在编译后置换成无约束叶子。逻辑 `PolicySnapshot` 仍不可变，具体内核准备结果记录在 `enforcement_report`。
 
-无合法委托时，只有显式 `degrade.allow = ["no_cgroup"]` 才允许继续；此时 memory/pids 硬限制均未生效，即使 snapshot 写有对应限额，也不能声称已执行。`assessment.status` 为 `Degraded`，包含 `NoCgroupResourceLimits` 残留和 `DegradeUsed` 审计事件，调用方必须保留并输出。没有用用户态记账补出等价硬限制。
-
-一旦发现真实委托，后续建叶子、写限制、回读、打开控制文件或附着失败都是真实设置错误，不能再靠 `no_cgroup` 降级后无限制运行。未编译计划仍默认不可执行；restricted 网络、交互终端或必需 supervisor 继续明确拒绝，等待对应工作包。output/timeout 与 Job lifecycle 已接入，scratch/private tmp 已接入，none/host 网络已接入。
+缺少合法委托、建叶子失败、控制文件写入或回读失败、附着失败，都会阻止 v1 任务启动。其他资源字段和待实现的磁盘配额见 [Linux 资源限额](resources.md)。
 
 正常退出、setup 失败、取消、关闭 launcher 及错误返回都要清理独占叶子：优先 `cgroup.kill` 清除残留进程，确认 `cgroup.events` 的 `populated=0`，回收直接子进程并删除叶子。主进程先退出也不留下仍活着的后代；无需扫描或杀死同 uid 的其它 cgroup。清理失败必须报告，不能返回成功结果掩盖泄漏。
 
 结果的 `outcome.cgroup_stats` 保存该叶子的 `memory_oom`、`memory_oom_kill` 和 `pids_max` 计数。OOM 依据实际 `memory.events.local` 中的 kill 计数报告 `LaunchReason::Oom`，退出码 137，不把任意 SIGKILL 都当 OOM。达到 `pids.max` 时 fork/clone 由内核拒绝，事件计数反映命中；不要求主进程被信号终止。内核接口细节见 [cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)。
 
-在 cgroup.kill 下一层接入 subreaper、固定 pgid 与 `/proc` 补扫，显式 `no_cgroup` 时仍执行用户态 timeout/output 与组内后代回收。它们不代替 memory/pids 硬限制；ABI3 的兄弟进程信号残留继续如实记录。调用者须遵守 launcher 的独占 waitpid 契约，见 [Lifecycle](lifecycle.md)。
+subreaper、固定进程组和 `/proc` 补扫继续用于进程回收。调用者须遵守 launcher 的独占 waitpid 契约，见 [任务生命周期](lifecycle.md)。

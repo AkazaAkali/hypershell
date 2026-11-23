@@ -1,0 +1,16 @@
+[package]
+name = "hypershell-backend-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Linux process sandbox backend for Hypershell"
+
+[dependencies]
+hypershell-core = { path = "../hypershell-core" }
+hypershell-policy = { path = "../hypershell-policy" }
+blake3.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

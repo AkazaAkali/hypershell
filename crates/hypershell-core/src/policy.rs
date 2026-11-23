@@ -3,12 +3,13 @@
 //! Paths and inheritance are resolved before launch. Snapshots deliberately do
 //! not implement `Deserialize`: untrusted JSON must never bypass compilation.
 
-use crate::capabilities::{CapabilityRequirements, Degrade, LandlockMode, NetMode};
 use serde::Serialize;
-use std::{collections::BTreeMap, error::Error, fmt, io, path::PathBuf};
+use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::PathBuf};
 
 mod compiler;
-mod source;
+pub(crate) use compiler::random_id;
+mod digest;
+pub use hypershell_policy::{syscalls, v1};
 
 pub const DEFAULT_PROFILE: &str = "python-code";
 /// Validate a profile registry name using the exact rules the compiler applies
@@ -16,11 +17,20 @@ pub const DEFAULT_PROFILE: &str = "python-code";
 /// such as `profile init` shares this so it cannot create a name that later
 /// fails compilation.
 pub fn validate_profile_name(name: &str) -> Result<(), String> {
-    source::validate_name(name).map_err(|error| error.to_string())
+    if !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(format!("invalid policy registry name {name:?}"))
+    }
 }
 
 /// Parent-process inputs, never read from the environment in a child.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileContext {
     pub workspace: PathBuf,
     pub job_scratch: PathBuf,
@@ -32,6 +42,8 @@ pub struct CompileContext {
 pub enum PolicyError {
     Io { path: PathBuf, source: io::Error },
     Invalid(String),
+    Schema(v1::SchemaErrors),
+    Unsupported(String),
 }
 
 impl PolicyError {
@@ -44,7 +56,8 @@ impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Invalid(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Unsupported(message) => f.write_str(message),
+            Self::Schema(error) => error.fmt(f),
         }
     }
 }
@@ -53,7 +66,8 @@ impl Error for PolicyError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Invalid(_) => None,
+            Self::Schema(error) => Some(error),
+            Self::Invalid(_) | Self::Unsupported(_) => None,
         }
     }
 }
@@ -74,20 +88,22 @@ pub enum FsBackend {
     Workspace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnixMode {
-    Deny,
-    Host,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FsPolicy {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
-    deny: Vec<PathBuf>,
+    deny: Vec<DirectoryDeny>,
+    missing_denies: Vec<PathBuf>,
     tmp: TmpMode,
     backend: FsBackend,
+}
+
+/// One explicit deny and its resolved directory path. Other names for the
+/// same object are outside this rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectoryDeny {
+    pub declared: PathBuf,
+    pub resolved: PathBuf,
 }
 
 impl FsPolicy {
@@ -97,40 +113,22 @@ impl FsPolicy {
     pub fn writable(&self) -> &[PathBuf] {
         &self.writable
     }
-    pub fn deny(&self) -> &[PathBuf] {
+    pub fn deny(&self) -> &[DirectoryDeny] {
         &self.deny
+    }
+    pub fn missing_denies(&self) -> &[PathBuf] {
+        &self.missing_denies
+    }
+    pub fn missing_deny_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.missing_denies
+            .iter()
+            .map(|path| format!("filesystem.deny: ignored missing directory {path:?}"))
     }
     pub fn tmp(&self) -> TmpMode {
         self.tmp
     }
     pub fn backend(&self) -> FsBackend {
         self.backend
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NetPolicy {
-    mode: NetMode,
-    connect_tcp: Vec<u16>,
-}
-
-impl NetPolicy {
-    pub fn mode(&self) -> NetMode {
-        self.mode
-    }
-    pub fn connect_tcp(&self) -> &[u16] {
-        &self.connect_tcp
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnixPolicy {
-    mode: UnixMode,
-}
-
-impl UnixPolicy {
-    pub fn mode(&self) -> UnixMode {
-        self.mode
     }
 }
 
@@ -165,8 +163,6 @@ pub struct ProcessPolicy {
     interactive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup_scope: Option<String>,
-    #[cfg(target_os = "macos")]
-    linux_requirements: bool,
 }
 
 impl ProcessPolicy {
@@ -175,10 +171,6 @@ impl ProcessPolicy {
     }
     pub fn no_new_privs(&self) -> bool {
         self.no_new_privs
-    }
-    #[cfg(target_os = "macos")]
-    pub fn linux_requirements(&self) -> bool {
-        self.linux_requirements
     }
     pub fn cleanup_scope(&self) -> Option<&str> {
         self.cleanup_scope.as_deref()
@@ -196,16 +188,84 @@ pub enum EnforcementCompilation {
     Pending,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPolicy {
+    pub cwd: PathBuf,
+    pub inherited_environment: BTreeMap<OsString, OsString>,
+    pub environment: BTreeMap<OsString, OsString>,
+    pub umask: u32,
+    pub pid_private: bool,
+    pub net_private: bool,
+    pub ipc_private: bool,
+    pub uts_private: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRestrictions {
+    #[serde(default)]
+    pub capability_drop: Vec<String>,
+    #[serde(default)]
+    pub additional_deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<JobFilesystemRestrictions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobFilesystemRestrictions {
+    pub read_only: Option<Vec<String>>,
+    pub read_write: Option<Vec<String>>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PolicyDeclaration {
+    document: v1::PolicyDocumentV1,
+    document_hash: String,
+}
+
+impl PolicyDeclaration {
+    pub fn parse(source: &str) -> Result<Self, PolicyError> {
+        let document = v1::PolicyDocumentV1::parse(source).map_err(PolicyError::Schema)?;
+        let document_hash = hypershell_policy::document_hash(&document)
+            .map_err(|error| invalid(format!("cannot encode policy document: {error}")))?;
+        Ok(Self {
+            document,
+            document_hash,
+        })
+    }
+
+    pub fn document(&self) -> &v1::PolicyDocumentV1 {
+        &self.document
+    }
+
+    pub fn document_hash(&self) -> &str {
+        &self.document_hash
+    }
+
+    pub fn active_bindings(&self) -> Vec<&'static str> {
+        compiler::active_bindings(&self.document)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicySnapshot {
     schema: u32,
     generation: u64,
     profile_name: String,
-    profile_hash: String,
-    requirements: CapabilityRequirements,
+    document_hash: String,
+    backend: String,
+    #[serde(skip)]
+    task: TaskPolicy,
+    #[serde(skip)]
+    declaration: v1::PolicyDocumentV1,
+    #[serde(skip)]
+    context: CompileContext,
+    #[serde(skip)]
+    job: JobRestrictions,
     fs: FsPolicy,
-    net: NetPolicy,
-    unix: UnixPolicy,
     limits: Limits,
     process: ProcessPolicy,
     workspace_root: PathBuf,
@@ -223,20 +283,26 @@ impl PolicySnapshot {
     pub fn profile_name(&self) -> &str {
         &self.profile_name
     }
-    pub fn profile_hash(&self) -> &str {
-        &self.profile_hash
+    pub fn document_hash(&self) -> &str {
+        &self.document_hash
     }
-    pub fn requirements(&self) -> &CapabilityRequirements {
-        &self.requirements
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+    pub fn task_policy(&self) -> Option<&TaskPolicy> {
+        Some(&self.task)
+    }
+    pub fn declaration(&self) -> &v1::PolicyDocumentV1 {
+        &self.declaration
+    }
+    pub fn context(&self) -> &CompileContext {
+        &self.context
+    }
+    pub fn job_restrictions(&self) -> &JobRestrictions {
+        &self.job
     }
     pub fn fs(&self) -> &FsPolicy {
         &self.fs
-    }
-    pub fn net(&self) -> &NetPolicy {
-        &self.net
-    }
-    pub fn unix(&self) -> &UnixPolicy {
-        &self.unix
     }
     pub fn limits(&self) -> &Limits {
         &self.limits
@@ -262,6 +328,7 @@ pub struct PolicyCompiler {
     user_dir: Option<PathBuf>,
     builtins: BTreeMap<String, String>,
     next_generation: u64,
+    environment: BTreeMap<OsString, OsString>,
 }
 
 impl PolicyCompiler {
@@ -270,12 +337,13 @@ impl PolicyCompiler {
             user_dir,
             builtins: BTreeMap::new(),
             next_generation: 1,
+            environment: std::env::vars_os().collect(),
         }
     }
 
     pub fn register_builtin(&mut self, name: &str, source: &str) -> Result<(), PolicyError> {
-        source::validate_name(name)?;
-        source::parse(source)?;
+        validate_profile_name(name).map_err(invalid)?;
+        PolicyDeclaration::parse(source)?;
         if self.builtins.contains_key(name) {
             return Err(PolicyError::Invalid(format!(
                 "duplicate builtin profile {name}"
@@ -323,16 +391,14 @@ impl PolicyCompiler {
         project_source: Option<&str>,
         cli_source: Option<&str>,
     ) -> Result<PolicySnapshot, PolicyError> {
-        self.compile_impl(name, source, context, project_source, cli_source)
+        if project_source.is_some() || cli_source.is_some() {
+            return Err(invalid("v1 accepts a single complete trusted policy"));
+        }
+        let declaration = PolicyDeclaration::parse(source)?;
+        self.prepare(name, &declaration, context, 0, &JobRestrictions::default())
     }
 }
 
 fn invalid(message: impl Into<String>) -> PolicyError {
     PolicyError::Invalid(message.into())
-}
-
-fn degradation_order(value: &Degrade) -> u8 {
-    match value {
-        Degrade::NoCgroup => 0,
-    }
 }

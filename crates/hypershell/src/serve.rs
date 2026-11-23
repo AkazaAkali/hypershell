@@ -1,20 +1,13 @@
 //! Private framed stdio transport owned by the calling process.
 
 use std::{
-    ffi::CString,
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    },
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     process::ExitCode,
     time::Duration,
 };
 
-use hypershell_core::{
-    capabilities::{probe, ProbeReport},
-    control::Controller,
-    execution::Runtime,
-};
+use hypershell_core::{backend::BackendProbe, control::Controller};
 
 use crate::{
     profile,
@@ -45,10 +38,14 @@ impl Input {
             if flags < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if flags & libc::O_ACCMODE == libc::O_WRONLY || flags & libc::O_PATH != 0 {
+            if flags & libc::O_ACCMODE == libc::O_WRONLY
+                || crate::platform::is_path_descriptor(flags)
+            {
                 return Err(io::Error::from_raw_os_error(libc::EBADF));
             }
-            let path = CString::new(format!("/proc/self/fd/{fd}")).expect("numeric fd");
+            let Some(path) = crate::platform::stdio_reopen_path(fd) else {
+                return Ok(result);
+            };
             // SAFETY: path is terminated; open creates an independent OFD.
             let opened = unsafe {
                 libc::open(
@@ -146,29 +143,18 @@ fn connection(
     input: &mut impl Read,
     output: &mut impl Write,
     control: &Controller,
-    report: &ProbeReport,
+    report: &BackendProbe,
 ) -> io::Result<u8> {
-    crate::connection::serve(
-        input,
-        output,
-        control,
-        crate::connection::hello(report),
-    )
+    crate::connection::serve(input, output, control, crate::connection::hello(report))
 }
 
 fn run_inner(options: &profile::Options) -> io::Result<u8> {
-    let options = profile::Options {
-        workspace: options.workspace.clone(),
-        job_scratch: Some(run_cmd::automatic_scratch()?),
-        project: options.project.clone(),
-    };
-    let (compiler, context, project) = profile::setup(&options).map_err(|error| match error {
+    let (compiler, context) = profile::setup(options).map_err(|error| match error {
         profile::Error::Io(error) => error,
         profile::Error::Rejected(error) => io::Error::new(io::ErrorKind::InvalidInput, error),
     })?;
-    let report = probe()?;
-    let runtime = Runtime::new(report.clone()).map_err(io::Error::other)?;
-    let control = Controller::new(runtime, compiler, context, project);
+    let (runtime, _, report) = crate::platform::runtime()?;
+    let control = Controller::new(runtime, compiler, context).map_err(io::Error::other)?;
     let result = (|| {
         let mut input = Input::new(libc::STDIN_FILENO)?;
         let mut output = InterruptibleWriter::new(libc::STDOUT_FILENO)?;

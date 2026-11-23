@@ -1,0 +1,259 @@
+//! Linux implementation of the portable backend contract.
+
+use crate::{
+    capabilities::{self, ProbeReport},
+    enforcement::{
+        LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
+    },
+};
+use hypershell_core::{
+    backend::{
+        Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
+        PreparedTask, TaskControl, TaskOutcome,
+    },
+    execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
+};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+pub struct LinuxBackend {
+    probe: ProbeReport,
+    launcher: Arc<Launcher>,
+}
+
+impl LinuxBackend {
+    pub fn new() -> Result<Self, ExecutionError> {
+        let probe = capabilities::probe()?;
+        let launcher = Arc::new(Launcher::new()?);
+        Ok(Self { probe, launcher })
+    }
+}
+
+fn supported(available: bool) -> ControlSupport {
+    if available {
+        ControlSupport::Native
+    } else {
+        ControlSupport::Unsupported
+    }
+}
+
+impl Backend for LinuxBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: "linux.process",
+            boundary: Boundary::Process,
+            cleanup_scope: CleanupScope::ProcessTree,
+        }
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        let probe = &self.probe;
+        let controls = [
+            ("identity", supported(probe.namespaces.user && probe.nnp_ok)),
+            ("filesystem", supported(probe.namespaces.mount)),
+            (
+                "isolation",
+                supported(probe.namespaces.user && probe.namespaces.mount),
+            ),
+            ("capabilities.linux", supported(probe.namespace_ok)),
+            ("syscalls", supported(probe.seccomp_ok)),
+            ("network", ControlSupport::Unsupported),
+            ("resources", ControlSupport::Partial),
+            ("execution", ControlSupport::Unsupported),
+            ("workspace", ControlSupport::Unsupported),
+            ("secrets", ControlSupport::Unsupported),
+            ("audit", ControlSupport::Unsupported),
+            ("updates", ControlSupport::Unsupported),
+        ];
+        let mut blockers = Vec::new();
+        for (available, requirement) in [
+            (probe.namespace_ok, "user and mount namespace"),
+            (probe.nnp_ok, "no_new_privs"),
+            (probe.seccomp_ok, "seccomp"),
+            (probe.cgroup_writable, "cgroup v2 lifecycle delegation"),
+        ] {
+            if !available {
+                let stage = match requirement {
+                    "user and mount namespace" => "namespace",
+                    "no_new_privs" => "no_new_privs",
+                    "seccomp" => "seccomp_filter",
+                    _ => "cgroup",
+                };
+                let error = probe.issues.iter().find(|issue| issue.stage == stage);
+                blockers.push(match error {
+                    Some(error) => format!("{requirement} unavailable ({})", error.error),
+                    None => format!("{requirement} unavailable"),
+                });
+            }
+        }
+        Ok(BackendProbe {
+            controls: controls
+                .into_iter()
+                .map(|(name, state)| (name.into(), state))
+                .collect(),
+            blockers,
+            details: json!(probe),
+        })
+    }
+
+    fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        if job.pool.is_some() {
+            return Err(ExecutionError::Unsupported(
+                "reusable Python pools and warm templates are deferred".into(),
+            ));
+        }
+        let resources = &job.snapshot.declaration().resources;
+        if job
+            .timeout
+            .is_some_and(|timeout| timeout > std::time::Duration::from_millis(resources.wall_time))
+        {
+            return Err(ExecutionError::Rejected(
+                "Job timeout would broaden resources.wall_time".into(),
+            ));
+        }
+        let mut spec = match &job.python {
+            Some(python) => crate::worker::launch_spec(python).map_err(backend_error)?,
+            None => LaunchSpec::new(job.argv.clone()),
+        };
+        spec.cwd = job.cwd.clone();
+        spec.env = job.env.clone();
+        spec.stdin = job.stdin.clone();
+        let plan = LaunchPlan::prepare(Arc::clone(&job.snapshot), spec).map_err(backend_error)?;
+        let plan = match &job.python {
+            Some(python) => plan.with_worker_packet(python).map_err(backend_error)?,
+            None => plan,
+        };
+        let plan = plan
+            .compile_enforcement(&self.probe)
+            .map_err(backend_error)?;
+        let controls: BTreeMap<_, _> = self.probe()?.controls;
+        let mut details = json!(plan.enforcement_report());
+        if job.python.is_some() {
+            details["python_worker"] = crate::worker::definition();
+        }
+        let report = PreparationReport {
+            backend: self.descriptor().id,
+            cleanup_scope: self.descriptor().cleanup_scope,
+            controls,
+            details,
+        };
+        Ok(Box::new(LinuxTask {
+            launcher: Arc::clone(&self.launcher),
+            plan,
+            report,
+        }))
+    }
+}
+
+struct LinuxTask {
+    launcher: Arc<Launcher>,
+    plan: LaunchPlan,
+    report: PreparationReport,
+}
+
+impl fmt::Debug for LinuxTask {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LinuxTask")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedTask for LinuxTask {
+    fn report(&self) -> &PreparationReport {
+        &self.report
+    }
+
+    fn effective_policy(&self) -> &Value {
+        self.plan.effective_policy()
+    }
+
+    fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
+        let control = Arc::new(LaunchControl::for_task(control));
+        let outcome = self
+            .launcher
+            .execute_controlled(self.plan, Arc::clone(&control))
+            .map_err(backend_error)?;
+        let reason = portable_reason(outcome.reason);
+        // Ready plus exec confirmation establishes that the child verified
+        // all five capability sets before launching the executable.
+        let verified_capabilities = control
+            .started_pid()
+            .and_then(|_| self.report.details.get("capability_target"));
+        let resource_limits_installed = control.started_pid().is_some();
+        Ok(TaskOutcome {
+            pid: (outcome.pid != 0).then_some(outcome.pid),
+            reason,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            elapsed: outcome.elapsed,
+            queue_duration: outcome.queue_duration,
+            cleanup_completed: true,
+            details: json!({
+                "used_clone3": outcome.used_clone3,
+                "cgroup_stats": outcome.cgroup_stats,
+                "capabilities_verified_before_exec": verified_capabilities,
+                "resource_limits_installed": resource_limits_installed,
+            }),
+        })
+    }
+
+    fn discard(self: Box<Self>) -> Result<(), ExecutionError> {
+        self.plan.discard_prepared().map_err(backend_error)
+    }
+}
+
+pub(crate) fn portable_reason(reason: LaunchReason) -> TerminationReason {
+    match reason {
+        LaunchReason::Exited { code } => TerminationReason::Exited { code },
+        LaunchReason::Signaled { signal } => TerminationReason::Signaled { signal },
+        LaunchReason::SetupFailed { stage, errno } => TerminationReason::SetupFailed {
+            stage: portable_stage(stage),
+            errno,
+        },
+        LaunchReason::TimedOut => TerminationReason::Timeout,
+        LaunchReason::Killed => TerminationReason::Killed,
+        LaunchReason::Revoked => TerminationReason::Revoked,
+        LaunchReason::Oom => TerminationReason::Oom,
+        LaunchReason::OutputLimit => TerminationReason::OutputLimit,
+    }
+}
+
+fn portable_stage(stage: Stage) -> hypershell_core::backend::Stage {
+    use hypershell_core::backend::Stage as Portable;
+    match stage {
+        Stage::ParentDeathSignal => Portable::ParentDeathSignal,
+        Stage::ParentCheck => Portable::ParentCheck,
+        Stage::Chdir => Portable::Chdir,
+        Stage::NoNewPrivs => Portable::NoNewPrivs,
+        Stage::Landlock => Portable::Landlock,
+        Stage::Seccomp => Portable::Seccomp,
+        Stage::Ready => Portable::Ready,
+        Stage::Go => Portable::Go,
+        Stage::CloseFds => Portable::CloseFds,
+        Stage::Exec => Portable::Exec,
+        Stage::CgroupAttach => Portable::CgroupAttach,
+        Stage::Protocol => Portable::Protocol,
+        Stage::Signals => Portable::Signals,
+        Stage::ProcessGroup => Portable::ProcessGroup,
+        Stage::Stdio => Portable::Stdio,
+        Stage::Namespace => Portable::Namespace,
+        Stage::ScriptPath => Portable::ScriptPath,
+        Stage::Credentials => Portable::Credentials,
+        Stage::Capabilities => Portable::Capabilities,
+        Stage::ResourceLimits => Portable::ResourceLimits,
+    }
+}
+
+fn backend_error(error: LaunchError) -> ExecutionError {
+    match error {
+        LaunchError::InvalidPlan(message) => ExecutionError::Rejected(message),
+        LaunchError::Unsupported(message) => ExecutionError::Unsupported(message.into()),
+        LaunchError::ExecutableNotFound => ExecutionError::ExecutableNotFound,
+        LaunchError::ExecutableDenied => ExecutionError::ExecutableDenied,
+        LaunchError::Io(error) => error.into(),
+        LaunchError::WorkerStopped => ExecutionError::WorkerStopped,
+    }
+}

@@ -24,44 +24,39 @@ fn json_probe_reports_capabilities_without_requiring_them() {
         );
         let report: serde_json::Value =
             serde_json::from_slice(&result.stdout).expect("stdout is one JSON document");
-        let object = report.as_object().expect("probe report is an object");
-        for key in [
-            "abi",
-            "landlock_ok",
-            "nnp_ok",
-            "seccomp_ok",
-            "listener_ok",
-            "listener_errno",
-            "cgroup_writable",
-            "cgroup_delegated_path",
-            "wsl2",
-            "ptrace_scope",
-            "issues",
+        assert_eq!(report["scope"], "probe_only");
+        assert_eq!(report["backend"], "linux.process");
+        assert_eq!(report["boundary"], "process");
+        assert_eq!(report["cleanup_scope"], "process_tree");
+        let probe = &report["probe"];
+        assert!(probe["blockers"].is_array());
+        for control in [
+            "identity",
+            "filesystem",
+            "isolation",
+            "capabilities.linux",
+            "syscalls",
         ] {
-            assert!(object.contains_key(key), "missing report field {key}");
-        }
-        for key in [
-            "landlock_ok",
-            "nnp_ok",
-            "seccomp_ok",
-            "listener_ok",
-            "cgroup_writable",
-            "wsl2",
-        ] {
-            assert!(report[key].is_boolean(), "{key} must be a boolean");
-        }
-        for key in ["abi", "ptrace_scope"] {
             assert!(
-                report[key].is_null() || report[key].as_u64().is_some(),
-                "{key} must be an integer or null"
+                probe["controls"][control].is_string(),
+                "missing control {control}"
             );
         }
-        assert!(report["listener_errno"].is_null() || report["listener_errno"].as_i64().is_some());
-        assert!(
-            report["cgroup_delegated_path"].is_null()
-                || report["cgroup_delegated_path"].is_string()
-        );
-        for issue in report["issues"].as_array().expect("issues is an array") {
+        let details = &probe["details"];
+        for key in [
+            "landlock_ok",
+            "nnp_ok",
+            "seccomp_ok",
+            "listener_ok",
+            "cgroup_writable",
+            "wsl2",
+        ] {
+            assert!(details[key].is_boolean(), "{key} must be a boolean");
+        }
+        for key in ["abi", "ptrace_scope"] {
+            assert!(details[key].is_null() || details[key].as_u64().is_some());
+        }
+        for issue in details["issues"].as_array().expect("issues is an array") {
             assert!(issue["stage"].is_string());
             assert!(issue["error"].is_string());
         }
@@ -69,26 +64,18 @@ fn json_probe_reports_capabilities_without_requiring_them() {
 }
 
 #[test]
-fn text_probe_lists_fields_and_explains_exit_code_semantics() {
+fn default_probe_output_is_readable_and_scoped_to_observation() {
     let result = run(&["check", "--probe-only"]);
     assert_eq!(result.status.code(), Some(0));
     let text = String::from_utf8(result.stdout).expect("text output is UTF-8");
-    for field in [
-        "abi:",
-        "landlock_ok:",
-        "nnp_ok:",
-        "seccomp_ok:",
-        "listener_ok:",
-        "listener_errno:",
-        "cgroup_writable:",
-        "cgroup_delegated_path:",
-        "wsl2:",
-        "ptrace_scope:",
-        "issues:",
-    ] {
-        assert!(text.contains(field), "missing text field {field}");
-    }
-    assert!(text.contains("policy feasibility has not been evaluated"));
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        text.lines().count() > 2,
+        "default output should be formatted"
+    );
+    assert_eq!(report["scope"], "probe_only");
+    assert!(report.get("policy_hash").is_none());
+    assert!(report.get("execution_enforcement").is_none());
 }
 
 #[test]
@@ -136,10 +123,9 @@ fn version_and_help_remain_available_without_probing() {
 
 #[test]
 fn probe_infrastructure_failure_exits_with_setup_error() {
-    // At limit=3 the CLI cannot reopen independent interruptible stdio. At
-    // limit=6 those writers fit, but the probe cannot create its reporting
-    // pipe. The diagnostic is best-effort when no safe output fd can open.
-    for limit in [3, 6] {
+    // Leave the dynamic loader room for one descriptor, then exhaust the
+    // descriptors needed for safe stdio or the native reporting pipe.
+    for limit in [4, 6] {
         let result = Command::new("/bin/sh")
             .args([
                 "-c",
