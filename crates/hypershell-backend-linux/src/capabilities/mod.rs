@@ -51,15 +51,11 @@ pub struct CapabilityRequirements {
 }
 
 impl CapabilityRequirements {
-    pub(crate) fn for_task(task: &crate::policy::TaskPolicy) -> Self {
+    pub(crate) fn for_network_mode(net_mode: NetMode) -> Self {
         Self {
             abi_required: 1,
             landlock: LandlockMode::Auto,
-            net_mode: if task.net_private {
-                NetMode::None
-            } else {
-                NetMode::Host
-            },
+            net_mode,
             supervisor_required: false,
             degrade_allow: Vec::new(),
         }

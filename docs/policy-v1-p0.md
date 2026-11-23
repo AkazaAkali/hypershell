@@ -1,5 +1,7 @@
 # Policy v1 P0 实施与验收
 
+本页记录 P0 当时的字段和集成验收结果。当前 v1 配置见 [Policy v1](policy.md)。
+
 ## 实施范围
 
 T00a 已将 Schema、Core 和原生机制拆为独立 crate。Linux 与 macOS 目标各自选择本机后端依赖。CLI、serve 和 SDK 共用 v1 声明与同一份后端接口。机制归属见 [当前架构](architecture-current.md)。

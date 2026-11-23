@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -114,7 +115,7 @@ def test_schema_errors_are_structured_and_happen_before_launch(sdk_environment):
 def test_required_deferred_control_is_rejected_after_registration(sdk_environment):
     root = sdk_environment["root"]
     source = (REPO / "profiles/python-code.toml").read_text().replace(
-        'required_controls = ["identity"', 'required_controls = ["network", "identity"'
+        'required_controls = ["identity"', 'required_controls = ["workspace", "identity"'
     )
     marker = root / "marker"
     with Client() as client:
@@ -175,6 +176,52 @@ def test_identity_environment_and_same_path_workspace_on_real_runtime(unprivileg
     output = root / "sdk-output"
     assert output.stat().st_uid == os.geteuid()
     assert output.stat().st_mode & 0o777 == 0o600
+
+
+def test_custom_and_inherited_hostname_on_real_runtime(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    source = (REPO / "profiles/python-code.toml").read_text()
+    host = socket.gethostname()
+    hostname = "hypershell-test" if host != "hypershell-test" else "hypershell-other"
+    custom = root / "custom-hostname.toml"
+    custom.write_text(source.replace('hostname_scope = "private"',
+                                     f'hostname_scope = "private"\nhostname = "{hostname}"'))
+    inherited = root / "inherited-views.toml"
+    inherited.write_text(source.replace('process_view = "private"', 'process_view = "inherit"')
+                         .replace('ipc_scope = "private"', 'ipc_scope = "inherit"')
+                         .replace('hostname_scope = "private"', 'hostname_scope = "inherit"'))
+    for profile, expected in [(custom, hostname), (inherited, host)]:
+        with Sandbox.from_file(profile, workspace=root) as sandbox:
+            result = sandbox.run([SYSTEM_PYTHON, "-I", "-c",
+                                  "import socket; print(socket.gethostname())"])
+        assert result.exit_code == 0, result.stderr
+        assert result.stdout.decode().strip() == expected
+        assert_reaped(result)
+        assert socket.gethostname() == host
+
+
+def test_network_section_drives_offline_policy(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    source = (REPO / "profiles/python-code.toml").read_text()
+    offline = root / "offline.toml"
+    offline.write_text(source.replace('required_controls = ["identity"',
+                                      'required_controls = ["network", "identity"'))
+    with Sandbox.from_file(offline, workspace=root) as sandbox:
+        result = sandbox.run([SYSTEM_PYTHON, "-I", "-c", "import socket; socket.socket()"])
+    assert result.exit_code == 1
+    assert b"PermissionError" in result.stderr
+    assert_reaped(result)
+
+    allowlist = root / "allowlist.toml"
+    allowlist.write_text(source.replace('[network.egress]\ndefault = "deny"',
+                                       '[network.egress]\ndefault = "allowlist"'))
+    marker = root / "unsupported-network-ran"
+    with Sandbox.from_file(allowlist, workspace=root) as sandbox:
+        with pytest.raises(HypershellError) as failure:
+            sandbox.run(["/bin/touch", str(marker)])
+    assert failure.value.code == "policy_unsupported"
+    assert "network" in str(failure.value)
+    assert not marker.exists()
 
 
 def test_timeout_and_output_budget_are_job_inputs(unprivileged_execution):

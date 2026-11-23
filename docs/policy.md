@@ -6,17 +6,41 @@
 |---|---|
 | `version`、`metadata` | 严格校验、展示及声明摘要。显式填写名称、描述、标签、所有者 |
 | `runtime` | 校验后端名称、候选顺序、最低隔离边界和必需控制。后端不足时拒绝执行 |
-| `identity` | 校验身份模式与条件 UID/GID。支持同身份 `dedicated_user`，控制进程具备实际凭证和映射权限时可切换至指定非 root 身份。初始环境、工作目录和 `umask` 逐任务应用 |
-| `filesystem` | 按 `read_only` 和 `read_write` 授权同路径视图。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径 |
-| `isolation` | Linux 私有进程、文件系统、网络、IPC、UTS 和用户视图。独立网络视图不会建立 FQDN 或 HTTP 规则 |
+| `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
+| `filesystem` | 通过任务私有 mount namespace 将 `read_only` 和 `read_write` 授权挂到同路径。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径 |
+| `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
+| `network` | Linux 支持离线策略，通过任务私有 network namespace 和 seccomp 执行。使用受控 DNS、出站白名单或 TLS/HTTP 检查的策略在准备阶段拒绝 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
-| `network`、`execution`、`workspace`、`secrets`、`audit`、`updates`、`backend.*` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `backend.microvm` | 唯一登记的后端专用表，可省略。目前仅做声明校验 |
 
 Linux 固定核验 NNP。cgroup 委托用于硬限额和任务回收。Job 可缩短策略墙钟上限，并设置两路输出的合计预算。各字段约束见 [Linux 资源限额](resources.md)。syscall 预设 `strict`、`custom` 和非空 `notify` 通过相应的声明校验后仍会拒绝执行。
 
 `dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，固定 Linux syscall 规则拒绝再次修改身份和补充组。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
+
+## 隔离视图
+
+`[isolation]` 的三个视图都需显式填写。`private` 要求任务拥有相应的私有视图，`inherit` 沿用启动器所在的对应 namespace。Linux 后端从 `[identity]`、`[filesystem]`、`[network]` 和 `[isolation]` 推导所需 namespace，并按内核支持情况自动附加 Landlock 文件规则。
+
+| 字段 | `private` | `inherit` |
+|---|---|---|
+| `process_view` | 独立 PID namespace，由任务内的 PID 1 回收子进程 | 沿用启动器的 PID 视图，任务树由 cgroup 管理和回收 |
+| `ipc_scope` | 独立 IPC namespace，隔离 System V IPC 对象和 POSIX 消息队列 | 沿用启动器的 IPC namespace |
+| `hostname_scope` | 独立 UTS namespace，可以设置 `hostname` | 沿用启动器的 UTS namespace |
+
+下例为完整 v1 profile 中的 `[isolation]` 片段。`hostname` 是可选的字面值，只适用于 `hostname_scope = "private"`。主机名最长 64 个 ASCII 字节，点分标签各为 1–63 个字节，允许字母、数字和标签内部的连字符。省略时，新 UTS namespace 继承启动器的初始主机名。指定时，可信子进程在运行载荷前设置主机名，设置失败则拒绝启动。
+
+```toml
+[isolation]
+process_view = "private"
+ipc_scope = "private"
+hostname_scope = "private"
+hostname = "agent-runner"
+```
+
+在完整的可信 profile 中选择 `hostname_scope = "inherit"` 并省略 `hostname`，即可沿用启动器的主机名视图。每次任务仍受所选 profile 的文件、网络和身份策略约束。离线配置与机制见 [网络与 Unix socket](network.md)。
 
 ## 任务绑定与收紧
 

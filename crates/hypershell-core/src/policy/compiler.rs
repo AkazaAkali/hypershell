@@ -7,14 +7,7 @@ use std::{
     path::{Component, Path},
 };
 
-const DEFERRED: &[&str] = &[
-    "audit",
-    "execution",
-    "network",
-    "secrets",
-    "updates",
-    "workspace",
-];
+const DEFERRED: &[&str] = &["audit", "execution", "secrets", "updates", "workspace"];
 
 impl PolicyCompiler {
     pub(crate) fn load(&self, name: &str) -> Result<String, PolicyError> {
@@ -171,9 +164,9 @@ impl PolicyCompiler {
             environment,
             umask: identity.umask,
             pid_private: isolation.process_view == "private",
-            net_private: isolation.network_view == "isolated",
             ipc_private: isolation.ipc_scope == "private",
             uts_private: isolation.hostname_scope == "private",
+            hostname: isolation.hostname.clone(),
         })
     }
 }

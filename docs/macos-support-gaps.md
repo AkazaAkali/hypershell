@@ -4,7 +4,7 @@
 
 | 项目 | 当前状态与待办 |
 |---|---|
-| Policy v1 端到端执行 | `policy check` 和协议注册可以校验完整声明。v1 目前要求私有进程、文件系统、IPC、主机名和网络视图，Seatbelt 无法完整落实这些要求。运行在启动业务载荷前拒绝。后续需明确 macOS 可表达的隔离意图及能力报告，验证可执行策略和不支持策略两条路径。 |
+| Policy v1 端到端执行 | `policy check` 和协议注册可以校验完整声明。内置 macOS profile 要求私有进程、IPC 和主机名视图，Seatbelt 无法完整落实这些要求，因此会在启动业务载荷前拒绝。后续需明确 macOS 可表达的隔离意图及能力报告，验证可执行策略和不支持策略两条路径。 |
 | 文件系统 | Seatbelt 有文件规则翻译和启动 helper。仍需验证端到端的同路径授权、只读与拒绝、链接和路径变更、临时目录清理。Linux 的私有挂载视图和嵌套拒绝实现属于 Linux 后端。 |
 | 身份与权限 | 跨 UID/GID 的 `dedicated_user` 无执行支持。`capabilities.linux`、Linux 的 NNP 和 seccomp ABI 规则按平台能力区分。后续需核对普通用户的身份、环境、cwd、umask 和继承描述符。 |
 | Python Executor | Seatbelt 只提供捕获型新进程的后端路径，Executor 的单次 Worker 尚未接入。后续需验证用户代码、脚本和导入前的隔离，以及超时、取消和回收。 |

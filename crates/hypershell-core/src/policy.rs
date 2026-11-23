@@ -195,9 +195,9 @@ pub struct TaskPolicy {
     pub environment: BTreeMap<OsString, OsString>,
     pub umask: u32,
     pub pid_private: bool,
-    pub net_private: bool,
     pub ipc_private: bool,
     pub uts_private: bool,
+    pub hostname: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]

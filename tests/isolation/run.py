@@ -328,7 +328,7 @@ with open("fsync-probe", "wb") as fixture:
         successful = self.run("print('explicit selection')", timeout=4)
         evidence = self.passed(successful)
         assert successful.stdout == b"explicit selection\n"
-        source = self.source().replace('required_controls = [', 'required_controls = ["network", ', 1)
+        source = self.source().replace('required_controls = [', 'required_controls = ["workspace", ', 1)
         marker = self.workspace / "not-run"
         try:
             with self.with_policy(source) as sandbox:
@@ -336,7 +336,7 @@ with open("fsync-probe", "wb") as fixture:
         except HypershellError as error:
             assert "deferred" in str(error), str(error)
         else:
-            raise AssertionError("required deferred network control was accepted")
+            raise AssertionError("required deferred workspace control was accepted")
         assert not marker.exists()
         return evidence
 

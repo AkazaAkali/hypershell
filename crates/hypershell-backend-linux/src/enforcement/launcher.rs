@@ -159,13 +159,12 @@ fn run_plan(
     }
     let policy_limit = plan.snapshot.limits().max_output_bytes();
     let limit = control.output_limit(plan.snapshot.limits())?;
-    // Socket stdio is an inherited network capability. Production network=none
-    // always replaces it with null input and captured output before exec.
+    // Socket stdio is an inherited network capability. Offline tasks use
+    // managed stdio so that an inherited socket cannot bypass the policy.
     let isolate_network_stdio = plan.enforcement_ready
         && plan
-            .snapshot
-            .task_policy()
-            .is_some_and(|task| task.net_private);
+            .enforcement_report()
+            .is_some_and(|report| report.network_mode == crate::capabilities::NetMode::None);
     let stdin = plan.stdin.clone();
     let mut output = OutputCapture::new(
         control.capture

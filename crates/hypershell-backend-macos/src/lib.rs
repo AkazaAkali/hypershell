@@ -75,11 +75,8 @@ impl Backend for MacosBackend {
                 "descendant_cleanup": "unconfirmed",
                 "isolation": {
                     "process_view": ControlSupport::Partial,
-                    "filesystem_view": ControlSupport::Partial,
-                    "network_view": ControlSupport::Partial,
                     "ipc_scope": ControlSupport::Partial,
                     "hostname_scope": ControlSupport::Unsupported,
-                    "user_scope": ControlSupport::Native,
                 },
             }),
         })
@@ -100,6 +97,7 @@ fn controls() -> BTreeMap<String, ControlSupport> {
     [
         ("identity", Native),
         ("filesystem", Equivalent),
+        ("network", Equivalent),
         ("isolation", Partial),
         ("capabilities.linux", NotApplicable),
         ("syscalls", Unsupported),

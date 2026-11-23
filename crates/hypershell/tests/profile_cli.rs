@@ -117,8 +117,8 @@ fn bundled_profiles_validate_complete_documents_without_kernel_probes() {
         assert!(report["policy_hash"].is_null());
         assert_hash(&report["document_hash"]);
         assert!(report.get("probe").is_none());
+        assert!(report["deferred"].get("network").is_none());
         for domain in [
-            "network",
             "resources.disk_max",
             "execution",
             "workspace",
@@ -210,6 +210,23 @@ fn required_deferred_fields_and_removed_input_report_structured_errors() {
     assert!(issues
         .iter()
         .any(|row| row["path"] == "network.dns" && row["suggestion"].is_string()));
+}
+
+#[test]
+fn policy_check_rejects_the_removed_linux_backend_table() {
+    let fixture = Fixture::new();
+    let text = format!("{}\n[backend.linux]\n", source("invalid"));
+    let path = fixture.write("invalid.toml", &text);
+    let result = fixture.run(&["policy", "check", path.to_str().unwrap(), "--json"]);
+    assert_eq!(result.status.code(), Some(126));
+    let report = json(&result);
+    assert_eq!(report["schema_valid"], false);
+    assert!(report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["path"] == "backend.linux"));
+    assert!(report.get("probe").is_none());
 }
 
 #[test]

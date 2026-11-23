@@ -48,6 +48,7 @@ impl Backend for LinuxBackend {
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
         let probe = &self.probe;
+        let offline_network = probe.namespaces.network && probe.seccomp_ok;
         let controls = [
             ("identity", supported(probe.namespaces.user && probe.nnp_ok)),
             ("filesystem", supported(probe.namespaces.mount)),
@@ -57,7 +58,7 @@ impl Backend for LinuxBackend {
             ),
             ("capabilities.linux", supported(probe.namespace_ok)),
             ("syscalls", supported(probe.seccomp_ok)),
-            ("network", ControlSupport::Unsupported),
+            ("network", supported(offline_network)),
             ("resources", ControlSupport::Partial),
             ("execution", ControlSupport::Unsupported),
             ("workspace", ControlSupport::Unsupported),
@@ -86,13 +87,19 @@ impl Backend for LinuxBackend {
                 });
             }
         }
+        let mut details = json!(probe);
+        details["network_modes"] = if offline_network {
+            json!(["offline"])
+        } else {
+            json!([])
+        };
         Ok(BackendProbe {
             controls: controls
                 .into_iter()
                 .map(|(name, state)| (name.into(), state))
                 .collect(),
             blockers,
-            details: json!(probe),
+            details,
         })
     }
 
@@ -178,10 +185,10 @@ impl PreparedTask for LinuxTask {
         let reason = portable_reason(outcome.reason);
         // Ready plus exec confirmation establishes that the child verified
         // all five capability sets before launching the executable.
-        let verified_capabilities = control
-            .started_pid()
-            .and_then(|_| self.report.details.get("capability_target"));
-        let resource_limits_installed = control.started_pid().is_some();
+        let exec_confirmed = control.started_pid().is_some();
+        let verified_capabilities =
+            exec_confirmed.then(|| &self.report.details["capability_target"]);
+        let applied_hostname = exec_confirmed.then(|| &self.report.details["requested_hostname"]);
         Ok(TaskOutcome {
             pid: (outcome.pid != 0).then_some(outcome.pid),
             reason,
@@ -195,7 +202,8 @@ impl PreparedTask for LinuxTask {
                 "used_clone3": outcome.used_clone3,
                 "cgroup_stats": outcome.cgroup_stats,
                 "capabilities_verified_before_exec": verified_capabilities,
-                "resource_limits_installed": resource_limits_installed,
+                "resource_limits_installed": exec_confirmed,
+                "applied_hostname": applied_hostname,
             }),
         })
     }

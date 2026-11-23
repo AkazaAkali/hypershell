@@ -1,20 +1,34 @@
 # 网络与 Unix socket
 
-## none / host
+## 离线策略
 
-`network::validate_policy` 在分配执行资源前校验模式；实际 seccomp BPF 仍由父进程生成、子进程安装。`none` 对 socket 的地址族采用仅保留 AF_UNIX 的默认拒绝白名单，覆盖 IPv4/IPv6、Netlink、Packet 和未来未知族；Unix socket 是否可创建由独立的 unix 策略继续收紧。`unix=deny` 与 none 组合拒绝所有 socket 客户端。
+当前 Linux Policy v1 从 `[network]` 生成离线执行计划。内置 profile 使用下列声明。
 
-none 的 socketpair 只保留 AF_UNIX STREAM/SEQPACKET，以及 CLOEXEC/NONBLOCK 的合法组合。datagram pair 可以改变对端或经 sendto/sendmsg 向外部 Unix socket 投递，不能当作固定对端 IPC 例外。参数按内核 int 的低 32 位判断，高位别名不会绕过检查。
+```toml
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
 
-继承的 socket 是已有网络能力。生产 none 计划强制使用 `/dev/null` stdin 和受字节预算约束的输出管道，交互计划改用独立私有 PTY；即使调用低层 `Launcher::execute` 也不把旧 socket stdio 交给载荷。额外 keep_fds 继续拒绝，其他 FD 经 close_range(CLOEXEC) 清理。
+[network.egress]
+default = "deny"
+allow = []
 
-host 不安装端口/域名过滤，IMDS、localhost、内网仍可达，assessment 保留 `HostNetworkUnrestricted` 残留。restricted 在当前最高 ABI3 的执行契约下始终 `Unsupported`，不因可序列化 probe 声称新 ABI 而降为 host。网络 none 使用 syscall 过滤，不声称建立 network namespace。
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+```
+
+后端对离线策略创建私有 network namespace，并编译 `none` 模式的 seccomp 过滤器。过滤器拒绝通过 `socket()` 创建网络客户端，覆盖 IPv4、IPv6、Netlink、Packet 和未知地址族。`allow_private_destinations` 和 `block_cloud_metadata` 这两个布尔值在拒绝全部出站的策略下均无法开放目标。需要受控 DNS、出站白名单或 TLS/HTTP 检查时，执行准备返回 `Unsupported`。
+
+继承的 socket 是已有网络能力。离线计划以受控 FD 提供 stdin、stdout 和 stderr，交互计划使用独立私有 PTY。额外 `keep_fds` 会被拒绝，其他 FD 经 `close_range(CLOEXEC)` 清理。
 
 ## Unix 边界与默认 profile
 
-UnixDeny 对 host/none 两种网络模式都采用上述 socketpair 域与类型白名单；STREAM/SEQPACKET 可用于固定对端 IPC，DGRAM 及其它类型拒绝。真实未限制父进程的 positive control 证明 DGRAM pair 可经 sendto/connect 向 fixture 外部 UnixDgram 投递，载荷中的同类入口被过滤；pathname 与 abstract Unix 客户端均被 socket(AF_UNIX) 拒绝。
-
-低层 Launcher 若保留继承 stdio，UnixDeny 在 fork 前用 fstat/SO_DOMAIN 拒绝 AF_UNIX socket stdio；Runtime 或显式捕获使用 null/pipes，交互使用私有 PTY，可正常执行。Host 的 TCP stdio 仍可作为显式网络能力使用，真实回归同时验证了允许与拒绝路径。调用方须保持 stdio FD 稳定，不得在准备/创建期间并发替换。
+UnixDeny 拒绝创建 pathname 和 abstract Unix socket 客户端。`socketpair()` 仅保留 `AF_UNIX` 的 `SOCK_STREAM`、`SOCK_SEQPACKET` 及其合法的 `CLOEXEC` 和 `NONBLOCK` 组合，供固定对端 IPC 使用。控制参数按内核 `int` 宽度检查。
 
 Policy v1 按授权路径控制文件系统暴露。若策略不应暴露某个 socket 文件，需从授权范围排除其路径，或拒绝覆盖它的目录。目录拒绝约束该路径下的文件系统访问。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 

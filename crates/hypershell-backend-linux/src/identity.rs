@@ -97,7 +97,10 @@ const PROCESS_CAPS: u64 = (1 << 5) | (1 << 19);
 const SYS_ADMIN: u64 = 1 << 21;
 
 impl Subject {
-    pub(crate) fn prepare(snapshot: &PolicySnapshot) -> Result<Self, LaunchError> {
+    pub(crate) fn prepare(
+        snapshot: &PolicySnapshot,
+        namespace_flags: libc::c_int,
+    ) -> Result<Self, LaunchError> {
         let document = snapshot.declaration();
         let (controller_uid, controller_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         verify_identity(controller_uid, controller_gid).map_err(|error| {
@@ -123,12 +126,8 @@ impl Subject {
         } else {
             (controller_uid, controller_gid)
         };
-        if uid == 0
-            && (identity.mode == "unprivileged" || document.isolation.user_scope == "unprivileged")
-        {
-            return Err(unsupported(
-                "identity or isolation requires a non-root task identity",
-            ));
+        if uid == 0 && identity.mode == "unprivileged" {
+            return Err(unsupported("identity requires a non-root task identity"));
         }
         let switched = (uid, gid) != (controller_uid, controller_gid);
         if switched
@@ -147,6 +146,7 @@ impl Subject {
             document,
             snapshot.job_restrictions(),
             if switched { 0 } else { permitted },
+            namespace_flags,
         )?;
         Ok(Self {
             uid,
@@ -285,6 +285,7 @@ fn prepare_capabilities(
     document: &PolicyDocumentV1,
     job: &JobRestrictions,
     starting: u64,
+    namespace_flags: libc::c_int,
 ) -> Result<CapabilityPlan, LaunchError> {
     let declaration = &document
         .capabilities
@@ -320,11 +321,10 @@ fn prepare_capabilities(
             "the final Linux capability target contains an unregistered kernel capability",
         ));
     }
-    let isolation = &document.isolation;
-    let pid_private = isolation.process_view == "private";
-    let net_private = isolation.network_view == "isolated";
-    let ipc_private = isolation.ipc_scope == "private";
-    let uts_private = isolation.hostname_scope == "private";
+    let pid_private = namespace_flags & libc::CLONE_NEWPID != 0;
+    let net_private = namespace_flags & libc::CLONE_NEWNET != 0;
+    let ipc_private = namespace_flags & libc::CLONE_NEWIPC != 0;
+    let uts_private = namespace_flags & libc::CLONE_NEWUTS != 0;
     if (mask & NETWORK_CAPS != 0 && !net_private)
         || (mask & IPC_CAPS != 0 && !ipc_private)
         || (mask & PROCESS_CAPS != 0 && !pid_private)
@@ -542,6 +542,7 @@ mod tests {
             declaration.document(),
             &JobRestrictions::default(),
             starting,
+            0,
         )
         .unwrap_err();
         assert!(matches!(error, LaunchError::Unsupported(_)));
@@ -550,7 +551,7 @@ mod tests {
             capability_drop: vec!["ALL".into()],
             ..JobRestrictions::default()
         };
-        let plan = prepare_capabilities(declaration.document(), &drop_all, starting).unwrap();
+        let plan = prepare_capabilities(declaration.document(), &drop_all, starting, 0).unwrap();
         assert_eq!(plan.mask, 0);
     }
 }

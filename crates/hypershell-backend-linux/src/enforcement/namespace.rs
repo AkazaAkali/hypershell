@@ -78,6 +78,7 @@ pub(crate) struct NamespacePlan {
     uid_map: Vec<u8>,
     gid_map: Vec<u8>,
     isolation: libc::c_int,
+    hostname: Option<String>,
 }
 
 #[repr(C)]
@@ -96,23 +97,44 @@ struct OpenHow {
 }
 
 impl NamespacePlan {
+    pub(super) fn task_flags(task: &crate::policy::TaskPolicy, network: bool) -> libc::c_int {
+        [
+            (task.pid_private, libc::CLONE_NEWPID),
+            (network, libc::CLONE_NEWNET),
+            (task.ipc_private, libc::CLONE_NEWIPC),
+            (task.uts_private, libc::CLONE_NEWUTS),
+        ]
+        .into_iter()
+        .filter(|(required, _)| *required)
+        .fold(0, |flags, (_, flag)| flags | flag)
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare(filesystem: &PreparedFilesystem) -> Result<Self, LaunchError> {
-        Self::prepare_with_isolation(filesystem, None)
+        Self::prepare_with_isolation(filesystem, false, 0, None)
     }
 
     pub(crate) fn prepare_task(
         filesystem: &PreparedFilesystem,
-        task: &crate::policy::TaskPolicy,
+        isolation: libc::c_int,
+        hostname: Option<String>,
     ) -> Result<Self, LaunchError> {
-        Self::prepare_with_isolation(filesystem, Some(task))
+        if hostname.is_some() && isolation & libc::CLONE_NEWUTS == 0 {
+            return Err(invalid(
+                "setting a hostname requires a private UTS namespace",
+            ));
+        }
+        Self::prepare_with_isolation(filesystem, true, isolation, hostname)
     }
 
     fn prepare_with_isolation(
         filesystem: &PreparedFilesystem,
-        task: Option<&crate::policy::TaskPolicy>,
+        resolve_system_aliases: bool,
+        isolation: libc::c_int,
+        hostname: Option<String>,
     ) -> Result<Self, LaunchError> {
         let mountpoints = mountpoints()?;
-        let host_shm = if task.is_some_and(|policy| policy.ipc_private) {
+        let host_shm = if isolation & libc::CLONE_NEWIPC != 0 {
             match fs::canonicalize("/dev/shm") {
                 Ok(path) => Some(path),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -131,7 +153,7 @@ impl NamespacePlan {
                 // deny rules. Pin that exact path without following replacement
                 // symlinks, so preparation cannot change the snapshot's grants.
                 validate_path(path)?;
-                let host_path = if task.is_some() {
+                let host_path = if resolve_system_aliases {
                     system_alias_source(path)?
                 } else {
                     path.to_path_buf()
@@ -220,18 +242,8 @@ impl NamespacePlan {
         let deny_mounts = DenyMounts::prepare(filesystem.denied(), &grants)?;
         let mut plan = Self::from_grants(grants)?;
         plan.deny_mounts = deny_mounts;
-        if let Some(task) = task {
-            for (enabled, flag) in [
-                (task.pid_private, libc::CLONE_NEWPID),
-                (task.net_private, libc::CLONE_NEWNET),
-                (task.ipc_private, libc::CLONE_NEWIPC),
-                (task.uts_private, libc::CLONE_NEWUTS),
-            ] {
-                if enabled {
-                    plan.isolation |= flag;
-                }
-            }
-        }
+        plan.isolation = isolation;
+        plan.hostname = hostname;
         Ok(plan)
     }
 
@@ -301,6 +313,7 @@ impl NamespacePlan {
             uid_map: format!("{uid} {uid} 1\n").into_bytes(),
             gid_map: format!("{gid} {gid} 1\n").into_bytes(),
             isolation: 0,
+            hostname: None,
         })
     }
 
@@ -509,6 +522,14 @@ impl NamespacePlan {
                 if self.isolation & flag != 0 {
                     cvt(libc::syscall(libc::SYS_unshare, flag))?;
                 }
+            }
+            if let Some(hostname) = &self.hostname {
+                // This child entered the task UTS namespace before changing its name.
+                cvt(libc::syscall(
+                    libc::SYS_sethostname,
+                    hostname.as_ptr(),
+                    hostname.len(),
+                ))?;
             }
             cvt(libc::mount(
                 std::ptr::null(),
@@ -1511,7 +1532,9 @@ mod tests {
             )
             .unwrap();
         let filesystem = filesystem::prepare(&snapshot).unwrap();
-        let plan = NamespacePlan::prepare_task(&filesystem, snapshot.task_policy().unwrap())
+        let task = snapshot.task_policy().unwrap();
+        let flags = NamespacePlan::task_flags(task, true);
+        let plan = NamespacePlan::prepare_task(&filesystem, flags, task.hostname.clone())
             .unwrap_or_else(|error| {
                 panic!("shipped python-code must prepare despite /usr submounts: {error}");
             });

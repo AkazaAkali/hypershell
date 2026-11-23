@@ -396,10 +396,7 @@ listener.close()
     let report = fixture.validate(&fixture.root.join("network.toml"));
     assert_eq!(report["schema_valid"], true);
     let document: toml::Value = toml::from_str(&draft).unwrap();
-    assert_eq!(
-        document["isolation"]["network_view"].as_str(),
-        Some("isolated")
-    );
+    assert_eq!(document["network"]["dns"].as_str(), Some("deny"));
     assert_eq!(
         document["network"]["egress"]["default"].as_str(),
         Some("deny")

@@ -72,13 +72,16 @@ impl LaunchPlan {
         // the domain is absent from runtime.required_controls.
         let isolation = &document.isolation;
         if isolation.process_view == "private"
-            || isolation.filesystem_view == "private"
-            || isolation.network_view == "isolated"
             || isolation.ipc_scope == "private"
             || isolation.hostname_scope == "private"
         {
             return Err(ExecutionError::Unsupported(
-                "Seatbelt cannot provide v1 private process, filesystem, IPC and hostname views or an independent network view".into(),
+                "Seatbelt cannot provide v1 private process, IPC or hostname views".into(),
+            ));
+        }
+        if !document.network.is_offline() {
+            return Err(ExecutionError::Unsupported(
+                "Seatbelt supports only an offline network policy".into(),
             ));
         }
         if job.python.is_some() || job.pool.is_some() {

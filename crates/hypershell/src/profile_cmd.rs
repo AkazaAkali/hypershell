@@ -125,26 +125,23 @@ pub fn policy_report(
         .filter(|name| {
             matches!(
                 **name,
-                "network"
-                    | "execution"
-                    | "workspace"
-                    | "secrets"
-                    | "audit"
-                    | "updates"
+                "execution" | "workspace" | "secrets" | "audit" | "updates"
             )
         });
     let mut dispositions = serde_json::Map::new();
     for name in deferred {
         dispositions.insert((*name).to_owned(), json!("deferred"));
     }
+    if !document.network.is_offline() {
+        dispositions.insert("network".into(), json!("deferred"));
+    }
     dispositions.insert("resources.disk_max".into(), json!("deferred"));
-    if let Some(backend) = &document.backend {
-        if backend.linux.is_some() {
-            dispositions.insert("backend.linux".into(), json!("deferred"));
-        }
-        if backend.microvm.is_some() {
-            dispositions.insert("backend.microvm".into(), json!("deferred"));
-        }
+    if document
+        .backend
+        .as_ref()
+        .is_some_and(|backend| backend.microvm.is_some())
+    {
+        dispositions.insert("backend.microvm".into(), json!("deferred"));
     }
     let mut report = json!({
         "profile": name,

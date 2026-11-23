@@ -22,6 +22,8 @@ with Sandbox(profile="python-code", workspace=workspace) as sandbox:
 
 Use `Sandbox.from_file("trusted.toml", workspace=workspace)` to select a complete v1 policy file. Supply absolute `workspace` and `agent_state` bindings when the selected policy references them. Rust validates declarations and prepares the runtime policy. A job can narrow filesystem grants or add denials with `filesystem`, `capability_drop`, and `additional_deny`. The SDK exposes `generation` and `instance_id` on the result alongside both digests.
 
+In a trusted profile, set `[isolation]` fields `process_view`, `ipc_scope`, and `hostname_scope` to `private` or `inherit`. Set `hostname = "agent-runner"` with `hostname_scope = "private"` to give the Linux task a custom hostname. With `hostname_scope = "inherit"`, omit `hostname` to use the launcher's UTS namespace. [Policy isolation views](../docs/policy.md#隔离视图)
+
 Output is captured as bytes with a combined 1 MiB IPC ceiling. Nonzero workload exits and timeouts return a `Result`. Policy, protocol, setup and cleanup failures raise `HypershellError` or a corresponding subclass. The context manager closes the private service and checks cleanup.
 
 ## Run Python code

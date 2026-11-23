@@ -7,7 +7,7 @@ use super::{
 use crate::{
     capabilities::{
         assess, CapabilityAssessment, CapabilityRequirements, LandlockMode, NamespaceObservations,
-        ProbeReport, Readiness,
+        NetMode, ProbeReport, Readiness,
     },
     filesystem,
     policy::PolicySnapshot,
@@ -91,7 +91,9 @@ pub struct DirectoryGrantReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelEnforcementReport {
     pub filesystem_isolation: &'static str,
+    pub network_mode: NetMode,
     pub namespace_views: NamespaceObservations,
+    pub requested_hostname: Option<String>,
     /// Required values checked in the confined child before it becomes ready.
     pub no_new_privileges_required: bool,
     pub capability_target: Vec<&'static str>,
@@ -275,21 +277,37 @@ impl LaunchPlan {
     /// is restricted. Successful child installation is still mandatory.
     pub fn compile_enforcement(mut self, probe: &ProbeReport) -> Result<Self, LaunchError> {
         self.validate_enforcement_scope()?;
-        let subject = crate::identity::Subject::prepare(&self.snapshot)?;
-        let syscalls = crate::syscalls::for_task(&self.snapshot)?;
         let task = self.snapshot.task_policy().ok_or(LaunchError::Unsupported(
             "Linux backend requires a v1 task policy",
         ))?;
-        let resources = &self.snapshot.declaration().resources;
+        let declaration = self.snapshot.declaration();
+        if !declaration.network.is_offline() {
+            return Err(LaunchError::Unsupported(
+                "Linux network policy supports only offline mode: deny ingress, DNS, and egress, with no egress or HTTP rules and passthrough TLS",
+            ));
+        }
+        let net_mode = NetMode::None;
+        let namespace_flags = super::namespace::NamespacePlan::task_flags(task, true);
+        let namespace_views = NamespaceObservations {
+            user: true,
+            mount: true,
+            pid: namespace_flags & libc::CLONE_NEWPID != 0,
+            network: namespace_flags & libc::CLONE_NEWNET != 0,
+            ipc: namespace_flags & libc::CLONE_NEWIPC != 0,
+            uts: namespace_flags & libc::CLONE_NEWUTS != 0,
+        };
+        let subject = crate::identity::Subject::prepare(&self.snapshot, namespace_flags)?;
+        let syscalls = crate::syscalls::for_task(&self.snapshot)?;
+        let resources = &declaration.resources;
         let cgroup_limits = CgroupResourceLimits::for_policy(resources)?;
         let open_files_max = file_descriptor_limit(resources.open_files_max)?;
         self.open_files_max = Some(open_files_max);
         self.resource_budget = Some(ResourceBudget::new(resources)?);
         for (name, requested, available) in [
-            ("pid", task.pid_private, probe.namespaces.pid),
-            ("network", task.net_private, probe.namespaces.network),
-            ("ipc", task.ipc_private, probe.namespaces.ipc),
-            ("uts", task.uts_private, probe.namespaces.uts),
+            ("pid", namespace_views.pid, probe.namespaces.pid),
+            ("network", namespace_views.network, probe.namespaces.network),
+            ("ipc", namespace_views.ipc, probe.namespaces.ipc),
+            ("uts", namespace_views.uts, probe.namespaces.uts),
         ] {
             if requested && !available {
                 return Err(invalid(&format!(
@@ -307,13 +325,14 @@ impl LaunchPlan {
         }
         validate_cgroup_grants(self.snapshot.fs().writable())?;
         let filesystem = self.filesystem.as_ref().unwrap();
-        let mut namespace = match self.snapshot.task_policy() {
-            Some(policy) => super::namespace::NamespacePlan::prepare_task(filesystem, policy)?,
-            None => super::namespace::NamespacePlan::prepare(filesystem)?,
-        };
+        let mut namespace = super::namespace::NamespacePlan::prepare_task(
+            filesystem,
+            namespace_flags,
+            task.hostname.clone(),
+        )?;
         namespace.configure_identity(&subject)?;
         self.namespace = Some(namespace);
-        let requirements = CapabilityRequirements::for_task(task);
+        let requirements = CapabilityRequirements::for_network_mode(net_mode);
         let mode = requirements.landlock;
         let mut effective_probe = probe.clone();
         // Probe reports are observations, not installation authority. Optional
@@ -413,14 +432,9 @@ impl LaunchPlan {
         });
         self.enforcement_report = Some(KernelEnforcementReport {
             filesystem_isolation: "namespace",
-            namespace_views: NamespaceObservations {
-                user: true,
-                mount: true,
-                pid: task.pid_private,
-                network: task.net_private,
-                ipc: task.ipc_private,
-                uts: task.uts_private,
-            },
+            network_mode: net_mode,
+            namespace_views: namespace_views.clone(),
+            requested_hostname: task.hostname.clone(),
             no_new_privileges_required: true,
             capability_target: subject.capabilities.requested.clone(),
             identity: serde_json::json!(&subject),
@@ -448,7 +462,7 @@ impl LaunchPlan {
             syscall_rules: syscalls.report(),
         });
         self.effective = serde_json::json!({
-            "backend_revision": 5,
+            "backend_revision": 6,
             "architecture": std::env::consts::ARCH,
             "abi": "native",
             "identity": {
@@ -459,10 +473,12 @@ impl LaunchPlan {
             "no_new_privileges": true,
             "user_namespace": true,
             "mount_namespace": true,
-            "pid_namespace": task.pid_private,
-            "network_namespace": task.net_private,
-            "ipc_namespace": task.ipc_private,
-            "uts_namespace": task.uts_private,
+            "pid_namespace": namespace_views.pid,
+            "network_namespace": namespace_views.network,
+            "ipc_namespace": namespace_views.ipc,
+            "uts_namespace": namespace_views.uts,
+            "network_mode": net_mode,
+            "hostname": task.hostname,
             "landlock_abi": abi,
             "filesystem_deny": {
                 "masked_paths_hex": masked.into_iter().map(path_hex).collect::<Vec<_>>(),

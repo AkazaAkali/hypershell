@@ -36,11 +36,9 @@ devices_default = "deny"
 
 [isolation]
 process_view = "private"
-filesystem_view = "private"
-network_view = "isolated"
 ipc_scope = "private"
 hostname_scope = "private"
-user_scope = "unprivileged"
+# hostname = "hypershell-python-code"
 
 [capabilities.linux]
 drop = ["ALL"]

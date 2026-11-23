@@ -36,7 +36,9 @@ with Sandbox(profile="python-code", workspace=workspace) as sandbox:
     print(result.document_hash, result.policy_hash)
 ```
 
-用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。Rust 共享同一套 CLI 与 SDK 校验。所有必填章节均须声明，包含本期延期的章节。用 `workspace` 和 `agent_state` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。若策略需要 `network`、`resources` 等延期控制，任务准备会拒绝。
+用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。CLI 和 SDK 共用 Rust 校验与执行计划。用 `workspace` 和 `agent_state` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。任务准备会拒绝当前后端无法落实的声明，例如 Linux 的出站白名单，或依赖磁盘配额的必需 `resources` 控制。
+
+Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_scope` 和 `hostname_scope` 选择 `private` 或 `inherit`。要为任务设置自定义主机名，使用 `hostname_scope = "private"` 和 `hostname = "agent-runner"`。沿用启动器的主机名视图时，使用 `hostname_scope = "inherit"` 并省略 `hostname`。`Sandbox` 和 `Executor` 都从所选 profile 读取这些设置。 [隔离视图](policy.md#隔离视图)
 
 | 参数 | 作用 |
 |---|---|

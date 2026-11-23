@@ -74,11 +74,10 @@ pub struct Filesystem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Isolation {
     pub process_view: String,
-    pub filesystem_view: String,
-    pub network_view: String,
     pub ipc_scope: String,
     pub hostname_scope: String,
-    pub user_scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,6 +108,18 @@ pub struct Network {
     pub egress: Egress,
     pub tls: Tls,
     pub http: Http,
+}
+
+impl Network {
+    /// Whether the declaration only asks to deny external network access.
+    pub fn is_offline(&self) -> bool {
+        self.ingress_default == "deny"
+            && self.dns == "deny"
+            && self.egress.default == "deny"
+            && self.egress.allow.is_empty()
+            && self.tls.mode == "passthrough"
+            && self.http.rules.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -225,16 +236,7 @@ pub struct Updates {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Backend {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub linux: Option<LinuxBackend>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub microvm: Option<MicrovmBackend>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LinuxBackend {
-    pub minimum_landlock_abi: u64,
-    pub required_namespaces: Vec<String>,
-    pub optional_namespaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -967,22 +969,30 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator) -> Isolation {
     let t = root.child(
         v,
         "isolation",
-        &[
-            "process_view",
-            "filesystem_view",
-            "network_view",
-            "ipc_scope",
-            "hostname_scope",
-            "user_scope",
-        ],
+        &["process_view", "ipc_scope", "hostname_scope", "hostname"],
     );
+    let scopes = ["private", "inherit"];
+    let process_view = t.choice(v, "process_view", &scopes, "private");
+    let ipc_scope = t.choice(v, "ipc_scope", &scopes, "private");
+    let hostname_scope = t.choice(v, "hostname_scope", &scopes, "private");
+    let hostname = if hostname_scope == "inherit" {
+        t.prohibit(v, "hostname", "requires hostname_scope = \"private\"");
+        None
+    } else {
+        t.has("hostname").then(|| {
+            t.checked_string(
+                v,
+                "hostname",
+                |value| value.len() <= 64 && value.split('.').all(valid_hostname_label),
+                "expected an ASCII hostname of at most 64 bytes with nonempty labels of at most 63 bytes, using letters, digits, or interior hyphens",
+            )
+        })
+    };
     Isolation {
-        process_view: t.choice(v, "process_view", &["private"], "private"),
-        filesystem_view: t.choice(v, "filesystem_view", &["private"], "private"),
-        network_view: t.choice(v, "network_view", &["isolated"], "isolated"),
-        ipc_scope: t.choice(v, "ipc_scope", &["private"], "private"),
-        hostname_scope: t.choice(v, "hostname_scope", &["private"], "private"),
-        user_scope: t.choice(v, "user_scope", &["unprivileged"], "unprivileged"),
+        process_view,
+        ipc_scope,
+        hostname_scope,
+        hostname,
     }
 }
 
@@ -1207,15 +1217,17 @@ fn valid_hostname(value: &str) -> bool {
     hostname.len() <= 253
         && hostname.contains('.')
         && hostname.parse::<std::net::IpAddr>().is_err()
-        && hostname.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        })
+        && hostname.split('.').all(valid_hostname_label)
+}
+
+fn valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 fn valid_cidr(value: &str) -> bool {
@@ -1508,45 +1520,7 @@ fn read_backend(root: &Scope<'_>, v: &mut Validator, runtime_backend: &str) -> O
     if !root.has("backend") {
         return None;
     }
-    let b = root.child(v, "backend", &["linux", "microvm"]);
-    let linux = b.has("linux").then(|| {
-        let t = b.child(
-            v,
-            "linux",
-            &[
-                "minimum_landlock_abi",
-                "required_namespaces",
-                "optional_namespaces",
-            ],
-        );
-        let minimum_landlock_abi = t
-            .integer(v, "minimum_landlock_abi", 0..=i64::MAX, Some("0"))
-            .unwrap_or(0);
-        let namespaces = ["user", "mount", "pid", "network", "ipc", "uts", "cgroup"];
-        let names = |v: &mut Validator, key| {
-            sorted_strings(t.unique_strings(
-                v,
-                key,
-                |name| namespaces.contains(&name),
-                "expected a registered Linux namespace name",
-            ))
-        };
-        let required_namespaces = names(v, "required_namespaces");
-        let optional_namespaces = names(v, "optional_namespaces");
-        for name in &optional_namespaces {
-            if required_namespaces.contains(name) {
-                v.error(
-                    t.field("optional_namespaces"),
-                    format!("{name} also appears in required_namespaces"),
-                );
-            }
-        }
-        LinuxBackend {
-            minimum_landlock_abi,
-            required_namespaces,
-            optional_namespaces,
-        }
-    });
+    let b = root.child(v, "backend", &["microvm"]);
     let microvm = b.has("microvm").then(|| {
         let t = b.child(
             v,
@@ -1584,11 +1558,9 @@ fn read_backend(root: &Scope<'_>, v: &mut Validator, runtime_backend: &str) -> O
             snapshot_mode: t.choice(v, "snapshot_mode", &["disabled"], "disabled"),
         }
     });
-    if linux.is_none() && microvm.is_none() {
-        None
-    } else {
-        Some(Backend { linux, microvm })
-    }
+    microvm.map(|options| Backend {
+        microvm: Some(options),
+    })
 }
 
 #[cfg(test)]
@@ -1597,6 +1569,11 @@ mod tests {
 
     const PYTHON: &str = include_str!("../../../profiles/python-code.toml");
     const MACOS: &str = include_str!("../../../profiles/macos/python-code.toml");
+    const PRIVATE_SCOPES: &str = r#"
+process_view = "private"
+ipc_scope = "private"
+hostname_scope = "private"
+"#;
 
     fn issue_paths(input: &str) -> Vec<String> {
         PolicyDocumentV1::parse(input)
@@ -1605,6 +1582,106 @@ mod tests {
             .into_iter()
             .map(|issue| issue.path)
             .collect()
+    }
+
+    fn policy_with_isolation(config: &str) -> String {
+        let mut policy: Table = PYTHON.parse().unwrap();
+        policy.insert("isolation".into(), Value::Table(config.parse().unwrap()));
+        toml::to_string(&policy).unwrap()
+    }
+
+    #[test]
+    fn isolation_accepts_private_and_inherited_scopes_only() {
+        let inherited = policy_with_isolation(&PRIVATE_SCOPES.replace("private", "inherit"));
+        let isolation = PolicyDocumentV1::parse(&inherited).unwrap().isolation;
+        assert_eq!(isolation.process_view, "inherit");
+        assert_eq!(isolation.ipc_scope, "inherit");
+        assert_eq!(isolation.hostname_scope, "inherit");
+        assert_eq!(isolation.hostname, None);
+
+        let invalid = policy_with_isolation(&format!(
+            "{}\nfilesystem_view = \"private\"\nnetwork_view = \"isolated\"\nuser_scope = \"unprivileged\"",
+            PRIVATE_SCOPES.replace("private", "shared"),
+        ));
+        let paths = issue_paths(&invalid);
+        for field in [
+            "process_view",
+            "ipc_scope",
+            "hostname_scope",
+            "filesystem_view",
+            "network_view",
+            "user_scope",
+        ] {
+            assert!(paths.contains(&format!("isolation.{field}")), "{paths:?}");
+        }
+    }
+
+    #[test]
+    fn hostname_requires_private_scope_and_valid_kernel_length() {
+        for hostname in [
+            "agent-1".to_owned(),
+            "Agent.Lab".to_owned(),
+            format!("{}.b", "a".repeat(62)),
+        ] {
+            let policy = policy_with_isolation(&format!("{PRIVATE_SCOPES}hostname = {hostname:?}"));
+            let isolation = PolicyDocumentV1::parse(&policy).unwrap().isolation;
+            assert_eq!(isolation.hostname.as_deref(), Some(hostname.as_str()));
+        }
+
+        let inherited = format!("{PRIVATE_SCOPES}hostname = \"agent\"").replace(
+            "hostname_scope = \"private\"",
+            "hostname_scope = \"inherit\"",
+        );
+        assert_eq!(
+            issue_paths(&policy_with_isolation(&inherited)),
+            ["isolation.hostname"]
+        );
+
+        for hostname in [
+            "",
+            "-agent",
+            "agent-",
+            "agent..lab",
+            "agent.lab.",
+            "agent lab",
+            "代理",
+        ] {
+            let policy = policy_with_isolation(&format!("{PRIVATE_SCOPES}hostname = {hostname:?}"));
+            assert_eq!(issue_paths(&policy), ["isolation.hostname"], "{hostname:?}");
+        }
+        for hostname in ["a".repeat(64), format!("{}.b", "a".repeat(63))] {
+            let policy = policy_with_isolation(&format!("{PRIVATE_SCOPES}hostname = {hostname:?}"));
+            assert_eq!(issue_paths(&policy), ["isolation.hostname"]);
+        }
+        let invalid_type = policy_with_isolation(&format!("{PRIVATE_SCOPES}hostname = false"));
+        assert_eq!(issue_paths(&invalid_type), ["isolation.hostname"]);
+    }
+
+    #[test]
+    fn offline_network_declarations_allow_no_network_exceptions() {
+        let offline = PolicyDocumentV1::parse(PYTHON).unwrap().network;
+        assert!(offline.is_offline());
+        let mut network = offline.clone();
+        network.allow_private_destinations = true;
+        network.block_cloud_metadata = false;
+        assert!(network.is_offline());
+
+        for (source, changed) in [
+            ("dns = \"deny\"", "dns = \"controlled\""),
+            (
+                "[network.egress]\ndefault = \"deny\"",
+                "[network.egress]\ndefault = \"allowlist\"",
+            ),
+            (
+                "mode = \"passthrough\"",
+                "mode = \"authorized_termination\"",
+            ),
+        ] {
+            let network = PolicyDocumentV1::parse(&PYTHON.replace(source, changed))
+                .unwrap()
+                .network;
+            assert!(!network.is_offline(), "{changed}");
+        }
     }
 
     #[test]
@@ -1729,33 +1806,20 @@ mod tests {
 
     #[test]
     fn validates_sets_and_preserves_backend_preference_order() {
-        let parsed = PolicyDocumentV1::parse(&format!(
-            "{}\n[backend.linux]\nminimum_landlock_abi = 3\nrequired_namespaces = [\"user\", \"mount\"]\noptional_namespaces = [\"uts\", \"cgroup\"]\n",
-            PYTHON.replace("preferred_backends = []", "preferred_backends = [\"microvm.libkrun\", \"linux.process\"]")
-        )).unwrap();
+        let parsed = PolicyDocumentV1::parse(&PYTHON.replace(
+            "preferred_backends = []",
+            "preferred_backends = [\"microvm.libkrun\", \"linux.process\"]",
+        ))
+        .unwrap();
         assert_eq!(
             parsed.runtime.preferred_backends,
             ["microvm.libkrun", "linux.process"]
         );
-        assert_eq!(
-            parsed.backend.unwrap().linux.unwrap().required_namespaces,
-            ["mount", "user"]
-        );
-        assert_eq!(
-            PolicyDocumentV1::parse(&format!("{PYTHON}\n[backend]\n")).unwrap(),
-            PolicyDocumentV1::parse(PYTHON).unwrap()
-        );
-
-        let invalid = format!(
-            "{}\n[backend.linux]\nminimum_landlock_abi = 0\nrequired_namespaces = [\"user\", \"user\"]\noptional_namespaces = [\"user\"]\n",
-            PYTHON
-                .replace("drop = [\"ALL\"]", "drop = [\"ALL\", \"CAP_BPF\"]")
-                .replace("add = []", "add = [\"ALL\", \"CAP_BPF\"]")
-        );
+        let invalid = PYTHON
+            .replace("drop = [\"ALL\"]", "drop = [\"ALL\", \"CAP_BPF\"]")
+            .replace("add = []", "add = [\"ALL\", \"CAP_BPF\"]");
         let paths = issue_paths(&invalid);
         for expected in [
-            "backend.linux.required_namespaces",
-            "backend.linux.optional_namespaces",
             "capabilities.linux.drop",
             "capabilities.linux.add",
             "capabilities.linux.add[0]",
@@ -1765,6 +1829,21 @@ mod tests {
                 "missing {expected}: {paths:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_linux_backend_options_and_normalizes_empty_backend_table() {
+        for contents in [
+            "",
+            "minimum_landlock_abi = 3\nrequired_namespaces = [\"user\", \"mount\"]\noptional_namespaces = [\"uts\"]\n",
+        ] {
+            let input = format!("{PYTHON}\n[backend.linux]\n{contents}");
+            assert_eq!(issue_paths(&input), ["backend.linux"]);
+        }
+        assert_eq!(
+            PolicyDocumentV1::parse(&format!("{PYTHON}\n[backend]\n")).unwrap(),
+            PolicyDocumentV1::parse(PYTHON).unwrap()
+        );
     }
 
     #[test]
