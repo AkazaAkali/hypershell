@@ -54,10 +54,21 @@ impl Fixture {
         let mut source = bundled.to_owned();
         source.replace_range(start..end, "read_only = []");
         source
+            .lines()
+            .filter(|line| !line.starts_with("read_only_if_exists = "))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn declaration() -> PolicyDeclaration {
         PolicyDeclaration::parse(&Self::source()).unwrap()
+    }
+
+    fn optional_readonly(paths: &[&str]) -> String {
+        Self::source().replace(
+            "read_only = []",
+            &format!("read_only = []\nread_only_if_exists = {paths:?}"),
+        )
     }
 }
 
@@ -144,6 +155,102 @@ fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
         compiler.prepare("test", &declaration, &context, 0, &grant(outside)),
         Err(PolicyError::Invalid(_)),
     ));
+}
+
+#[test]
+fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.home = fixture.0.join("outside");
+    let present = context.home.join("present");
+    let child = present.join("file");
+    let missing = context.home.join("missing");
+    let denied = context.home.join("denied");
+    fs::create_dir(&present).unwrap();
+    fs::write(&child, b"data").unwrap();
+    fs::create_dir(&denied).unwrap();
+
+    let source = Fixture::optional_readonly(&[
+        "${AGENT_STATE}/present",
+        "${AGENT_STATE}/missing",
+        "${AGENT_STATE}/denied",
+    ])
+    .replace("\ndeny = []", &format!("\ndeny = [{denied:?}]"));
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    assert!(declaration.active_bindings().contains(&"AGENT_STATE"));
+    let compiler = PolicyCompiler::new(None);
+    let snapshot = compiler
+        .prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions::default(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.fs().readonly(), std::slice::from_ref(&present));
+    assert_eq!(snapshot.fs().active_readonly_if_exists(), [present]);
+    assert_eq!(
+        snapshot.fs().missing_readonly_if_exists(),
+        std::slice::from_ref(&missing)
+    );
+
+    let job = |paths: &[&Path]| JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: Some(
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+            ),
+            read_write: None,
+            deny: vec![],
+        }),
+        ..JobRestrictions::default()
+    };
+    let snapshot = compiler
+        .prepare("test", &declaration, &context, 0, &job(&[&child, &missing]))
+        .unwrap();
+    assert_eq!(snapshot.fs().readonly(), std::slice::from_ref(&child));
+    assert_eq!(snapshot.fs().active_readonly_if_exists(), [child]);
+    assert_eq!(snapshot.fs().missing_readonly_if_exists(), [missing]);
+    assert!(matches!(
+        compiler.prepare("test", &declaration, &context, 0, &job(&[&context.home])),
+        Err(PolicyError::Invalid(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_readonly_rejects_failed_traversal_and_dangling_symlinks() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    fs::write(context.workspace.join("file"), b"data").unwrap();
+    std::os::unix::fs::symlink("missing", context.workspace.join("dangling")).unwrap();
+    let compiler = PolicyCompiler::new(None);
+
+    for (suffix, expected_error) in [
+        ("file/child", std::io::ErrorKind::NotADirectory),
+        ("dangling", std::io::ErrorKind::NotFound),
+        ("dangling/child", std::io::ErrorKind::NotFound),
+    ] {
+        let source = Fixture::optional_readonly(&[&format!("${{WORKSPACE}}/{suffix}")]);
+        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let error = compiler
+            .prepare(
+                "test",
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PolicyError::Io { path, source }
+                if path == context.workspace.join(suffix) && source.kind() == expected_error
+        ));
+    }
 }
 
 #[test]

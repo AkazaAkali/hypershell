@@ -7,7 +7,7 @@
 | `version`、`metadata` | 严格校验、展示及声明摘要。显式填写名称、描述、标签、所有者 |
 | `runtime` | 校验后端名称、候选顺序、最低隔离边界和必需控制。后端不足时拒绝执行 |
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
-| `filesystem` | 通过任务私有 mount namespace 将 `read_only` 和 `read_write` 授权挂到同路径。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径 |
+| `filesystem` | 通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径 |
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
 | `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。显式离线策略通过私有 network namespace 和 seccomp 执行。受控 DNS、出站白名单或 TLS/HTTP 检查在准备阶段拒绝 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
@@ -51,6 +51,14 @@ hostname = "agent-runner"
 
 Linux 对原生可执行文件使用已核验的文件描述符。带 shebang 的脚本由内核将脚本路径交给解释器。直接启动脚本要求其路径由精确文件授权固定，且所在父目录均由沙箱私有路径骨架提供。授权的共享目录不能保证这个条件，运行会在 `ScriptPath` 阶段拒绝。
 
+### 路径授权与符号链接
+
+`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄配置中的授权，协议的 Job 收紧字段仍为 `read_only`、`read_write` 和 `deny`。
+
+Linux 支持将末组件为符号链接的路径写入授权列表。链接的最终目标必须已被 Job 收紧及 `deny` 处理后的独立授权覆盖，匹配以路径组件为单位。`read_write` 链接要求目标具有有效可写授权。`read_only` 链接的目标有可写授权覆盖，或目标目录下存在可写挂载时，Linux 在链接路径提供递归只读的挂载视图。目标侧各路径按原有授权访问。已授权目录中的普通链接由内核按任务视图解析。
+
+内置 Linux profile 将 `/lib64` 声明为可选只读路径。它存在时与其他授权路径使用同样的校验规则，缺失时仍可准备任务。程序自身需要的解释器路径须在任务视图中可达。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
+
 ### 目录拒绝规则
 
 在策略中使用绝对路径或受信任的路径变量，Job 追加规则使用绝对路径。Linux 在准备任务时规范化展开后的绝对路径，并解析符号链接至最终目标。若任务视图通过 grant 直接暴露了同一条显式声明的原路径，该路径也被遮蔽。匹配以路径组件为单位。拒绝 `/workspace/.ssh` 会拒绝该目录及 `/workspace/.ssh/config`，同时保留其他获准路径，例如 `/workspace/.ssh-backup`。
@@ -63,7 +71,7 @@ Linux 对原生可执行文件使用已核验的文件描述符。带 shebang �
 
 ## 检查与标识
 
-`policy check` 只校验声明，报告合法声明的 `document_hash`、活跃绑定和延期域。适用的字段建议随诊断返回。 `policy explain` 在本机上下文准备计划并释放资源。准备成功时提供 `policy_hash` 和机制报告。
+`policy check` 只校验声明，报告合法声明的 `document_hash`、活跃绑定和延期域。适用的字段建议随诊断返回。`policy explain` 在本机上下文准备计划并释放资源。准备成功时提供 `policy_hash` 和机制报告。Linux 报告的 `filesystem_read_only_if_exists` 列出参与授权和因缺失而跳过的可选路径，`filesystem_aliases` 列出已准备的别名、目标、权限和安装方式。
 
 `document_hash` 标识归一化的完整声明。 `policy_hash` 标识选定后端、实际规则和任务收紧后的有效约束。 `generation` 是控制实例内的成功注册编号。同一注册可提交多个独立任务，分别报告准备、安装及回收状态。
 

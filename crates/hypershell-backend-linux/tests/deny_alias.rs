@@ -5,13 +5,7 @@ use hypershell_backend_linux::{
     enforcement::{LaunchControl, LaunchPlan, LaunchReason, LaunchSpec, Launcher},
 };
 use hypershell_core::policy::{CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration};
-use std::{
-    fs,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration};
 
 #[test]
 fn bind_alias_stays_accessible_until_its_path_is_denied() {
@@ -48,11 +42,6 @@ fn bind_alias_stays_accessible_until_its_path_is_denied() {
         "the alias must bind-mount the same test-owned directory"
     );
 
-    let readonly: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-        .into_iter()
-        .filter(|path| Path::new(path).exists())
-        .chain([alias_root.to_str().unwrap()])
-        .collect();
     let context = CompileContext {
         workspace,
         job_scratch: root,
@@ -69,8 +58,8 @@ fn bind_alias_stays_accessible_until_its_path_is_denied() {
         let source = include_str!("../../../profiles/default.toml")
             .lines()
             .map(|line| {
-                if line.starts_with("read_only = ") {
-                    format!("read_only = {readonly:?}")
+                if let Some(readonly) = line.strip_prefix("read_only = [") {
+                    format!("read_only = [{alias_root:?}, {readonly}")
                 } else if line.starts_with("deny = ") {
                     format!("deny = {deny:?}")
                 } else {

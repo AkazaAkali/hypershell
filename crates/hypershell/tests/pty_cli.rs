@@ -72,14 +72,11 @@ impl Fixture {
 
     fn write_profile(&self, interactive: bool) {
         let source = include_str!("../../../profiles/python-code.toml");
-        let mut source = if cfg!(target_arch = "aarch64") {
-            source.replace(", \"/lib64\"", "")
+        let source = if interactive {
+            source.replace("[identity]", "[process]\ninteractive = true\n\n[identity]")
         } else {
             source.to_owned()
         };
-        if interactive {
-            source = source.replace("[identity]", "[process]\ninteractive = true\n\n[identity]");
-        }
         fs::write(&self.profile, source).unwrap();
     }
 

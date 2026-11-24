@@ -78,11 +78,6 @@ impl Fixture {
     fn profile(&self, timeout: u64, max_output_bytes: u64) {
         self.limits.set((timeout, max_output_bytes));
         let source = include_str!("../../../profiles/python-code.toml");
-        let source = if cfg!(target_arch = "aarch64") {
-            source.replace(", \"/lib64\"", "")
-        } else {
-            source.to_owned()
-        };
         fs::write(&self.profile, source).unwrap();
     }
 

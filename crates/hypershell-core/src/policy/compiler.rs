@@ -248,40 +248,25 @@ fn compile_filesystem(
     };
     let mut deny = expand(&fields.deny)?;
     let mut readonly = expand(&fields.read_only)?;
+    let mut optional = expand(&fields.read_only_if_exists)?;
     let mut writable = expand(&fields.read_write)?;
     if let Some(job) = job {
-        let narrow = |path, paths: &[String], grants: Vec<&PathBuf>| {
-            let requested = job_paths(path, paths)?;
-            for path in &requested {
-                let source = physical_location(path)?;
-                let mut covered = false;
-                for grant in &grants {
-                    if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
-                        covered = true;
-                        break;
-                    }
-                }
-                if !covered {
-                    return Err(invalid(format!(
-                        "job.filesystem cannot grant access to {}",
-                        path.display()
-                    )));
-                }
-            }
-            Ok(requested)
-        };
         if let Some(paths) = &job.read_only {
-            readonly = narrow(
+            (readonly, optional) = narrow_grants(
                 "job.filesystem.read_only",
                 paths,
-                readonly.iter().chain(&writable).collect(),
+                &readonly,
+                &writable,
+                &optional,
             )?;
         }
         if let Some(paths) = &job.read_write {
-            writable = narrow(
+            (writable, _) = narrow_grants(
                 "job.filesystem.read_write",
                 paths,
-                writable.iter().collect(),
+                &writable,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
             )?;
         }
         deny.extend(job_paths("job.filesystem.deny", &job.deny)?);
@@ -291,20 +276,25 @@ fn compile_filesystem(
             "filesystem.read_write must not grant the host root",
         ));
     }
-    if let Some(path) = readonly.intersection(&writable).next() {
+    if let Some(path) = readonly
+        .intersection(&writable)
+        .chain(optional.intersection(&writable))
+        .next()
+    {
         return Err(invalid(format!(
             "filesystem lists grant conflicting access to {}",
             path.display()
         )));
     }
     let (deny, missing_denies) = resolve_directory_denies(deny, &bindings.scratch)?;
+    let denied = |grant: &Path| {
+        deny.iter()
+            .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
+    };
     let verify = |grants: BTreeSet<PathBuf>| -> Result<Vec<PathBuf>, PolicyError> {
         let mut verified = Vec::new();
         for grant in grants {
-            if deny
-                .iter()
-                .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
-            {
+            if denied(&grant) {
                 continue;
             }
             // Strict descendants stay in the normalized policy. The selected
@@ -320,14 +310,88 @@ fn compile_filesystem(
         }
         Ok(verified)
     };
+    let mut active_readonly_if_exists = Vec::new();
+    let mut missing_readonly_if_exists = Vec::new();
+    for grant in optional.difference(&readonly).filter(|path| !denied(path)) {
+        if optional_grant_exists(grant)? {
+            active_readonly_if_exists.push(grant.clone());
+        } else {
+            missing_readonly_if_exists.push(grant.clone());
+        }
+    }
+    let mut readonly = verify(readonly)?;
+    readonly.extend(active_readonly_if_exists.iter().cloned());
+    readonly.sort_unstable();
     Ok(FsPolicy {
-        readonly: verify(readonly)?,
+        readonly,
         writable: verify(writable)?,
         deny,
+        active_readonly_if_exists,
+        missing_readonly_if_exists,
         missing_denies,
         tmp: TmpMode::Host,
         backend: FsBackend::Plain,
     })
+}
+
+fn narrow_grants(
+    field: &str,
+    paths: &[String],
+    required: &BTreeSet<PathBuf>,
+    writable: &BTreeSet<PathBuf>,
+    optional: &BTreeSet<PathBuf>,
+) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), PolicyError> {
+    let mut narrowed_required = BTreeSet::new();
+    let mut narrowed_optional = BTreeSet::new();
+    for path in job_paths(field, paths)? {
+        if optional.contains(&path) && !required.contains(&path) {
+            // Keeping an optional path explicitly must not make it required.
+            narrowed_optional.insert(path);
+            continue;
+        }
+        let source = physical_location(&path)?;
+        let covered = |grants: &BTreeSet<PathBuf>| -> Result<bool, PolicyError> {
+            for grant in grants {
+                if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if covered(required)? || covered(writable)? {
+            narrowed_required.insert(path);
+        } else if covered(optional)? {
+            narrowed_optional.insert(path);
+        } else {
+            return Err(invalid(format!(
+                "job.filesystem cannot grant access to {}",
+                path.display()
+            )));
+        }
+    }
+    Ok((narrowed_required, narrowed_optional))
+}
+
+fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
+    let lookup_error = |source| PolicyError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    for candidate in path.ancestors() {
+        match fs::symlink_metadata(candidate) {
+            Ok(metadata) => {
+                // Even when the requested leaf is missing, a dangling link
+                // in an existing ancestor is an invalid grant.
+                if metadata.file_type().is_symlink() {
+                    fs::metadata(candidate).map_err(lookup_error)?;
+                }
+                return Ok(candidate == path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(lookup_error(error)),
+        }
+    }
+    Ok(false)
 }
 
 fn resolve_directory_denies(
@@ -484,6 +548,7 @@ fn binding_names(document: &PolicyDocumentV1) -> BTreeSet<&str> {
         .filesystem
         .read_only
         .iter()
+        .chain(&document.filesystem.read_only_if_exists)
         .chain(&document.filesystem.read_write)
         .chain(&document.filesystem.deny);
     let mut bindings: BTreeSet<&str> = paths

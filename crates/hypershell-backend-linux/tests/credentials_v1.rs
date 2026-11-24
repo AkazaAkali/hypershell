@@ -11,7 +11,7 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -56,18 +56,13 @@ impl Fixture {
     ) -> LaunchPlan {
         let (uid, gid) = ids;
         let executable = std::env::current_exe().unwrap();
-        let mut system: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-            .into_iter()
-            .filter(|path| Path::new(path).exists())
-            .collect();
-        system.push(executable.to_str().unwrap());
         let source = include_str!("../../../profiles/default.toml")
             .lines()
             .map(|line| {
                 if line == "mode = \"unprivileged\"" {
                     identity.to_owned()
-                } else if line.starts_with("read_only = ") {
-                    format!("read_only = {system:?}")
+                } else if let Some(readonly) = line.strip_prefix("read_only = [") {
+                    format!("read_only = [{executable:?}, {readonly}")
                 } else if line.starts_with("add = ") {
                     format!("add = {add:?}")
                 } else {

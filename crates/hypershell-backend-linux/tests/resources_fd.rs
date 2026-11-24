@@ -9,7 +9,7 @@ use std::{
     fs::{self, File},
     io,
     os::fd::AsRawFd,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -32,16 +32,11 @@ impl Fixture {
 
     fn plan(&self, limit: u64) -> LaunchPlan {
         let executable = std::env::current_exe().unwrap();
-        let read_only: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-            .into_iter()
-            .filter(|path| Path::new(path).exists())
-            .chain([executable.to_str().unwrap()])
-            .collect();
         let source = include_str!("../../../profiles/default.toml")
             .lines()
             .map(|line| {
-                if line.starts_with("read_only = ") {
-                    format!("read_only = {read_only:?}")
+                if let Some(readonly) = line.strip_prefix("read_only = [") {
+                    format!("read_only = [{executable:?}, {readonly}")
                 } else if line.starts_with("open_files_max = ") {
                     format!("open_files_max = {limit}")
                 } else {

@@ -42,17 +42,16 @@ impl Fixture {
     }
 
     fn source(&self, deny: &[&str], extra_reads: &[&Path]) -> String {
-        let system: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-            .into_iter()
-            .filter(|path| Path::new(path).exists())
-            .chain(["${WORKSPACE}/readonly"])
+        let extra_reads = std::iter::once("${WORKSPACE}/readonly")
             .chain(extra_reads.iter().map(|path| path.to_str().unwrap()))
-            .collect();
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         include_str!("../../../profiles/default.toml")
             .lines()
             .map(|line| {
-                if line.starts_with("read_only = ") {
-                    format!("read_only = {system:?}")
+                if let Some(readonly) = line.strip_prefix("read_only = [") {
+                    format!("read_only = [{extra_reads}, {readonly}")
                 } else if line.starts_with("deny = ") {
                     format!("deny = {deny:?}")
                 } else {
@@ -181,6 +180,107 @@ os.rename('ordinary', 'output')
         fs::read(fixture.work("project/.ssh/config")).unwrap(),
         b"fixture"
     );
+}
+
+#[test]
+fn explicit_readonly_alias_preserves_target_writes_and_denies() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let target = fixture.work("project");
+    let alias = fixture.root.join("project-view");
+    let nested_target = fixture.root.join("nested-project");
+    let nested_alias = fixture.root.join("nested-project-view");
+    let nested_writable = nested_target.join("writable");
+    let missing = fixture.root.join("not-present");
+    fs::create_dir_all(target.join("private")).unwrap();
+    fs::write(target.join("content"), b"original").unwrap();
+    fs::write(target.join("private/secret"), b"hidden").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    std::os::unix::fs::symlink(target.join("content"), target.join("redirect")).unwrap();
+    fs::create_dir_all(&nested_writable).unwrap();
+    std::os::unix::fs::symlink(&nested_target, &nested_alias).unwrap();
+    let source = fixture
+        .source(
+            &["${WORKSPACE}/project/private"],
+            &[&alias, &nested_alias, &nested_target],
+        )
+        .replace(
+            "read_write = [",
+            &format!("read_write = [{nested_writable:?}, "),
+        )
+        .replace(
+            "read_only_if_exists = [",
+            &format!("read_only_if_exists = [{missing:?}, "),
+        );
+    let code = r#"
+from pathlib import Path
+import errno
+import sys
+view, target, nested_view, nested_target = map(Path, sys.argv[1:])
+assert (view / 'content').read_bytes() == b'original'
+for name, errors in [('content', (errno.EROFS,)), ('redirect', (errno.ELOOP, errno.EROFS))]:
+    try:
+        (view / name).write_bytes(b'denied')
+    except OSError as error:
+        assert error.errno in errors, error
+    else:
+        raise AssertionError(name)
+for root in (view, target):
+    try:
+        (root / 'private/secret').read_bytes()
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.ENOENT), error
+    else:
+        raise AssertionError(root)
+(target / 'content').write_bytes(b'updated')
+assert (view / 'content').read_bytes() == b'updated'
+(nested_target / 'writable/content').write_bytes(b'updated')
+assert (nested_view / 'writable/content').read_bytes() == b'updated'
+try:
+    (nested_view / 'writable/content').write_bytes(b'denied')
+except OSError as error:
+    assert error.errno == errno.EROFS, error
+else:
+    raise AssertionError('nested write through readonly view')
+assert not Path('/sbin').exists(), 'an undeclared top-level alias was installed'
+"#;
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot_from_source(&source).unwrap(),
+        LaunchSpec::new([
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            code,
+            alias.to_str().unwrap(),
+            target.to_str().unwrap(),
+            nested_alias.to_str().unwrap(),
+            nested_target.to_str().unwrap(),
+        ]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let report = plan.enforcement_report().unwrap();
+    assert!(report.filesystem_aliases.iter().any(|entry| {
+        entry.path == alias.display().to_string()
+            && entry.target == target.display().to_string()
+            && entry.presentation == "read_only_mount"
+    }));
+    assert!(report
+        .filesystem_read_only_if_exists
+        .skipped_missing
+        .contains(&missing.display().to_string()));
+    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let outcome = Launcher::new()
+        .unwrap()
+        .execute_controlled(plan, control)
+        .unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(target.join("content")).unwrap(), b"updated");
+    assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
 }
 
 #[test]

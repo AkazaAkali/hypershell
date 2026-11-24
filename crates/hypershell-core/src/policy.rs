@@ -96,6 +96,10 @@ pub struct FsPolicy {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
     deny: Vec<DirectoryDeny>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_readonly_if_exists: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_readonly_if_exists: Vec<PathBuf>,
     missing_denies: Vec<PathBuf>,
     tmp: TmpMode,
     backend: FsBackend,
@@ -118,6 +122,12 @@ impl FsPolicy {
     }
     pub fn deny(&self) -> &[DirectoryDeny] {
         &self.deny
+    }
+    pub fn active_readonly_if_exists(&self) -> &[PathBuf] {
+        &self.active_readonly_if_exists
+    }
+    pub fn missing_readonly_if_exists(&self) -> &[PathBuf] {
+        &self.missing_readonly_if_exists
     }
     pub fn missing_denies(&self) -> &[PathBuf] {
         &self.missing_denies

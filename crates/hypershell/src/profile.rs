@@ -117,19 +117,9 @@ fn safe_name(selector: &OsStr) -> Result<&str, Error> {
     Ok(name)
 }
 
-fn builtin_source(name: &str, source: &str) -> String {
-    // AArch64 uses /lib for its loader. Only these trusted builtins select
-    // native system paths; explicit/user profiles retain every requested path.
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && is_builtin(name) {
-        source.replace(", \"/lib64\"", "")
-    } else {
-        source.into()
-    }
-}
-
 pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error> {
     if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
-        return Ok(((*name).into(), builtin_source(name, source), "builtin"));
+        return Ok(((*name).into(), (*source).into(), "builtin"));
     }
     if is_explicit_path(selector) {
         let path = Path::new(selector);
@@ -217,7 +207,7 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
     let mut compiler = PolicyCompiler::new(user_directory());
     for (name, source) in BUILTINS {
         compiler
-            .register_builtin(name, &builtin_source(name, source))
+            .register_builtin(name, source)
             .map_err(Error::from)?;
     }
     Ok((compiler, context))

@@ -472,12 +472,11 @@ def _read_namespace(descriptor, required_seals, fd_count):
     except (ValueError, UnicodeError, RecursionError) as error:
         raise TemplateError("invalid_namespace_json") from error
     if (type(plan) is not dict
-            or set(plan) != {"schema", "uid", "gid", "mounts", "aliases"}
+            or set(plan) != {"schema", "uid", "gid", "mounts"}
             or type(plan["schema"]) is not int or plan["schema"] != 1
             or any(type(plan[key]) is not int or not 0 <= plan[key] < 2**32 - 1
                    for key in ("uid", "gid"))
-            or type(plan["mounts"]) is not list or len(plan["mounts"]) + 1 != fd_count
-            or type(plan["aliases"]) is not list or len(plan["aliases"]) > 4):
+            or type(plan["mounts"]) is not list or len(plan["mounts"]) + 1 != fd_count):
         raise TemplateError("invalid_namespace")
     paths = set()
     previous_depth = 0
@@ -493,14 +492,6 @@ def _read_namespace(descriptor, required_seals, fd_count):
             raise TemplateError("invalid_namespace_mount")
         paths.add(mount["path"])
         previous_depth = mount["path"].count("/")
-    aliases = set()
-    for alias in plan["aliases"]:
-        if (type(alias) is not dict or set(alias) != {"path", "target"}
-                or alias["path"] not in ("/bin", "/sbin", "/lib", "/lib64")
-                or alias["path"] in paths or alias["path"] in aliases
-                or not _namespace_path(alias["target"])):
-            raise TemplateError("invalid_namespace_alias")
-        aliases.add(alias["path"])
     return plan
 
 
@@ -629,8 +620,6 @@ def _install_namespace(plan, descriptors):
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                     0o600, dir_fd=root)
                 os.close(placeholder)
-        for alias in plan["aliases"]:
-            os.symlink(alias["target"], alias["path"][1:], dir_fd=root)
         # descriptors[0] was opened before unshare and is not a valid
         # move_mount target afterwards. Reopen the same inode by its path.
         # Attach the scaffold before the grants: kernel 6.8 returns EINVAL

@@ -41,12 +41,7 @@ impl Fixture {
         fs::create_dir(root.join("workspace")).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         let policy = root.join("policy.toml");
-        let source = if cfg!(target_arch = "aarch64") {
-            PROFILE.replace(", \"/lib64\"", "")
-        } else {
-            PROFILE.into()
-        };
-        fs::write(&policy, source).unwrap();
+        fs::write(&policy, PROFILE).unwrap();
         Self { root, policy }
     }
 

@@ -86,6 +86,20 @@ pub struct DirectoryGrantReport {
     pub nested_mount_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilesystemAliasReport {
+    pub path: String,
+    pub target: String,
+    pub access: &'static str,
+    pub presentation: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OptionalReadOnlyReport {
+    pub active: Vec<String>,
+    pub skipped_missing: Vec<String>,
+}
+
 /// Parent compilation evidence, not proof that a child has installed it.
 /// Actual restrict/filter installation errors are reported before exec.
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +117,8 @@ pub struct KernelEnforcementReport {
     pub directory_grants_recursive: bool,
     pub direct_script_paths: &'static str,
     pub directory_grants: Vec<DirectoryGrantReport>,
+    pub filesystem_aliases: Vec<FilesystemAliasReport>,
+    pub filesystem_read_only_if_exists: OptionalReadOnlyReport,
     pub filesystem_deny: serde_json::Value,
     pub landlock_mode: LandlockMode,
     pub landlock_enabled: bool,
@@ -422,6 +438,31 @@ impl LaunchPlan {
             .collect();
         let namespace = self.namespace.as_ref().expect("compiled namespace");
         let masked = namespace.masked_denies().collect::<Vec<_>>();
+        let aliases = namespace
+            .filesystem_aliases()
+            .map(
+                |(path, target, writable, readonly_mount)| FilesystemAliasReport {
+                    path: path.display().to_string(),
+                    target: target.display().to_string(),
+                    access: if writable { "read_write" } else { "read_only" },
+                    presentation: if readonly_mount {
+                        "read_only_mount"
+                    } else {
+                        "symlink"
+                    },
+                },
+            )
+            .collect();
+        let display_paths = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect()
+        };
+        let optional_readonly = OptionalReadOnlyReport {
+            active: display_paths(self.snapshot.fs().active_readonly_if_exists()),
+            skipped_missing: display_paths(self.snapshot.fs().missing_readonly_if_exists()),
+        };
         let path_hex = |path: &Path| -> String {
             path.as_os_str()
                 .as_bytes()
@@ -445,6 +486,8 @@ impl LaunchPlan {
             directory_grants_recursive: true,
             direct_script_paths: "exact_file_on_private_scaffold",
             directory_grants,
+            filesystem_aliases: aliases,
+            filesystem_read_only_if_exists: optional_readonly,
             filesystem_deny: deny_report,
             landlock_mode: mode,
             landlock_enabled: enable_landlock,
@@ -466,7 +509,7 @@ impl LaunchPlan {
             syscall_rules: syscalls.report(),
         });
         self.effective = serde_json::json!({
-            "backend_revision": 6,
+            "backend_revision": 7,
             "architecture": std::env::consts::ARCH,
             "abi": "native",
             "identity": {
@@ -487,6 +530,13 @@ impl LaunchPlan {
             "filesystem_deny": {
                 "masked_paths_hex": masked.into_iter().map(path_hex).collect::<Vec<_>>(),
             },
+            "filesystem_aliases": namespace.filesystem_aliases()
+                .map(|(path, target, writable, readonly_mount)| serde_json::json!({
+                    "path_hex": path_hex(path),
+                    "target_hex": path_hex(target),
+                    "writable": writable,
+                    "readonly_mount": readonly_mount,
+                })).collect::<Vec<_>>(),
             "capabilities": {
                 "scope": subject.capabilities.scope,
                 "initial_set": &subject.capabilities.requested,
@@ -669,7 +719,7 @@ pub(super) fn test_policy_source(readonly: &[&str], writable: &[&str], cwd: &str
                 Some(format!("read_write = {writable:?}"))
             } else if line.starts_with("working_directory = ") {
                 Some(format!("working_directory = {cwd:?}"))
-            } else if line.starts_with("TMPDIR = ") {
+            } else if line.starts_with("TMPDIR = ") || line.starts_with("read_only_if_exists = ") {
                 None
             } else {
                 Some(line.to_owned())

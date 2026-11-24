@@ -41,7 +41,7 @@ Linux 后端在实际探测可用时构建附加规则，否则记录 `LandlockU
 
 ABI1 不请求 REFER，跨目录重命名/链接仍受该 ABI 的限制；ABI1/2 的截断保护由 namespace 只读挂载提供，不再为实际执行计划施加全局 truncate/ftruncate 禁令。文件规则只授予适用于文件的权限，不能把目录专属位传给内核。
 
-每个规范化路径从 `/` 开始逐级 `openat(O_PATH|O_NOFOLLOW)`，逐级固定目录 fd；末端也拒绝 symlink inode。缺失根、链接替换、无效规则或 syscall 错误都失败关闭，不静默略过。Landlock 规则随已打开对象生效；宿主并发 rename 不保证名字不变。
+挂载源路径从 `/` 开始逐级 `openat(O_PATH|O_NOFOLLOW)`，逐级固定目录 fd，末端也拒绝符号链接 inode。显式授权的链接以已经授权的真实目标为基础构建，Landlock 使用同一批已固定的源对象。准备后的源缺失、链接替换、无效规则或 syscall 错误都使任务启动失败。Landlock 规则随已打开对象生效，宿主并发 rename 仍可能改变对象的名字。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 
 有效策略中的精确 `/dev/null` 无论 readonly 或 writable，都在实际传给 `landlock_add_rule` 的同一个 `O_PATH|O_NOFOLLOW` 固定 FD 上执行 `fstat`，要求类型为字符设备且 major/minor 为 `1:3`。普通文件、其他设备、symlink 或检查失败均拒绝执行；不先按路径检查后重新打开目标。内置基线通过显式 writable 授权取得 `/dev/null` 读写能力，不授权整个 `/dev`，也不授予设备节点创建权限。该设备例外仍受有效策略的授权范围约束。
 

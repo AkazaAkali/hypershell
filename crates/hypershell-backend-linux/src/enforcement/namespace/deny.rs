@@ -32,19 +32,7 @@ struct Mountpoint {
 
 impl DenyMounts {
     pub(super) fn prepare(denies: &[DirectoryDeny], grants: &[Grant]) -> Result<Self, LaunchError> {
-        let mut paths = BTreeSet::new();
-        for deny in denies {
-            paths.insert(deny.resolved.as_path());
-            // Explicit system alias grants can present the host symlink's
-            // spelling as an actual mount path. Cover that spelling only when
-            // it was explicitly denied as well.
-            if deny.declared != deny.resolved
-                && visible_source(&deny.declared, grants)
-                    .is_some_and(|(_, source)| source == deny.resolved)
-            {
-                paths.insert(deny.declared.as_path());
-            }
-        }
+        let paths: BTreeSet<_> = denies.iter().map(|deny| deny.resolved.as_path()).collect();
 
         let mut masks: Vec<Mountpoint> = Vec::new();
         let mut anchors = BTreeMap::new();

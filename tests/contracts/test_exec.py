@@ -40,8 +40,6 @@ class ExecContracts(unittest.TestCase):
         self.managed.mkdir()
         profile = ROOT / ("tests/macos/private-views.toml" if MAC else "profiles/python-code.toml")
         self.source = profile.read_text()
-        if TARGET == "aarch64-unknown-linux-musl":
-            self.source = self.source.replace(', "/lib64"', "")
 
     def client(self):
         with patch.dict(os.environ, {"TMPDIR": str(self.managed)}):

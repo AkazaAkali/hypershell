@@ -26,7 +26,8 @@ pub use cgroup::{CgroupEvents, CgroupResourceLimits};
 pub use control::{LaunchControl, LaunchStopReason, DEFAULT_MAX_OUTPUT_BYTES};
 pub use launcher::Launcher;
 pub use plan::{
-    CgroupTarget, DirectoryGrantReport, KernelEnforcementReport, LandlockRuleSpec, LaunchPlan,
+    CgroupTarget, DirectoryGrantReport, FilesystemAliasReport, KernelEnforcementReport,
+    LandlockRuleSpec, LaunchPlan, OptionalReadOnlyReport,
 };
 pub use terminal::TerminalIo;
 

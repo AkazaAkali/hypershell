@@ -28,7 +28,8 @@ TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
 default = "deny"
-read_only = ["/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
+read_only_if_exists = ["/lib64"]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 follow_symlinks = "safe_only"

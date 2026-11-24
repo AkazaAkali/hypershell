@@ -72,6 +72,8 @@ pub struct Identity {
 pub struct Filesystem {
     pub default: String,
     pub read_only: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_only_if_exists: Vec<String>,
     pub read_write: Vec<String>,
     pub deny: Vec<String>,
     pub follow_symlinks: String,
@@ -1016,6 +1018,7 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Filesyst
         &[
             "default",
             "read_only",
+            "read_only_if_exists",
             "read_write",
             "deny",
             "follow_symlinks",
@@ -1030,6 +1033,11 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Filesyst
             t.choice(v, "default", &["deny"], "deny")
         },
         read_only: sorted_strings(t.strings(v, "read_only", valid_path_expression, path_error)),
+        read_only_if_exists: if t.has("read_only_if_exists") {
+            sorted_strings(t.strings(v, "read_only_if_exists", valid_path_expression, path_error))
+        } else {
+            Vec::new()
+        },
         read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && valid_path_expression(value), "expected a normalized absolute path or approved path variable other than the filesystem root")),
         deny: sorted_strings(t.strings(v, "deny", valid_path_expression, path_error)),
         follow_symlinks: t.choice(v, "follow_symlinks", &["safe_only"], "safe_only"),

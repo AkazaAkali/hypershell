@@ -1404,14 +1404,10 @@ mod tests {
             eprintln!("SKIP reason=ordinary-user kernel or cgroup support unavailable: {probe:?}");
             return None;
         }
-        let readonly: Vec<_> = if cfg!(target_arch = "x86_64") {
-            ["/usr/bin", "/usr/lib64", "/etc/ld.so.cache"]
-        } else {
-            ["/usr/bin", "/usr/lib", "/etc/ld.so.cache"]
-        }
-        .into_iter()
-        .filter(|path| std::path::Path::new(path).exists())
-        .collect();
+        let readonly: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect();
         let writable_path = writable.to_str().unwrap();
         let source =
             super::super::plan::test_policy_source(&readonly, &[writable_path], writable_path);

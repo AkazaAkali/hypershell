@@ -330,12 +330,7 @@ print('tracee-output')
     assert_eq!(document["version"].as_integer(), Some(1));
     assert_eq!(document["metadata"]["name"].as_str(), Some("learned-draft"));
     let baseline = include_str!("../../../profiles/python-code.toml");
-    let baseline = if cfg!(target_arch = "aarch64") {
-        baseline.replace(", \"/lib64\"", "")
-    } else {
-        baseline.to_owned()
-    };
-    let mut baseline_policy: toml::Value = toml::from_str(&baseline).unwrap();
+    let mut baseline_policy: toml::Value = toml::from_str(baseline).unwrap();
     baseline_policy["metadata"]["name"] = toml::Value::String("learned-draft".into());
     assert_eq!(
         document, baseline_policy,

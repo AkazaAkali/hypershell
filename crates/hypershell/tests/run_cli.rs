@@ -74,11 +74,6 @@ impl Fixture {
         let policy = root.join("run.toml");
         let nonexec = root.join("non-executable");
         let source = POLICY.replace("read_only = [", &format!("read_only = [{nonexec:?}, "));
-        let source = if cfg!(target_arch = "aarch64") {
-            source.replace(", \"/lib64\"", "")
-        } else {
-            source
-        };
         fs::write(&policy, source).unwrap();
         fs::write(&nonexec, b"not executable").unwrap();
         fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o600)).unwrap();

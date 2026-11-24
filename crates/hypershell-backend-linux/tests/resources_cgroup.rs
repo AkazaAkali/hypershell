@@ -7,7 +7,7 @@ use hypershell_backend_linux::{
 use hypershell_core::policy::{CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -148,19 +148,12 @@ fn prepare_plan(
 ) -> LaunchPlan {
     let workspace = fixture.0.join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let readonly: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"]
-        .into_iter()
-        .filter(|path| Path::new(path).exists())
-        .collect();
     let mut in_resources = false;
     let source = include_str!("../../../profiles/default.toml")
         .lines()
         .map(|line| {
             if line.starts_with('[') {
                 in_resources = line == "[resources]";
-            }
-            if line.starts_with("read_only = ") {
-                return format!("read_only = {readonly:?}");
             }
             if in_resources {
                 if let Some((field, _)) = line.split_once(" = ") {

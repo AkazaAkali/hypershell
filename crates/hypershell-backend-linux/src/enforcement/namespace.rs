@@ -20,7 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod alias;
 mod deny;
+use alias::{Alias, RequestedAlias};
 use deny::DenyMounts;
 
 const AT_EMPTY_PATH: u32 = 0x1000;
@@ -54,12 +56,6 @@ struct Grant {
 struct Scaffold {
     path: CString,
     directory: bool,
-}
-
-#[derive(Debug)]
-struct Alias {
-    path: CString,
-    target: CString,
 }
 
 #[derive(Debug)]
@@ -111,7 +107,7 @@ impl NamespacePlan {
 
     #[cfg(test)]
     pub(crate) fn prepare(filesystem: &PreparedFilesystem) -> Result<Self, LaunchError> {
-        Self::prepare_with_isolation(filesystem, false, 0, None)
+        Self::prepare_with_isolation(filesystem, 0, None)
     }
 
     pub(crate) fn prepare_task(
@@ -124,12 +120,11 @@ impl NamespacePlan {
                 "setting a hostname requires a private UTS namespace",
             ));
         }
-        Self::prepare_with_isolation(filesystem, true, isolation, hostname)
+        Self::prepare_with_isolation(filesystem, isolation, hostname)
     }
 
     fn prepare_with_isolation(
         filesystem: &PreparedFilesystem,
-        resolve_system_aliases: bool,
         isolation: libc::c_int,
         hostname: Option<String>,
     ) -> Result<Self, LaunchError> {
@@ -144,39 +139,37 @@ impl NamespacePlan {
             None
         };
         let mut grants = Vec::new();
+        let mut requested_aliases = Vec::new();
         for (paths, writable) in [
             (filesystem.readonly(), false),
             (filesystem.writable(), true),
         ] {
             for path in paths {
-                // Policy compilation already resolved aliases and applied
-                // deny rules. Pin that exact path without following replacement
-                // symlinks, so preparation cannot change the snapshot's grants.
                 validate_path(path)?;
-                let host_path = if resolve_system_aliases {
-                    system_alias_source(path)?
-                } else {
-                    path.to_path_buf()
+                let source = match filesystem.pin_scratch_grant(path)? {
+                    Some(fd) => fd,
+                    None => alias::open_declared(path)?,
                 };
+                let stat = stat_fd(source.as_raw_fd())?;
+                if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                    if matches!(path.to_str(), Some("/dev/null" | "/dev/tty")) {
+                        return Err(invalid(format!(
+                            "namespace standard device cannot be an alias: {}",
+                            path.display()
+                        )));
+                    }
+                    requested_aliases.push(RequestedAlias::resolve(path, &source, writable)?);
+                    continue;
+                }
                 if host_shm
                     .as_ref()
-                    .is_some_and(|shm| shm.starts_with(&host_path) || host_path.starts_with(shm))
+                    .is_some_and(|shm| shm.starts_with(path) || path.starts_with(shm))
                 {
                     return Err(invalid(format!(
                         "private IPC cannot expose host shared memory through {}",
                         path.display()
                     )));
                 }
-                let source = match filesystem.pin_scratch_grant(&host_path)? {
-                    Some(fd) => fd,
-                    None => super::landlock::open_path(&host_path).map_err(|error| {
-                        invalid(format!(
-                            "cannot pin namespace grant {}: {error}",
-                            path.display()
-                        ))
-                    })?,
-                };
-                let stat = stat_fd(source.as_raw_fd())?;
                 let directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
                 let device = match path.to_str() {
                     Some("/dev/null") => is_device(&stat, 1, 3),
@@ -201,7 +194,7 @@ impl NamespacePlan {
                 // The same blacklist applies to every submount, not only the root.
                 reject_pseudo(path, kind)?;
                 let nested_mount_count = if directory {
-                    let nested = nested_mounts(&host_path, &mountpoints);
+                    let nested = nested_mounts(path, &mountpoints);
                     for mount in &nested {
                         screen_mount(mount)?;
                     }
@@ -211,7 +204,7 @@ impl NamespacePlan {
                 };
                 grants.push(Grant {
                     path: path.to_path_buf(),
-                    host_path: CString::new(host_path.as_os_str().as_bytes()).map_err(|_| {
+                    host_path: CString::new(path.as_os_str().as_bytes()).map_err(|_| {
                         invalid(format!(
                             "namespace grant path contains an interior NUL: {}",
                             path.display()
@@ -236,18 +229,30 @@ impl NamespacePlan {
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.writable.cmp(&right.writable))
         });
-        if grants.len() > MAX_MOUNTS {
+        if grants.len() + requested_aliases.len() > MAX_MOUNTS {
             return Err(invalid("namespace grant count exceeds transport limit"));
         }
+        let mut aliases: Vec<Alias> = Vec::new();
+        for requested in requested_aliases {
+            if aliases.iter().any(|alias| {
+                requested.path.starts_with(&alias.path) || alias.path.starts_with(&requested.path)
+            }) {
+                return Err(invalid(format!(
+                    "filesystem alias {} conflicts with another alias",
+                    requested.path.display()
+                )));
+            }
+            aliases.push(requested.compile(&grants, filesystem.denied())?);
+        }
         let deny_mounts = DenyMounts::prepare(filesystem.denied(), &grants)?;
-        let mut plan = Self::from_grants(grants)?;
+        let mut plan = Self::from_grants(grants, aliases)?;
         plan.deny_mounts = deny_mounts;
         plan.isolation = isolation;
         plan.hostname = hostname;
         Ok(plan)
     }
 
-    fn from_grants(grants: Vec<Grant>) -> Result<Self, LaunchError> {
+    fn from_grants(grants: Vec<Grant>, aliases: Vec<Alias>) -> Result<Self, LaunchError> {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         if uid != unsafe { libc::geteuid() } || gid != unsafe { libc::getegid() } {
@@ -256,38 +261,22 @@ impl NamespacePlan {
             ));
         }
         let mut scaffold = std::collections::BTreeMap::<PathBuf, bool>::new();
-        for grant in &grants {
-            let mut path = grant.path.clone();
-            scaffold.insert(path.clone(), grant.directory);
+        let scaffold_paths = grants
+            .iter()
+            .map(|grant| (&grant.path, Some(grant.directory)))
+            .chain(
+                aliases
+                    .iter()
+                    .map(|alias| (&alias.path, alias.readonly_mount.then_some(alias.directory))),
+            );
+        for (path, directory) in scaffold_paths {
+            let mut path = path.clone();
+            if let Some(directory) = directory {
+                scaffold.insert(path.clone(), directory);
+            }
             while path.pop() && path != Path::new("/") {
                 scaffold.insert(path.clone(), true);
             }
-        }
-        let mut aliases = Vec::new();
-        for name in ["/bin", "/sbin", "/lib", "/lib64"] {
-            let path = Path::new(name);
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() => {}
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-            let target = fs::canonicalize(path)?;
-            if !grants
-                .iter()
-                .any(|grant| target.starts_with(&grant.path) || grant.path.starts_with(&target))
-            {
-                continue;
-            }
-            if scaffold.contains_key(path) {
-                // An explicit same-path grant takes precedence over the optional
-                // compatibility link. Do not widen it to the whole alias target.
-                continue;
-            }
-            aliases.push(Alias {
-                path: relative(path)?,
-                target: cstring(target.as_os_str().as_bytes())?,
-            });
         }
         let scaffold = scaffold
             .into_iter()
@@ -335,11 +324,30 @@ impl NamespacePlan {
     }
 
     pub(super) fn grants(&self) -> impl Iterator<Item = (&Path, bool, RawFd)> {
-        self.grants.iter().map(|grant| {
+        self.grants
+            .iter()
+            .map(|grant| {
+                (
+                    grant.path.as_path(),
+                    grant.writable,
+                    grant.source.as_raw_fd(),
+                )
+            })
+            .chain(
+                self.aliases
+                    .iter()
+                    .filter(|alias| alias.readonly_mount)
+                    .map(|alias| (alias.path.as_path(), false, alias.source.as_raw_fd())),
+            )
+    }
+
+    pub(super) fn filesystem_aliases(&self) -> impl Iterator<Item = (&Path, &Path, bool, bool)> {
+        self.aliases.iter().map(|alias| {
             (
-                grant.path.as_path(),
-                grant.writable,
-                grant.source.as_raw_fd(),
+                alias.path.as_path(),
+                alias.target.as_path(),
+                alias.writable,
+                alias.readonly_mount,
             )
         })
     }
@@ -410,14 +418,13 @@ impl NamespacePlan {
     }
 
     pub(super) fn authorizes_directory(&self, resolved: &[u8]) -> bool {
-        self.grants.iter().any(|grant| {
-            let path = grant.path.as_os_str().as_bytes();
-            grant.directory
-                && (resolved == path
-                    || resolved
-                        .strip_prefix(path)
-                        .is_some_and(|tail| tail.first() == Some(&b'/')))
-        })
+        let path = Path::new(std::ffi::OsStr::from_bytes(resolved));
+        self.grants
+            .iter()
+            .any(|grant| grant.directory && path.starts_with(&grant.path))
+            || self.aliases.iter().any(|alias| {
+                alias.readonly_mount && alias.directory && path.starts_with(&alias.path)
+            })
     }
 
     /// A file mounted directly on the private scaffold keeps its original
@@ -425,12 +432,20 @@ impl NamespacePlan {
     /// exposes live directory entries, including the target of nested mounts.
     pub(super) fn pins_script_path(&self, script: &CStr) -> bool {
         let script = Path::new(std::ffi::OsStr::from_bytes(script.to_bytes()));
-        self.grants.iter().any(|grant| {
-            !grant.directory && !grant.device && script.as_os_str() == grant.path.as_os_str()
-        }) && !self
-            .grants
-            .iter()
-            .any(|grant| grant.directory && script.starts_with(&grant.path))
+        let exact_mount = |script: &Path| {
+            self.grants.iter().any(|grant| {
+                !grant.directory && !grant.device && script.as_os_str() == grant.path.as_os_str()
+            }) && !self
+                .grants
+                .iter()
+                .any(|grant| grant.directory && script.starts_with(&grant.path))
+        };
+        exact_mount(script)
+            || self.aliases.iter().any(|alias| {
+                !alias.directory
+                    && alias.path == script
+                    && (alias.readonly_mount || exact_mount(&alias.target))
+            })
     }
 
     unsafe fn verify_mount_topology(&self) -> Result<(), i32> {
@@ -636,10 +651,7 @@ impl NamespacePlan {
                 }
             }
             for alias in &self.aliases {
-                cvt(
-                    libc::symlinkat(alias.target.as_ptr(), root, alias.path.as_ptr())
-                        as libc::c_long,
-                )?;
+                alias.create_link(root)?;
             }
             // The directory fd pinned before unshare still refers to the old
             // mount namespace, and move_mount onto it returns EINVAL. Reopen
@@ -709,6 +721,9 @@ impl NamespacePlan {
                 libc::close(tree);
             }
             self.deny_mounts.install(root)?;
+            for alias in &self.aliases {
+                alias.install(root)?;
+            }
             // Seal only the scaffold mount. Dot/dot pivot needs no temporary
             // directory and cannot collide with a policy grant such as /old.
             // Explicit writable mounts keep the attributes set above.
@@ -738,38 +753,14 @@ impl NamespacePlan {
             for grant in &self.grants {
                 libc::close(grant.source.as_raw_fd());
             }
+            for alias in &self.aliases {
+                libc::close(alias.source.as_raw_fd());
+            }
             libc::close(self.staging.directory.as_raw_fd());
             libc::close(self.staging.parent.as_raw_fd());
             Ok(())
         }
     }
-}
-
-/// Resolve only standard system alias directory components. The daemon pins
-/// the resulting absolute host source and mounts it at the original policy path.
-/// Pinned grants reached through any other symlink remain unsupported.
-fn system_alias_source(path: &Path) -> Result<PathBuf, LaunchError> {
-    for (name, approved) in [
-        ("/bin", "/usr/bin"),
-        ("/sbin", "/usr/sbin"),
-        ("/lib", "/usr/lib"),
-        ("/lib64", "/usr/lib64"),
-    ] {
-        if let Ok(suffix) = path.strip_prefix(name) {
-            if fs::symlink_metadata(name).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                let target = fs::canonicalize(name)?;
-                if target == Path::new(approved) {
-                    return Ok(if suffix.as_os_str().is_empty() {
-                        target
-                    } else {
-                        target.join(suffix)
-                    });
-                }
-                return Err(invalid(format!("unrecognized system alias {name}")));
-            }
-        }
-    }
-    Ok(path.to_path_buf())
 }
 
 unsafe fn set_attributes(fd: RawFd, attributes: u64, flags: u32) -> Result<(), i32> {
@@ -1190,16 +1181,19 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
     if !is_device(&stat_fd(source.as_raw_fd())?, 1, 3) {
         return Ok(Err(libc::ENODEV));
     }
-    let plan = NamespacePlan::from_grants(vec![Grant {
-        path: PathBuf::from("/dev/null"),
-        host_path: CString::new("/dev/null").unwrap(),
-        relative: CString::new("dev/null").unwrap(),
-        source,
-        writable: false,
-        directory: false,
-        device: true,
-        nested_mount_count: 0,
-    }])
+    let plan = NamespacePlan::from_grants(
+        vec![Grant {
+            path: PathBuf::from("/dev/null"),
+            host_path: CString::new("/dev/null").unwrap(),
+            relative: CString::new("dev/null").unwrap(),
+            source,
+            writable: false,
+            directory: false,
+            device: true,
+            nested_mount_count: 0,
+        }],
+        Vec::new(),
+    )
     .map_err(io::Error::other)?;
     probe_attempt(|| unsafe { plan.install().and_then(|()| plan.install_capabilities()) })
 }
@@ -1513,12 +1507,9 @@ mod tests {
         ));
         fs::create_dir_all(root.join("workspace")).unwrap();
         fs::create_dir_all(root.join("home")).unwrap();
-        let mut source = include_str!("../../../../profiles/python-code.toml").to_owned();
-        if cfg!(target_arch = "aarch64") {
-            source = source.replace(", \"/lib64\"", "");
-        }
+        let source = include_str!("../../../../profiles/python-code.toml");
         let mut compiler = PolicyCompiler::new(None);
-        compiler.register_builtin("python-code", &source).unwrap();
+        compiler.register_builtin("python-code", source).unwrap();
         let snapshot = compiler
             .compile(
                 "python-code",

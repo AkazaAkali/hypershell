@@ -109,7 +109,7 @@ def _job(template, payload, *, stdin=b"", sealed=True, grants=(), landlock=False
     encoded = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     mounts = _mounts(grants)
     plan = {"schema": 1, "uid": os.getuid(), "gid": os.getgid(),
-            "mounts": mounts, "aliases": []}
+            "mounts": mounts}
     # The installer mounts the synthetic root here, inside its own namespace.
     staging = tempfile.mkdtemp(prefix="hypershell-zygote-staging-")
     descriptors = []
