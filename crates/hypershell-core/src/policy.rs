@@ -11,7 +11,10 @@ pub(crate) use compiler::random_id;
 mod digest;
 pub use hypershell_policy::{syscalls, v1};
 
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_PROFILE: &str = "python-code";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PROFILE: &str = "macos-tool-execution";
 /// Validate a profile registry name using the exact rules the compiler applies
 /// (non-empty, at most 128 bytes, ASCII alphanumeric / '-' / '_'). CLI tooling
 /// such as `profile init` shares this so it cannot create a name that later

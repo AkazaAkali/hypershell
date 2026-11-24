@@ -139,7 +139,9 @@ pub fn policy_report(
     {
         dispositions.insert("network".into(), json!("deferred"));
     }
-    dispositions.insert("resources.disk_max".into(), json!("deferred"));
+    if document.resources.platform_limits {
+        dispositions.insert("resources.disk_max".into(), json!("deferred"));
+    }
     if document
         .backend
         .as_ref()
@@ -205,7 +207,7 @@ fn explain_preparation(
 
     // Compile and discard a normal noninteractive job plan without launching
     // it. Some backends validate its executable as part of preparation.
-    let argv = ["/usr/bin/true"];
+    let argv = [declaration.document().preparation_entry()];
     report["preparation_argv"] = json!(argv);
     let prepared = runtime.prepare(&JobSpec::new(Arc::new(snapshot), argv));
     let prepared = match prepared {

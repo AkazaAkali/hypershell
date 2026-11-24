@@ -60,7 +60,7 @@ impl Backend for MacosBackend {
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
         let verification = self.verify();
         Ok(BackendProbe {
-            controls: controls(),
+            controls: controls(true),
             blockers: verification
                 .as_ref()
                 .err()
@@ -69,7 +69,7 @@ impl Backend for MacosBackend {
                 .collect(),
             details: json!({
                 "seatbelt": verification.is_ok(),
-                "network_modes": ["offline"],
+                "network_modes": ["offline", "localhost_tcp"],
                 "default_network_mode": "host",
                 "filesystem": "path_access",
                 "cleanup_scope": CLEANUP_SCOPE,
@@ -93,7 +93,7 @@ impl Backend for MacosBackend {
     }
 }
 
-fn controls() -> BTreeMap<String, ControlSupport> {
+fn controls(native_rules: bool) -> BTreeMap<String, ControlSupport> {
     use ControlSupport::*;
     [
         ("identity", Native),
@@ -102,6 +102,10 @@ fn controls() -> BTreeMap<String, ControlSupport> {
         ("isolation", Partial),
         ("capabilities.linux", NotApplicable),
         ("syscalls", Unsupported),
+        (
+            hypershell_core::policy::v1::seatbelt::CONTROL,
+            if native_rules { Native } else { NotApplicable },
+        ),
     ]
     .into_iter()
     .map(|(control, support)| (control.to_owned(), support))

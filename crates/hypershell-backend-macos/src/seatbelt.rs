@@ -1,4 +1,8 @@
 use crate::{controls, launcher::Launcher, BACKEND, CLEANUP_SCOPE};
+use hypershell_core::policy::v1::{
+    seatbelt::{Scope, SeatbeltPolicy},
+    PolicyDocumentV1,
+};
 use hypershell_core::{
     backend::{PreparationReport, PreparedTask, TaskControl, TaskOutcome},
     execution::{ExecutionError, JobSpec},
@@ -49,6 +53,9 @@ pub(super) struct LaunchSpec {
     pub env: BTreeMap<OsString, OsString>,
     pub stdin: Option<Vec<u8>>,
     pub umask: u32,
+    pub wall_time: std::time::Duration,
+    pub stdout_max: usize,
+    pub stderr_max: usize,
 }
 
 #[derive(Debug)]
@@ -60,6 +67,7 @@ pub(super) struct LaunchPlan {
     pub scratch: PathBuf,
     lease: Option<crate::scratch::Scratch>,
     pub active: bool,
+    pub descendants_possible: bool,
     report: PreparationReport,
     effective_policy: Value,
 }
@@ -71,6 +79,9 @@ impl LaunchPlan {
         // The v1 isolation fields are explicit requirements, including when
         // the domain is absent from runtime.required_controls.
         let isolation = &document.isolation;
+        let native = native_policy(document);
+        let descendants_possible = document.execution.allow_child_processes.unwrap_or(true);
+        validate_operations(document, native)?;
         if isolation.process_view == "private"
             || isolation.ipc_scope == "private"
             || isolation.hostname_scope == "private"
@@ -79,17 +90,25 @@ impl LaunchPlan {
                 "Seatbelt cannot provide v1 private process, IPC or hostname views".into(),
             ));
         }
-        let offline = match &document.network {
-            None => false,
-            Some(network) if network.is_offline() => true,
-            Some(_) => {
+        let local_network = native.and_then(|policy| policy.network.as_ref());
+        let network_mode = match (&document.network, local_network) {
+            (None, None) => "host",
+            (None, Some(_)) => "localhost_tcp",
+            (Some(_), Some(_)) => {
                 return Err(ExecutionError::Unsupported(
-                    "Seatbelt supports only an offline network policy".into(),
+                    "[network] conflicts with [backend.macos.seatbelt.network]".into(),
+                ));
+            }
+            (Some(network), None) if network.is_offline() => "offline",
+            (Some(_), None) => {
+                return Err(ExecutionError::Unsupported(
+                    "Seatbelt supports only an offline public network policy".into(),
                 ));
             }
         };
-        let network_mode = if offline { "offline" } else { "host" };
-        if job.python.is_some() || job.pool.is_some() {
+        let host_network = network_mode == "host";
+        if document.execution.process_model != "fresh" || job.python.is_some() || job.pool.is_some()
+        {
             return Err(ExecutionError::Unsupported(
                 "Seatbelt supports captured fresh-process jobs only".into(),
             ));
@@ -159,6 +178,7 @@ impl LaunchPlan {
             .collect();
         deny.sort();
         deny.dedup();
+        let resources = &document.resources;
         let mut plan = Self {
             launcher,
             spec: LaunchSpec {
@@ -167,16 +187,20 @@ impl LaunchPlan {
                 env: BTreeMap::new(),
                 stdin: job.stdin.clone(),
                 umask: task.umask,
+                wall_time: std::time::Duration::from_millis(resources.wall_time),
+                stdout_max: usize::try_from(resources.stdout_max).unwrap_or(usize::MAX),
+                stderr_max: usize::try_from(resources.stderr_max).unwrap_or(usize::MAX),
             },
             executable: PathBuf::new(),
             profile: String::new(),
             scratch,
             lease: None,
             active: false,
+            descendants_possible,
             report: PreparationReport {
                 backend: BACKEND,
                 cleanup_scope: CLEANUP_SCOPE,
-                controls: controls(),
+                controls: controls(native.is_some()),
                 details: json!({
                     "rules": "seatbelt",
                     "rule_revision": "seatbelt-v1",
@@ -185,7 +209,11 @@ impl LaunchPlan {
                     "filesystem": "path_access",
                     "host_process_visibility": "restricted",
                     "kill_scope": "process_group",
-                    "descendant_cleanup": "unconfirmed",
+                    "descendant_cleanup": if descendants_possible {
+                        "unconfirmed"
+                    } else {
+                        "not_applicable_no_fork"
+                    },
                 }),
             },
             effective_policy: Value::Null,
@@ -228,7 +256,59 @@ impl LaunchPlan {
         }
         let executable = resolve(&job.argv, &cwd, &env, is_allowed)?;
         let helper = fs::canonicalize(std::env::current_exe()?)?;
-        plan.profile = generate_profile(&readonly, &writable, &deny, &helper, offline)?;
+        plan.profile = generate_profile(
+            &readonly,
+            &writable,
+            &deny,
+            &helper,
+            &executable,
+            document,
+            !host_network,
+        )?;
+        if let Some(ipc) = &document.operations.ipc {
+            for (paths, operation, endpoint) in [
+                (&ipc.unix_connect_paths, "network-outbound", "remote"),
+                (&ipc.unix_bind_paths, "network-bind", "local"),
+            ] {
+                let Some(paths) = paths else { continue };
+                if host_network {
+                    plan.profile += &format!("(deny {operation} ({endpoint} unix-socket))\n");
+                }
+                for path in paths {
+                    let path = match path.strip_prefix("${SANDBOX_TMP}/") {
+                        Some(relative) if !Path::new(relative).is_absolute() => {
+                            plan.scratch.join(relative)
+                        }
+                        _ => PathBuf::from(path),
+                    };
+                    if !path.is_absolute()
+                        || path.components().any(|part| part == Component::ParentDir)
+                        || path.as_os_str().as_bytes().iter().any(u8::is_ascii_control)
+                    {
+                        return Err(invalid(
+                            "Unix socket grants require normalized absolute paths",
+                        ));
+                    }
+                    let leaf = path
+                        .file_name()
+                        .ok_or_else(|| invalid("missing Unix socket name"))?;
+                    let parent = fs::canonicalize(path.parent().unwrap())?;
+                    let path = parent.join(leaf);
+                    if operation == "network-bind"
+                        && (!writable.iter().any(|root| path.starts_with(root))
+                            || deny.iter().any(|root| path.starts_with(root)))
+                    {
+                        return Err(invalid(
+                            "ipc.unix_bind_paths requires writable scratch paths",
+                        ));
+                    }
+                    let escaped = quoted_path(&path, "non-UTF8 Unix socket path")?;
+                    plan.profile += &format!(
+                        "(allow {operation} ({endpoint} unix-socket (literal {escaped})))\n"
+                    );
+                }
+            }
+        }
         plan.spec.cwd = cwd;
         plan.spec.env = env;
         plan.executable = executable;
@@ -265,6 +345,12 @@ impl LaunchPlan {
             "clear_environment": identity.clear_environment,
             "inherit_environment": identity.inherit_environment,
             "environment": policy_env,
+        });
+        plan.effective_policy["seatbelt"] = json!({
+            "rules": plan.profile.replace(plan.scratch.to_str().ok_or_else(|| invalid("non-UTF8 scratch path"))?, "${SANDBOX_TMP}"),
+            "wall_time_ms": resources.wall_time,
+            "stdout_max": resources.stdout_max,
+            "stderr_max": resources.stderr_max,
         });
         Ok(plan)
     }
@@ -416,54 +502,222 @@ fn supplemental_groups() -> io::Result<Vec<String>> {
     Ok(groups.into_iter().map(|gid| gid.to_string()).collect())
 }
 
+fn native_policy(document: &PolicyDocumentV1) -> Option<&SeatbeltPolicy> {
+    document
+        .backend
+        .as_ref()?
+        .macos
+        .as_ref()
+        .map(|macos| &macos.seatbelt)
+}
+
+fn validate_operations(
+    document: &PolicyDocumentV1,
+    native: Option<&SeatbeltPolicy>,
+) -> Result<(), ExecutionError> {
+    let default = SeatbeltPolicy::default();
+    let policy = native.unwrap_or(&default);
+    for (field, values) in [
+        ("mach.register_local", &policy.mach.register_local),
+        (
+            "iokit.open_service_classes",
+            &policy.iokit.open_service_classes,
+        ),
+        (
+            "desktop.preference_read_domains",
+            &policy.desktop.preference_read_domains,
+        ),
+        (
+            "desktop.preference_write_domains",
+            &policy.desktop.preference_write_domains,
+        ),
+        (
+            "desktop.darwin_notification_post",
+            &policy.desktop.darwin_notification_post,
+        ),
+        (
+            "desktop.apple_event_destinations",
+            &policy.desktop.apple_event_destinations,
+        ),
+    ] {
+        if !values.is_empty() {
+            return Err(ExecutionError::Unsupported(format!(
+                "Seatbelt cannot enforce backend.macos.seatbelt.{field} grants"
+            )));
+        }
+    }
+    for path in [
+        &document.execution.exec_paths,
+        &policy.filesystem.metadata_only,
+        &policy.filesystem.executable_map_roots,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    {
+        let path = Path::new(path);
+        if !path.is_absolute()
+            || path == Path::new("/")
+            || path.components().any(|part| part == Component::ParentDir)
+        {
+            return Err(invalid(
+                "Seatbelt grants require normalized absolute paths narrower than /",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn generate_profile(
     readonly: &[PathBuf],
     writable: &[PathBuf],
     deny: &[PathBuf],
     executable: &Path,
+    entry: &Path,
+    document: &PolicyDocumentV1,
     offline: bool,
 ) -> Result<String, ExecutionError> {
-    // process-info operations need an explicit denial: deny-default plus a
-    // same-sandbox allow alone does not exclude host processes on macOS.
-    let mut profile = String::from("(version 1)\n(deny default)\n(deny process-info*)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
+    let native = native_policy(document);
+    let default_files = Default::default();
+    let files = native.map_or(&default_files, |policy| &policy.filesystem);
+    let process = native.and_then(|policy| policy.process.as_ref());
+    let sysctl = document
+        .operations
+        .system
+        .as_ref()
+        .and_then(|system| system.sysctl_read.as_deref());
+    let mut profile = String::from("(version 1)\n(deny default)\n(deny process-info*)\n");
     if !offline {
         profile += "(allow network*)\n";
     }
-    // In particular, do not grant kern.procargs[2]: those sysctls can
-    // expose another same-UID process's arguments and environment.
-    for name in [
-        "hw.activecpu",
-        "hw.availcpu",
-        "hw.ncpu",
-        "hw.logicalcpu",
-        "hw.logicalcpu_max",
-        "hw.physicalcpu",
-        "hw.physicalcpu_max",
-        "hw.memsize",
-        "hw.pagesize",
-        "hw.pagesize_compat",
-        "hw.cachelinesize",
-        "hw.cputype",
-        "hw.cpusubtype",
-        "hw.cpufamily",
-        "hw.machine",
-        "hw.model",
-        "hw.optional.arm64",
-        "kern.ostype",
-        "kern.osrelease",
-        "kern.osversion",
-        // Darwin uname(3) also reads the hostname and kernel version.
-        // Python ctypes calls os.uname() while importing on macOS.
-        "kern.hostname",
-        "kern.version",
-        "kern.osproductversion",
-        "kern.argmax",
+    if let Some(network) = native.and_then(|policy| policy.network.as_ref()) {
+        for port in &network.localhost_tcp_connect_ports {
+            profile += &format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
+        }
+    }
+    profile += if document.execution.allow_child_processes.unwrap_or(true) {
+        "(allow process-fork)\n"
+    } else {
+        "(deny process-fork)\n"
+    };
+    if process.and_then(|p| p.signal_scope) == Some(Scope::Deny) {
+        profile += "(deny signal)\n";
+    } else {
+        profile += "(allow signal (target same-sandbox))\n";
+    }
+    if process.and_then(|p| p.info_scope) != Some(Scope::Deny) {
+        profile += "(allow process-info* (target same-sandbox))\n";
+    }
+    if let Some(paths) = &document.execution.exec_paths {
+        profile += "(deny process-exec)\n";
+        let mut entry_allowed = false;
+        for path in paths {
+            let path = fs::canonicalize(path)?;
+            if !path.is_file() {
+                return Err(invalid("exec_paths requires exact files"));
+            }
+            entry_allowed |= path == entry;
+            rule(&mut profile, "process-exec", &path, false)?;
+        }
+        if !entry_allowed {
+            return Err(invalid("entry executable is outside exec_paths"));
+        }
+    } else {
+        profile += "(allow process-exec)\n";
+    }
+    if files.executable_map_roots.is_some() {
+        profile += "(deny file-map-executable)\n";
+    }
+    for (paths, operation, subtree) in [
+        (&files.executable_map_roots, "file-map-executable", true),
+        (&files.metadata_only, "file-read-metadata", false),
     ] {
-        profile += &format!("(allow sysctl-read (sysctl-name {name:?}))\n");
+        for path in paths.iter().flatten() {
+            rule(&mut profile, operation, Path::new(path), subtree)?;
+        }
+    }
+    for (names, operation, filter) in [
+        (sysctl.unwrap_or_default(), "sysctl-read", "sysctl-name"),
+        (
+            native
+                .map(|policy| policy.mach.lookup_global.as_slice())
+                .unwrap_or_default(),
+            "mach-lookup",
+            "global-name",
+        ),
+        (
+            native
+                .map(|policy| policy.iokit.open_user_client_classes.as_slice())
+                .unwrap_or_default(),
+            "iokit-open-user-client",
+            "iokit-user-client-class",
+        ),
+    ] {
+        for name in names {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(invalid("invalid Seatbelt service, class or sysctl name"));
+            }
+            profile += &format!("(allow {operation} ({filter} {name:?}))\n");
+        }
+    }
+    if let Some(ipc) = &document.operations.ipc {
+        for (names, operation) in [
+            (&ipc.shm_read, "ipc-posix-shm-read-data"),
+            (&ipc.shm_write, "ipc-posix-shm*"),
+            (&ipc.semaphore_names, "ipc-posix-sem*"),
+        ] {
+            for name in names.iter().flatten() {
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Err(invalid("invalid Seatbelt POSIX IPC name"));
+                }
+                let escaped = serde_json::to_string(name).unwrap();
+                profile += &format!("(allow {operation} (ipc-posix-name {escaped}))\n");
+            }
+        }
+    }
+    if sysctl.is_none() {
+        // In particular, do not grant kern.procargs[2]: those sysctls can
+        // expose another same-UID process's arguments and environment.
+        for name in [
+            "hw.activecpu",
+            "hw.availcpu",
+            "hw.ncpu",
+            "hw.logicalcpu",
+            "hw.logicalcpu_max",
+            "hw.physicalcpu",
+            "hw.physicalcpu_max",
+            "hw.memsize",
+            "hw.pagesize",
+            "hw.pagesize_compat",
+            "hw.cachelinesize",
+            "hw.cputype",
+            "hw.cpusubtype",
+            "hw.cpufamily",
+            "hw.machine",
+            "hw.model",
+            "hw.optional.arm64",
+            "kern.ostype",
+            "kern.osrelease",
+            "kern.osversion",
+            // Darwin uname(3) also reads the hostname and kernel version.
+            // Python ctypes calls os.uname() while importing on macOS.
+            "kern.hostname",
+            "kern.version",
+            "kern.osproductversion",
+            "kern.argmax",
+        ] {
+            profile += &format!("(allow sysctl-read (sysctl-name {name:?}))\n");
+        }
     }
     profile += "(allow file-read* (literal \"/\") (literal \"/dev/fd\"))\n";
-    for service in ["com.apple.cfprefsd.daemon", "com.apple.system.logger"] {
-        profile += &format!("(allow mach-lookup (global-name {service:?}))\n");
+    if native.is_none() {
+        for service in ["com.apple.cfprefsd.daemon", "com.apple.system.logger"] {
+            profile += &format!("(allow mach-lookup (global-name {service:?}))\n");
+        }
     }
     for p in readonly.iter().chain(writable) {
         rule(&mut profile, "file-read*", p, true)?;
@@ -475,20 +729,19 @@ fn generate_profile(
     for p in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
         let path = Path::new(p);
         if !deny.iter().any(|deny| path.starts_with(deny)) {
-            rule(&mut profile, "file-read* file-write*", path, false)?;
+            rule(&mut profile, "file-read*", path, false)?;
+            rule(&mut profile, "file-write*", path, false)?;
         }
     }
     profile += "(allow file-read-metadata (literal \"/\") (literal \"/private\") (literal \"/tmp\") (literal \"/var\") (literal \"/etc\") (literal \"/private/var\") (literal \"/private/tmp\"))\n";
     // Seatbelt's explicit denials also cover implicit device, helper and
     // ancestor-metadata grants. Never let backend plumbing override deny.
     for path in deny {
-        let text = path
-            .to_str()
-            .ok_or_else(|| ExecutionError::Rejected("non-UTF8 Seatbelt deny".into()))?;
-        profile += &format!(
-            "(deny file-read* file-write* (subpath {}))\n",
-            serde_json::to_string(text).unwrap()
-        );
+        let escaped = quoted_path(path, "non-UTF8 Seatbelt deny")?;
+        profile += &format!("(deny file-read* file-write* (subpath {escaped}))\n");
+        if document.execution.exec_paths.is_some() || files.executable_map_roots.is_some() {
+            profile += &format!("(deny process-exec file-map-executable (subpath {escaped}))\n");
+        }
     }
     let mut seen = std::collections::HashSet::new();
     Ok(profile
@@ -506,11 +759,7 @@ fn rule(
     subtree: bool,
 ) -> Result<(), ExecutionError> {
     let canonical = fs::canonicalize(path)?;
-    let text = canonical
-        .to_str()
-        .ok_or_else(|| ExecutionError::Rejected("non-UTF8 Seatbelt path".into()))?;
-    let escaped =
-        serde_json::to_string(text).map_err(|e| ExecutionError::Rejected(e.to_string()))?;
+    let escaped = quoted_path(&canonical, "non-UTF8 Seatbelt path")?;
     profile.push_str(&format!(
         "(allow {access} ({} {escaped}))\n",
         if subtree && canonical.is_dir() {
@@ -520,18 +769,17 @@ fn rule(
         }
     ));
     for node in canonical.ancestors().skip(1).chain(path.ancestors()) {
-        let name = node
-            .to_str()
-            .ok_or_else(|| ExecutionError::Rejected("non-UTF8 Seatbelt ancestor".into()))?;
-        if name.is_empty() {
-            continue;
+        if !node.as_os_str().is_empty() {
+            let escaped = quoted_path(node, "non-UTF8 Seatbelt ancestor")?;
+            profile.push_str(&format!("(allow file-read-metadata (literal {escaped}))\n"));
         }
-        profile.push_str(&format!(
-            "(allow file-read-metadata (literal {}))\n",
-            serde_json::to_string(name).unwrap()
-        ));
     }
     Ok(())
+}
+
+fn quoted_path(path: &Path, error: &str) -> Result<String, ExecutionError> {
+    let path = path.to_str().ok_or_else(|| invalid(error))?;
+    Ok(serde_json::to_string(path).unwrap())
 }
 
 #[cfg(test)]
@@ -543,10 +791,44 @@ mod tests {
             &[],
             &denies.iter().map(PathBuf::from).collect::<Vec<_>>(),
             &std::env::current_exe().unwrap(),
+            Path::new("/usr/bin/true"),
+            &PolicyDocumentV1::parse(include_str!("../../../tests/macos/private-views.toml"))
+                .unwrap(),
             offline,
         )
         .unwrap()
     }
+    #[test]
+    fn named_posix_ipc_grants_compile() {
+        let source = concat!(
+            include_str!("../../../tests/macos/private-views.toml"),
+            "\n[ipc]\n",
+            "shm_read = [\"/hs-read\"]\n",
+            "shm_write = [\"/hs-write\"]\n",
+            "semaphore_names = [\"/hs-sem\"]\n",
+        );
+        let document = PolicyDocumentV1::parse(source).unwrap();
+        validate_operations(&document, native_policy(&document)).unwrap();
+        let profile = generate_profile(
+            &[PathBuf::from("/System"), PathBuf::from("/usr")],
+            &[],
+            &[],
+            &std::env::current_exe().unwrap(),
+            Path::new("/usr/bin/true"),
+            &document,
+            true,
+        )
+        .unwrap();
+        for rule in [
+            r#"(allow ipc-posix-shm-read-data (ipc-posix-name "/hs-read"))"#,
+            r#"(allow ipc-posix-shm* (ipc-posix-name "/hs-write"))"#,
+            r#"(allow ipc-posix-sem* (ipc-posix-name "/hs-sem"))"#,
+        ] {
+            assert!(profile.lines().any(|line| line == rule));
+        }
+        compile_profile(&profile);
+    }
+
     fn compile_profile(profile: &str) {
         #[link(name = "sandbox")]
         unsafe extern "C" {

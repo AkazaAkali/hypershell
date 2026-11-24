@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from .client import Client, MAX_WAIT_MS
+from ._platform import DEFAULT_PROFILE
 from .errors import CleanupError, HypershellError, ProtocolError
 from .result import MAX_OUTPUT_BYTES, STATES, U64_MAX, Result, digest, integer, policy_reference
 
@@ -132,7 +133,7 @@ def _job_fields(*, cwd=None, env=None, timeout=None, max_output_bytes=None,
 class Sandbox:
     """Run commands under one explicitly selected trusted policy."""
 
-    def __init__(self, *, profile="python-code", workspace=None, agent_state=None):
+    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_state=None):
         self._profile = _text(profile, "profile registry name")
         if not self._profile:
             raise ValueError("profile registry name must be nonempty")

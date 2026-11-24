@@ -1,4 +1,4 @@
-# P0 validates this declaration. macOS execution is deferred.
+# Negative test fixture: Seatbelt must reject the required private views.
 
 version = 1
 
@@ -46,12 +46,6 @@ action = "errno"
 notify = []
 
 [resources]
-cpu_max = "100%"
-memory_max = "512MiB"
-swap_max = "0B"
-pids_max = 32
-open_files_max = 256
-disk_max = "2GiB"
 wall_time = "5m"
 stdout_max = "1MiB"
 stderr_max = "1MiB"

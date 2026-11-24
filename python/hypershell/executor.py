@@ -7,6 +7,7 @@ import math
 import os
 import threading
 
+from ._platform import DEFAULT_PROFILE
 from .errors import HypershellError
 from .sandbox import Sandbox, _job_fields, _text
 
@@ -65,7 +66,7 @@ def _payload(*, code=None, path=None, fn=None, args=None):
 class Executor:
     """Run Python inputs in independently prepared one-use workers."""
 
-    def __init__(self, *, profile="python-code", workspace=None, agent_state=None, workers=2):
+    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_state=None, workers=2):
         if type(workers) is not int:
             raise TypeError("workers must be an integer")
         if not 1 <= workers <= 32:

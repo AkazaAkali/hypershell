@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ RUNTIME = Path(os.environ.get(
     "HYPERSHELL_TEST_RUNTIME",
     ROOT / "target/aarch64-apple-darwin/release/hypershell",
 )).resolve()
-PROFILE = ROOT / "profiles/macos/python-code.toml"
+PROFILE = ROOT / "tests/macos/private-views.toml"
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires native macOS Seatbelt")
@@ -47,6 +48,49 @@ class SeatbeltTests(unittest.TestCase):
         path = self.root / "policy.toml"
         path.write_text(source)
         return path, source
+
+    def test_native_network_allows_only_listed_localhost_tcp_ports(self):
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        policy = self.root / "localhost.toml"
+        argv = ["run", "--policy", str(policy), "--", "/usr/bin/nc", "-nvz", "-w", "2"]
+
+        with socket.socket() as allowed, socket.socket() as other, socket.socket(
+            socket.AF_INET6
+        ) as allowed_v6:
+            for listener in (allowed, other):
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+            port = allowed.getsockname()[1]
+            allowed_v6.bind(("::1", port))
+            allowed_v6.listen()
+            native = (
+                "\n[backend.macos.seatbelt.network]\n"
+                f"localhost_tcp_connect_ports = [{port}]\n"
+            )
+            restricted = source.replace("/usr/bin/wc", "/usr/bin/nc")
+            policy.write_text(restricted)
+            inherited = self.cli(*argv, "127.0.0.1", str(port))
+            self.assertEqual(inherited.returncode, 0, inherited.stderr)
+            policy.write_text(restricted + native)
+            for host in ("127.0.0.1", "::1"):
+                result = self.cli(*argv, host, str(port))
+                self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.cli(*argv, "127.0.0.1", str(other.getsockname()[1]))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"Operation not permitted", result.stderr)
+
+            offline = (
+                '\n[network]\ningress_default = "deny"\ndns = "deny"\n'
+                '[network.egress]\ndefault = "deny"\nallow = []\n'
+                '[network.tls]\nmode = "passthrough"\n[network.http]\nrules = []\n'
+            )
+            policy.write_text(restricted + offline)
+            blocked = self.cli(*argv, "127.0.0.1", str(port))
+            self.assertEqual(blocked.returncode, 1, blocked.stderr)
+            policy.write_text(restricted + offline + native)
+            conflict = self.cli(*argv, "127.0.0.1", str(port))
+            self.assertEqual(conflict.returncode, 126, conflict.stderr)
+            self.assertIn(b"conflicts with", conflict.stderr)
 
     def test_native_probe_observes_read_denial_and_executable_success(self):
         helper = self.cli("__seatbelt_probe", env={})

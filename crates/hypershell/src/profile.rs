@@ -34,11 +34,11 @@ pub const BUILTINS: &[(&str, &str)] = &[
 pub const BUILTINS: &[(&str, &str)] = &[
     (
         "default",
-        include_str!("../../../profiles/macos/python-code.toml"),
+        include_str!("../../../profiles/macos/tool-execution.toml"),
     ),
     (
         DEFAULT_PROFILE,
-        include_str!("../../../profiles/macos/python-code.toml"),
+        include_str!("../../../profiles/macos/tool-execution.toml"),
     ),
 ];
 

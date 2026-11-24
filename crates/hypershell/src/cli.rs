@@ -402,7 +402,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
         Command::Help => writeln!(
             output,
             "Hypershell sandbox runtime and diagnostics\n\n{USAGE}\n\n\
-             run/check default to the built-in python-code policy.\n\
+             run/check default to the platform default policy.\n\
              run uses null stdin and bounded captured output.\n\
              run forwards SIGINT/SIGTERM/SIGWINCH; noninteractive cancellation reaps before exit.\n\
              run/check emit JSONL audit to stderr or append to --audit-log PATH.\n\
