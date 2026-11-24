@@ -19,7 +19,8 @@ pub struct PolicyDocumentV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Capabilities>,
     pub syscalls: Syscalls,
-    pub network: Network,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
     pub resources: Resources,
     pub execution: Execution,
     pub workspace: Workspace,
@@ -696,7 +697,7 @@ impl PolicyDocumentV1 {
         let resources = read_resources(&scope, &mut v);
         let execution = read_execution(&scope, &mut v);
         let workspace = read_workspace(&scope, &mut v);
-        let secrets = read_secrets(&scope, &mut v, &network);
+        let secrets = read_secrets(&scope, &mut v, network.as_ref());
         let audit = read_audit(&scope, &mut v);
         let updates = read_updates(&scope, &mut v);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
@@ -774,6 +775,12 @@ fn read_runtime(root: &Scope<'_>, v: &mut Validator) -> Runtime {
         |name| CONTROL_NAMES.contains(&name),
         "unknown required control",
     ));
+    if !root.has("network") && required_controls.iter().any(|name| name == "network") {
+        v.error(
+            root.field("network"),
+            "must be declared when required by runtime.required_controls",
+        );
+    }
     let preferred_backends = t.unique_strings(
         v,
         "preferred_backends",
@@ -1075,7 +1082,10 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator) -> Syscalls {
     }
 }
 
-fn read_network(root: &Scope<'_>, v: &mut Validator) -> Network {
+fn read_network(root: &Scope<'_>, v: &mut Validator) -> Option<Network> {
+    if !root.has("network") {
+        return None;
+    }
     let t = root.child(
         v,
         "network",
@@ -1152,7 +1162,7 @@ fn read_network(root: &Scope<'_>, v: &mut Validator) -> Network {
             );
         }
     }
-    Network {
+    Some(Network {
         ingress_default,
         dns,
         allow_private_destinations,
@@ -1160,7 +1170,7 @@ fn read_network(root: &Scope<'_>, v: &mut Validator) -> Network {
         egress: Egress { default, allow },
         tls: Tls { mode },
         http: Http { rules },
-    }
+    })
 }
 
 fn read_egress_rule(t: Scope<'_>, v: &mut Validator) -> EgressRule {
@@ -1418,7 +1428,7 @@ fn read_workspace(root: &Scope<'_>, v: &mut Validator) -> Workspace {
     }
 }
 
-fn read_secrets(root: &Scope<'_>, v: &mut Validator, network: &Network) -> Secrets {
+fn read_secrets(root: &Scope<'_>, v: &mut Validator, network: Option<&Network>) -> Secrets {
     let t = root.child(v, "secrets", &["default", "grants"]);
     let default = t.choice(v, "default", &["deny"], "deny");
     let grants = t.tables(
@@ -1449,11 +1459,13 @@ fn read_secrets(root: &Scope<'_>, v: &mut Validator, network: &Network) -> Secre
     );
     for (index, grant) in grants.iter().enumerate() {
         if !grant.endpoint.is_empty()
-            && !network
-                .egress
-                .allow
-                .iter()
-                .any(|rule| rule.id == grant.endpoint)
+            && !network.is_some_and(|network| {
+                network
+                    .egress
+                    .allow
+                    .iter()
+                    .any(|rule| rule.id == grant.endpoint)
+            })
         {
             v.error(
                 format!("{}[{index}].endpoint", t.field("grants")),
@@ -1574,6 +1586,22 @@ process_view = "private"
 ipc_scope = "private"
 hostname_scope = "private"
 "#;
+    const OFFLINE_NETWORK: &str = r#"
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[egress]
+default = "deny"
+allow = []
+
+[tls]
+mode = "passthrough"
+
+[http]
+rules = []
+"#;
 
     fn issue_paths(input: &str) -> Vec<String> {
         PolicyDocumentV1::parse(input)
@@ -1587,6 +1615,12 @@ hostname_scope = "private"
     fn policy_with_isolation(config: &str) -> String {
         let mut policy: Table = PYTHON.parse().unwrap();
         policy.insert("isolation".into(), Value::Table(config.parse().unwrap()));
+        toml::to_string(&policy).unwrap()
+    }
+
+    fn policy_with_network(input: &str, network: &str) -> String {
+        let mut policy: Table = input.parse().unwrap();
+        policy.insert("network".into(), Value::Table(network.parse().unwrap()));
         toml::to_string(&policy).unwrap()
     }
 
@@ -1658,10 +1692,31 @@ hostname_scope = "private"
     }
 
     #[test]
+    fn network_can_be_omitted_unless_required() {
+        let mut policy: Table = PYTHON.parse().unwrap();
+        policy.remove("network");
+        let input = toml::to_string(&policy).unwrap();
+        let document = PolicyDocumentV1::parse(&input).unwrap();
+        assert!(document.network.is_none());
+        assert!(serde_json::to_value(document)
+            .unwrap()
+            .get("network")
+            .is_none());
+
+        let required = input.replace(
+            "required_controls = [",
+            "required_controls = [\"network\", ",
+        );
+        assert_eq!(issue_paths(&required), ["network"]);
+    }
+
+    #[test]
     fn offline_network_declarations_allow_no_network_exceptions() {
-        let offline = PolicyDocumentV1::parse(PYTHON).unwrap().network;
-        assert!(offline.is_offline());
-        let mut network = offline.clone();
+        let mut network = PolicyDocumentV1::parse(&policy_with_network(PYTHON, OFFLINE_NETWORK))
+            .unwrap()
+            .network
+            .unwrap();
+        assert!(network.is_offline());
         network.allow_private_destinations = true;
         network.block_cloud_metadata = false;
         assert!(network.is_offline());
@@ -1669,17 +1724,16 @@ hostname_scope = "private"
         for (source, changed) in [
             ("dns = \"deny\"", "dns = \"controlled\""),
             (
-                "[network.egress]\ndefault = \"deny\"",
-                "[network.egress]\ndefault = \"allowlist\"",
+                "[egress]\ndefault = \"deny\"",
+                "[egress]\ndefault = \"allowlist\"",
             ),
             (
                 "mode = \"passthrough\"",
                 "mode = \"authorized_termination\"",
             ),
         ] {
-            let network = PolicyDocumentV1::parse(&PYTHON.replace(source, changed))
-                .unwrap()
-                .network;
+            let input = policy_with_network(PYTHON, &OFFLINE_NETWORK.replace(source, changed));
+            let network = PolicyDocumentV1::parse(&input).unwrap().network.unwrap();
             assert!(!network.is_offline(), "{changed}");
         }
     }
@@ -1743,8 +1797,11 @@ hostname_scope = "private"
             )
             .replace("umask = 0o077", "umask = 0o4777")
             .replace("memory_max = \"512MiB\"", "memory_max = 512")
-            .replace("read_only = [", "mounts = []\nread_only = [")
-            .replace("rules = []", "invalid = []");
+            .replace("read_only = [", "mounts = []\nread_only = [");
+        let input = policy_with_network(
+            &input,
+            &OFFLINE_NETWORK.replace("rules = []", "invalid = []"),
+        );
         let errors = PolicyDocumentV1::parse(&input).unwrap_err();
         for expected in [
             "version",

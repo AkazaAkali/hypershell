@@ -12,7 +12,7 @@
     },
     {
       "id": "P03",
-      "assertion": "Local socketpair succeeds and creating an Internet socket is denied"
+      "assertion": "The built-in policy reaches a host loopback listener, explicit offline policy allows a socketpair and denies Internet socket creation, and an unsupported egress policy stops before execution"
     },
     {
       "id": "P04",

@@ -1,7 +1,7 @@
 //! Linux implementation of the portable backend contract.
 
 use crate::{
-    capabilities::{self, ProbeReport},
+    capabilities::{self, NetMode, ProbeReport},
     enforcement::{
         LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
     },
@@ -88,6 +88,7 @@ impl Backend for LinuxBackend {
             }
         }
         let mut details = json!(probe);
+        details["default_network_mode"] = json!(NetMode::Host);
         details["network_modes"] = if offline_network {
             json!(["offline"])
         } else {

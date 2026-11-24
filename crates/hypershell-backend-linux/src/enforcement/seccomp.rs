@@ -12,7 +12,6 @@ use crate::syscalls::{Abi, Action, SyscallPlan};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnixMode {
     Deny,
-    #[cfg(test)]
     Host,
 }
 
@@ -76,9 +75,14 @@ pub(super) fn compile(
                 "kernel does not expose the required seccomp KILL_PROCESS action",
             ));
         }
+        let unix_mode = if net_mode == NetMode::None {
+            UnixMode::Deny
+        } else {
+            UnixMode::Host
+        };
         Ok(build_with_plan(
             net_mode,
-            UnixMode::Deny,
+            unix_mode,
             needs_truncate_compensation,
             // SAFETY: getpid is parent-only and cannot fail.
             unsafe { libc::getpid() } as u32,
@@ -275,7 +279,7 @@ fn build_with_plan(
     if net == NetMode::None {
         // Default-deny every external address family, including families not
         // known to this version of the compiler. Unix clients are controlled
-        // independently below; the supported Exec policy also uses unix=deny.
+        // independently below; the explicit offline policy also uses unix=deny.
         argument_allowlist(&mut program, libc::SYS_socket, 0, &[libc::AF_UNIX as u32]);
     }
     if net == NetMode::None || unix == UnixMode::Deny {

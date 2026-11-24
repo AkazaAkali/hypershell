@@ -17,7 +17,7 @@ stdin 为 `/dev/null`，不支持交互输入。stdout/stderr 分别捕获、完
 | 观测 | 输出 | 限制 |
 |---|---|---|
 | `open` / `openat` / `openat2` / `creat` | 返回 FD 对应的绝对路径，按访问标志分为 readonly/writable 建议 | 不自动提升为父目录、工作区或 HOME 授权；失败尝试不变成授权 |
-| `connect` / `bind` | 成功连接/绑定的地址族和端点注释 | 不推导 host 网络、端口规则或 Unix allowlist |
+| `connect` / `bind` | 成功连接/绑定的地址族和端点注释 | 仅生成注释，不生成 `[network]` |
 
 路径会排序、去重，同一路径有写观测时归入 writable。返回 FD 路径可以反映符号链接解析后的目标，但观测与后续运行之间仍可能有路径替换和文件系统变化；它不是固定 FD 的策略授权证明。目录规则、设备、ioctl 和创建/删除所需权限仍需人工判断。
 
@@ -34,7 +34,7 @@ stdin 为 `/dev/null`，不支持交互输入。stdout/stderr 分别捕获、完
 # ]
 ```
 
-**所有观测到的增量权限均为注释。** 草稿可由调用方显式选为完整策略。未编辑的草稿执行 `python-code` 基线所声明的隔离，执行时提供工作区绑定。
+**所有观测到的增量权限均为注释。** 草稿可由调用方显式选为完整策略。未编辑的草稿沿用 `python-code` 基线的隔离与网络继承行为，执行时提供工作区绑定。
 
 不保存原始 trace、完整命令 argv 或环境值到草稿；临时 trace 在收尾时删除。**这不保证草稿不含秘密**：路径名、Unix socket 名和端点本身可能敏感，命令输出也会回放到调用者终端或日志。分享前应审阅内容。
 
@@ -82,4 +82,4 @@ hypershell policy explain "$draft" --workspace "$work" --json
 hypershell run --policy "$draft" --workspace "$work" -- /usr/bin/python3 -I -S -c 'print("hello")'
 ```
 
-人工编辑时逐项核对精确路径和必要访问类型，将确认的授权合入现有 `read_only` 或 `read_write` 列表。 `policy check` 验证声明，`policy explain` 准备并释放资源，受限执行回归验证实际命令。路径绑定和延期网络字段见[策略](policy.md)。
+人工编辑时逐项核对精确路径和必要访问类型，将确认的授权合入现有 `read_only` 或 `read_write` 列表。 `policy check` 验证声明，`policy explain` 准备并释放资源，受限执行回归验证实际命令。路径绑定和网络策略见[策略](policy.md)。

@@ -45,22 +45,6 @@ additional_deny = []
 action = "errno"
 notify = []
 
-[network]
-ingress_default = "deny"
-dns = "deny"
-allow_private_destinations = false
-block_cloud_metadata = true
-
-[network.egress]
-default = "deny"
-allow = []
-
-[network.tls]
-mode = "passthrough"
-
-[network.http]
-rules = []
-
 [resources]
 cpu_max = "100%"
 memory_max = "512MiB"

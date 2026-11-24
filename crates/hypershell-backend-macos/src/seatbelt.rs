@@ -79,11 +79,16 @@ impl LaunchPlan {
                 "Seatbelt cannot provide v1 private process, IPC or hostname views".into(),
             ));
         }
-        if !document.network.is_offline() {
-            return Err(ExecutionError::Unsupported(
-                "Seatbelt supports only an offline network policy".into(),
-            ));
-        }
+        let offline = match &document.network {
+            None => false,
+            Some(network) if network.is_offline() => true,
+            Some(_) => {
+                return Err(ExecutionError::Unsupported(
+                    "Seatbelt supports only an offline network policy".into(),
+                ));
+            }
+        };
+        let network_mode = if offline { "offline" } else { "host" };
         if job.python.is_some() || job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
                 "Seatbelt supports captured fresh-process jobs only".into(),
@@ -176,7 +181,7 @@ impl LaunchPlan {
                     "rules": "seatbelt",
                     "rule_revision": "seatbelt-v1",
                     "installation": "not_attempted",
-                    "network": "offline",
+                    "network": network_mode,
                     "filesystem": "path_access",
                     "host_process_visibility": "restricted",
                     "kill_scope": "process_group",
@@ -223,7 +228,7 @@ impl LaunchPlan {
         }
         let executable = resolve(&job.argv, &cwd, &env, is_allowed)?;
         let helper = fs::canonicalize(std::env::current_exe()?)?;
-        plan.profile = generate_profile(&readonly, &writable, &deny, &helper)?;
+        plan.profile = generate_profile(&readonly, &writable, &deny, &helper, offline)?;
         plan.spec.cwd = cwd;
         plan.spec.env = env;
         plan.executable = executable;
@@ -252,7 +257,7 @@ impl LaunchPlan {
             "read_write": encode_paths(&writable),
             "deny": encode_paths(&deny),
             "helper_path": stable_path(&helper, &plan.scratch),
-            "network": "offline",
+            "network": network_mode,
             "uid": uid.to_string(),
             "gid": gid.to_string(),
             "supplementary_groups": supplemental_groups()?,
@@ -416,10 +421,14 @@ fn generate_profile(
     writable: &[PathBuf],
     deny: &[PathBuf],
     executable: &Path,
+    offline: bool,
 ) -> Result<String, ExecutionError> {
     // process-info operations need an explicit denial: deny-default plus a
     // same-sandbox allow alone does not exclude host processes on macOS.
     let mut profile = String::from("(version 1)\n(deny default)\n(deny process-info*)\n(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n");
+    if !offline {
+        profile += "(allow network*)\n";
+    }
     // In particular, do not grant kern.procargs[2]: those sysctls can
     // expose another same-UID process's arguments and environment.
     for name in [
@@ -528,12 +537,13 @@ fn rule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn generated(denies: &[&str]) -> String {
+    fn generated(denies: &[&str], offline: bool) -> String {
         generate_profile(
             &[PathBuf::from("/System"), PathBuf::from("/usr")],
             &[],
             &denies.iter().map(PathBuf::from).collect::<Vec<_>>(),
             &std::env::current_exe().unwrap(),
+            offline,
         )
         .unwrap()
     }
@@ -568,7 +578,7 @@ mod tests {
     }
     #[test]
     fn sysctl_reads_require_exact_allowlisted_names() {
-        let profile = generated(&[]);
+        let profile = generated(&[], true);
         assert!(!profile.contains("(allow sysctl-read)"));
         assert!(!profile.contains("sysctl-name-prefix"));
         assert!(!profile.contains("kern.proc"));
@@ -581,9 +591,20 @@ mod tests {
         compile_profile(&profile);
     }
     #[test]
+    fn omitted_network_policy_inherits_network_access() {
+        let profile = generated(&[], false);
+        assert!(profile.contains("(allow network*)"));
+        compile_profile(&profile);
+
+        let offline = generated(&[], true);
+        assert!(!offline.contains("(allow network*)"));
+        compile_profile(&offline);
+    }
+
+    #[test]
     fn explicit_denials_override_implicit_device_and_metadata_grants() {
         for denies in [&["/dev/null"][..], &["/dev"][..]] {
-            let profile = generated(denies);
+            let profile = generated(denies, true);
             assert!(!profile.contains("(allow file-read* file-write* (literal \"/dev/null\"))"));
             assert!(profile.contains("(deny file-read* file-write* (subpath \"/dev"));
             compile_profile(&profile);

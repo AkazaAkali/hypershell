@@ -4,8 +4,11 @@ The manifest lists the checks exercised through the installed Python SDK and
 the Linux backend's native test executable. Fixtures are created beneath a
 temporary directory. The controller confirms host access to owned files before
 checking the sandbox's same-path read, read-only and absent-file behavior.
-Network checks use a local socketpair and kernel socket-family admission. The
-syscall check applies a Job restriction to an ordinary file operation.
+The network check connects to a controller-owned loopback listener with the
+built-in profile. It also checks that an explicit offline policy permits a
+local socketpair and denies Internet socket creation, and that unsupported
+egress policies stop execution before the payload runs. The syscall check
+applies a Job restriction to an ordinary file operation.
 
 The suite also checks ordinary UID/GID, the private process view, initial umask,
 Job cwd and environment, task scratch cleanup, explicit policy selection,

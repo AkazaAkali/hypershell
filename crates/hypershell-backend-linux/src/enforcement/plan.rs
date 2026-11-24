@@ -281,13 +281,17 @@ impl LaunchPlan {
             "Linux backend requires a v1 task policy",
         ))?;
         let declaration = self.snapshot.declaration();
-        if !declaration.network.is_offline() {
-            return Err(LaunchError::Unsupported(
-                "Linux network policy supports only offline mode: deny ingress, DNS, and egress, with no egress or HTTP rules and passthrough TLS",
-            ));
-        }
-        let net_mode = NetMode::None;
-        let namespace_flags = super::namespace::NamespacePlan::task_flags(task, true);
+        let net_mode = match &declaration.network {
+            None => NetMode::Host,
+            Some(network) if network.is_offline() => NetMode::None,
+            Some(_) => {
+                return Err(LaunchError::Unsupported(
+                    "Linux network policy supports only offline mode: deny ingress, DNS, and egress, with no egress or HTTP rules and passthrough TLS",
+                ));
+            }
+        };
+        let namespace_flags =
+            super::namespace::NamespacePlan::task_flags(task, net_mode == NetMode::None);
         let namespace_views = NamespaceObservations {
             user: true,
             mount: true,

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,23 @@ FAULT_CASES = {
     "F03": "enforcement::launcher::tests::actual_landlock_and_seccomp_install_failures_never_exec_payload",
 }
 MACHINE_NUMBERS = {"x86_64": 62, "aarch64": 183}
+OFFLINE_NETWORK = """
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+"""
 
 
 class CapabilitySkip(Exception):
@@ -143,13 +161,16 @@ def run_native(binary, name):
 
 
 
-def sdk_ready(probe):
+def sdk_ready(probe, *, needs_network_namespace=False):
     if os.geteuid() == 0:
         raise CapabilitySkip("ordinary-user execution requires a non-root controller")
     details = probe["details"]
     missing = [name for name in ("namespace_ok", "nnp_ok", "seccomp_ok", "cgroup_writable")
                if details.get(name) is not True]
-    missing += ["namespace." + view for view in ("user", "mount", "pid", "network", "ipc", "uts")
+    namespace_views = ("user", "mount", "pid", "ipc", "uts")
+    if needs_network_namespace:
+        namespace_views += ("network",)
+    missing += ["namespace." + view for view in namespace_views
                 if details.get("namespaces", {}).get(view) is not True]
     if missing:
         raise CapabilitySkip("Linux Process prerequisites unavailable: " + ", ".join(missing))
@@ -274,7 +295,30 @@ print(json.dumps({"pid": os.getpid(), "uid": os.getuid(), "tmpdir": os.environ["
         return evidence | payload
 
     def network(self):
-        result = self.run("""
+        from hypershell import HypershellError
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            inherited = self.run(r"""
+import socket
+import sys
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2) as client:
+    client.sendall(b"sandbox loopback\n")
+""", listener.getsockname()[1], timeout=4)
+            inherited_evidence = self.passed(inherited)
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rb") as request:
+                connection.settimeout(2)
+                assert request.readline() == b"sandbox loopback\n"
+        inherited_details = inherited.enforcement["details"]
+        assert inherited_details["network_mode"] == "host"
+        assert inherited_details["namespace_views"]["network"] is False
+
+        source = self.source()
+        with self.with_policy(source + OFFLINE_NETWORK) as sandbox:
+            offline = self.run("""
 import errno
 import socket
 left, right = socket.socketpair()
@@ -288,8 +332,26 @@ except OSError as error:
     assert error.errno in (errno.EPERM, errno.EACCES), error
 else:
     raise AssertionError("isolated job accepted Internet socket family")
-""", timeout=4)
-        return self.passed(result)
+""", sandbox=sandbox, timeout=4)
+        offline_evidence = self.passed(offline)
+        offline_details = offline.enforcement["details"]
+        assert offline_details["network_mode"] == "none"
+        assert offline_details["namespace_views"]["network"] is True
+
+        unsupported = OFFLINE_NETWORK.replace('[network.egress]\ndefault = "deny"',
+                                              '[network.egress]\ndefault = "allowlist"')
+        marker = self.workspace / "network-policy-ran"
+        try:
+            with self.with_policy(source + unsupported) as sandbox:
+                self.run("from pathlib import Path; Path('network-policy-ran').touch()",
+                         sandbox=sandbox, timeout=4)
+        except HypershellError as error:
+            assert error.code == "policy_unsupported" and "network" in str(error), error
+        else:
+            raise AssertionError("unsupported egress policy was accepted")
+        assert not marker.exists()
+        return {"inherited": inherited_evidence, "offline": offline_evidence,
+                "unsupported_policy": "policy_unsupported"}
 
     def syscall(self):
         code = """
@@ -451,7 +513,7 @@ def main():
                     if args.kernel and not platform.release().startswith(args.kernel):
                         raise CapabilitySkip(f"expected kernel {args.kernel}; actual={platform.release()}")
                     if case not in FAULT_CASES:
-                        sdk_ready(probe)
+                        sdk_ready(probe, needs_network_namespace=case == "P03")
                     record["evidence"] = functions[case]()
                 except CapabilitySkip as error:
                     record.update(status="SKIP", reason=str(error))

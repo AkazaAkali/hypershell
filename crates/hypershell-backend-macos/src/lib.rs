@@ -69,7 +69,8 @@ impl Backend for MacosBackend {
                 .collect(),
             details: json!({
                 "seatbelt": verification.is_ok(),
-                "network": "offline",
+                "network_modes": ["offline"],
+                "default_network_mode": "host",
                 "filesystem": "path_access",
                 "cleanup_scope": CLEANUP_SCOPE,
                 "descendant_cleanup": "unconfirmed",

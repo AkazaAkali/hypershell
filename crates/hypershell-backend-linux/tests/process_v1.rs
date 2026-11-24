@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use hypershell_backend_linux::{
-    capabilities::{self, ProbeReport},
+    capabilities::{self, NetMode, ProbeReport},
     enforcement::{
         LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
     },
@@ -11,6 +11,8 @@ use hypershell_core::policy::{
 };
 use std::{
     fs,
+    io::Read,
+    net::{Ipv4Addr, TcpListener},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -73,7 +75,14 @@ impl Fixture {
         deny: &[&str],
         reads: &[&Path],
     ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
-        let declaration = PolicyDeclaration::parse(&self.source(deny, reads))?;
+        self.snapshot_from_source(&self.source(deny, reads))
+    }
+
+    fn snapshot_from_source(
+        &self,
+        source: &str,
+    ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
+        let declaration = PolicyDeclaration::parse(source)?;
         let context = CompileContext {
             workspace: self.workspace.clone(),
             job_scratch: self.root.clone(),
@@ -313,6 +322,121 @@ fn delegated_probe() -> Option<ProbeReport> {
         return None;
     }
     Some(probe)
+}
+
+#[test]
+fn omitted_network_policy_uses_the_host_network() {
+    let Some(mut probe) = delegated_probe() else {
+        return;
+    };
+    // Host networking must not depend on the ability to create a private
+    // network namespace.
+    probe.namespaces.network = false;
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let code = r#"
+import socket
+import sys
+
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2) as client:
+    client.sendall(b"from sandbox")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
+    pass
+sender, receiver = socket.socketpair(type=socket.SOCK_DGRAM)
+with sender, receiver:
+    receiver.settimeout(2)
+    assert sender.send(b"datagram") == 8
+    assert receiver.recv(8) == b"datagram"
+"#;
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot(&[]).unwrap(),
+        LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code, &port]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let report = plan.enforcement_report().unwrap();
+    assert_eq!(report.network_mode, NetMode::Host);
+    assert!(!report.namespace_views.network);
+
+    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    let (mut client, _) = listener.accept().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut message = Vec::new();
+    client.read_to_end(&mut message).unwrap();
+    assert_eq!(message, b"from sandbox");
+}
+
+#[test]
+fn explicit_offline_network_policy_retains_socket_isolation() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    if !probe.namespaces.network {
+        assert!(
+            std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
+            "explicit offline policy requires a network namespace, probe={probe:?}",
+        );
+        eprintln!("SKIP reason=Linux network namespace unavailable");
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let source = format!(
+        "{}\n{}",
+        fixture.source(&[], &[]),
+        r#"
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+"#
+    );
+    let code = r#"
+import errno
+import socket
+
+for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+    try:
+        with socket.socket(family, socket.SOCK_STREAM):
+            raise AssertionError(family)
+    except PermissionError as error:
+        assert error.errno == errno.EPERM
+left, right = socket.socketpair()
+with left, right:
+    right.settimeout(2)
+    left.sendall(b"stream")
+    assert right.recv(6) == b"stream"
+"#;
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot_from_source(&source).unwrap(),
+        LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let report = plan.enforcement_report().unwrap();
+    assert_eq!(report.network_mode, NetMode::None);
+    assert!(report.namespace_views.network);
+
+    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Policy v1
 
-每次运行选择一份可信 TOML 或完整内置 Profile。配置使用 `version = 1`。通用章节及适用字段均显式填写，包含延期执行的章节。可从 [完整 Linux 示例](../profiles/python-code.toml) 开始，或用 `hypershell profile init my-agent` 生成用户 Profile。
+每次运行选择一份可信 TOML 或完整内置 Profile。配置使用 `version = 1`。必需章节及适用字段均显式填写，包含延期执行的章节。`[network]` 可以省略。将 `network` 列为 `runtime.required_controls` 时，必须显式声明该表。可从 [完整 Linux 示例](../profiles/python-code.toml) 开始，或用 `hypershell profile init my-agent` 生成用户 Profile。
 
 | 章节 | 当前 Linux 行为 |
 |---|---|
@@ -9,7 +9,7 @@
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
 | `filesystem` | 通过任务私有 mount namespace 将 `read_only` 和 `read_write` 授权挂到同路径。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径 |
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
-| `network` | Linux 支持离线策略，通过任务私有 network namespace 和 seccomp 执行。使用受控 DNS、出站白名单或 TLS/HTTP 检查的策略在准备阶段拒绝 |
+| `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。显式离线策略通过私有 network namespace 和 seccomp 执行。受控 DNS、出站白名单或 TLS/HTTP 检查在准备阶段拒绝 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
@@ -40,7 +40,7 @@ hostname_scope = "private"
 hostname = "agent-runner"
 ```
 
-在完整的可信 profile 中选择 `hostname_scope = "inherit"` 并省略 `hostname`，即可沿用启动器的主机名视图。每次任务仍受所选 profile 的文件、网络和身份策略约束。离线配置与机制见 [网络与 Unix socket](network.md)。
+在完整的可信 profile 中选择 `hostname_scope = "inherit"` 并省略 `hostname`，即可沿用启动器的主机名视图。文件及身份规则继续按所选 profile 应用。网络继承与显式离线配置见 [网络与 Unix socket](network.md)。
 
 ## 任务绑定与收紧
 

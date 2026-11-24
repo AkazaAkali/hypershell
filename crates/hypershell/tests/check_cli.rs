@@ -162,7 +162,7 @@ fn schema_and_missing_binding_errors_precede_runtime_preparation() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("WORKSPACE"));
     for source in [
         PROFILE.replace("version = 1", "version = 2"),
-        PROFILE.replace("dns = \"deny\"\n", ""),
+        format!("{PROFILE}\n[network]\ningress_default = 'deny'\n"),
         PROFILE.replace("[identity]\n", "[identity]\nno_new_privileges = true\n"),
         format!("extends = 'python-code'\n{PROFILE}"),
         String::from("not valid TOML ["),

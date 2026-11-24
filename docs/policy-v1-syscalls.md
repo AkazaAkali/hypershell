@@ -32,7 +32,7 @@
 | 固定参数拒绝，目标类型及目标 | `setpriority`、`ioprio_set` | 141、251 | 140、30 | 调用者自身的进程选择器及默认目标值才能继续检查。 |
 | 固定参数拒绝，异步信号 | `fcntl` | 72 | 25 | 拒绝更改异步所有者、信号和启用 O_ASYNC。 |
 | 固定参数拒绝，终端及异步信号 | `ioctl` | 16 | 29 | 拒绝 TIOCSTI、TIOCLINUX、FIOASYNC、FIOSETOWN、SIOCSPGRP。 |
-| 固定参数拒绝，网络或 Unix 控制 | `socket`、`socketpair` | 41、53 | 198、199 | 按有效网络状态约束地址族。受限制时保留固定对端的 Unix stream/seqpacket 进程间通信。 |
+| 固定参数拒绝，网络或 Unix 控制 | `socket`、`socketpair` | 41、53 | 198、199 | 显式离线策略约束地址族，并保留固定对端的 Unix stream/seqpacket 进程间通信。省略 `[network]` 时不安装这组规则。 |
 | agent-default、code-execution 普通拒绝 | `kcmp` | 312 | 272 | 基础工作负载无需比较跨进程内核对象。 |
 | code-execution 普通拒绝 | `memfd_create`、`memfd_secret` | 319、447 | 279、447 | 代码执行预设进一步收紧匿名、内存支持的文件描述符。依赖 memfd 的工作负载需选择 agent-default。 |
 | 兼容 ENOSYS | `clone3` | 435 | 435 | BPF 无法检查 clone_args。让 libc 回退到受参数检查的 clone。 |

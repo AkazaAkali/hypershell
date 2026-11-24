@@ -194,10 +194,12 @@ fn binding_state_does_not_change_document_hash_or_claim_execution() {
 #[test]
 fn required_deferred_fields_and_removed_input_report_structured_errors() {
     let fixture = Fixture::new();
-    let text = source("invalid")
-        .replace("dns = \"deny\"\n", "")
-        .replace("[identity]\n", "[identity]\nno_new_privileges = true\n")
-        .replace("preset = \"code-execution\"", "preset = \"custom\"");
+    let text = format!(
+        "{}\n[network]\ningress_default = 'deny'\n",
+        source("invalid")
+    )
+    .replace("[identity]\n", "[identity]\nno_new_privileges = true\n")
+    .replace("preset = \"code-execution\"", "preset = \"custom\"");
     let path = fixture.write("invalid.toml", &text);
     let result = fixture.validate(path.to_str().unwrap());
     assert_eq!(result.status.code(), Some(126));

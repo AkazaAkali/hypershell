@@ -364,7 +364,7 @@ print('tracee-output')
 }
 
 #[test]
-fn real_local_network_observations_do_not_enable_network_access() {
+fn real_local_network_observations_remain_comments() {
     if !strace() {
         return;
     }
@@ -396,15 +396,7 @@ listener.close()
     let report = fixture.validate(&fixture.root.join("network.toml"));
     assert_eq!(report["schema_valid"], true);
     let document: toml::Value = toml::from_str(&draft).unwrap();
-    assert_eq!(document["network"]["dns"].as_str(), Some("deny"));
-    assert_eq!(
-        document["network"]["egress"]["default"].as_str(),
-        Some("deny")
-    );
-    assert!(document["network"]["egress"]["allow"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(document.get("network").is_none());
 }
 
 #[test]

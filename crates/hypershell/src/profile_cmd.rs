@@ -132,7 +132,11 @@ pub fn policy_report(
     for name in deferred {
         dispositions.insert((*name).to_owned(), json!("deferred"));
     }
-    if !document.network.is_offline() {
+    if document
+        .network
+        .as_ref()
+        .is_some_and(|network| !network.is_offline())
+    {
         dispositions.insert("network".into(), json!("deferred"));
     }
     dispositions.insert("resources.disk_max".into(), json!("deferred"));

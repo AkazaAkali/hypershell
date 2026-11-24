@@ -24,6 +24,23 @@ from hypershell.errors import HypershellError
 
 REPO = Path(__file__).resolve().parents[2]
 SYSTEM_PYTHON = "/usr/bin/python3"
+OFFLINE_NETWORK = """
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+"""
 
 
 @pytest.fixture
@@ -200,9 +217,35 @@ def test_custom_and_inherited_hostname_on_real_runtime(unprivileged_execution):
         assert socket.gethostname() == host
 
 
+def test_builtin_policy_inherits_host_network(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    code = r"""
+import socket
+import sys
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2) as client:
+    client.sendall(b"sandbox loopback\n")
+"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        port = listener.getsockname()[1]
+        with Sandbox(workspace=root) as sandbox:
+            result = sandbox.run([SYSTEM_PYTHON, "-I", "-c", code, str(port)], timeout=4)
+        assert result.exit_code == 0, result.stderr
+        assert_reaped(result)
+        connection, _ = listener.accept()
+        with connection, connection.makefile("rb") as request:
+            connection.settimeout(2)
+            assert request.readline() == b"sandbox loopback\n"
+    details = result.enforcement["details"]
+    assert details["network_mode"] == "host"
+    assert details["namespace_views"]["network"] is False
+
+
 def test_network_section_drives_offline_policy(unprivileged_execution):
     root = unprivileged_execution["root"]
-    source = (REPO / "profiles/python-code.toml").read_text()
+    source = (REPO / "profiles/python-code.toml").read_text() + OFFLINE_NETWORK
     offline = root / "offline.toml"
     offline.write_text(source.replace('required_controls = ["identity"',
                                       'required_controls = ["network", "identity"'))
@@ -211,6 +254,9 @@ def test_network_section_drives_offline_policy(unprivileged_execution):
     assert result.exit_code == 1
     assert b"PermissionError" in result.stderr
     assert_reaped(result)
+    details = result.enforcement["details"]
+    assert details["network_mode"] == "none"
+    assert details["namespace_views"]["network"] is True
 
     allowlist = root / "allowlist.toml"
     allowlist.write_text(source.replace('[network.egress]\ndefault = "deny"',
