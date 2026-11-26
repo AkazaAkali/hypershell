@@ -1,0 +1,62 @@
+# Policy v1 示例。运行 /usr/bin/wc -c，stdin 和 argv 由任务请求提供。
+version = 1
+
+[metadata]
+name = "macos-tool-execution"
+description = "在 macOS 上统计输入字节数"
+labels = ["macos", "tool"]
+owner = "hypershell"
+
+[runtime]
+backend = "macos.seatbelt"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "seatbelt.operations"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 63
+working_directory = "${SANDBOX_TMP}"
+
+[identity.environment]
+TMPDIR = "${SANDBOX_TMP}"
+
+[filesystem]
+read_only = ["/usr/bin/wc", "/usr/lib", "/System/Library"]
+# Seatbelt 只允许写入任务 scratch。额外拒绝规则优先。
+read_write = ["${SANDBOX_TMP}"]
+deny = []
+follow_symlinks = "safe_only"
+devices_default = "deny"
+
+# Seatbelt 限制操作，进程、IPC 和主机名视图继承宿主。
+[isolation]
+process_view = "inherit"
+ipc_scope = "inherit"
+hostname_scope = "inherit"
+
+# 启动器执行墙钟时间和独立的 stdout、stderr 额度。
+[resources]
+wall_time = "30s"
+stdout_max = "64KiB"
+stderr_max = "16KiB"
+
+[execution]
+process_model = "fresh"
+# 禁止 fork 后，启动器可确认任务清理完成。
+allow_child_processes = false
+exec_paths = ["/usr/bin/wc"]
+
+[system]
+# 显式空列表关闭默认的 sysctl 读取名单。
+sysctl_read = []
+
+[backend.macos.seatbelt.process]
+signal_scope = "deny"
+info_scope = "deny"
+
+[backend.macos.seatbelt.filesystem]
+executable_map_roots = ["/usr/bin/wc", "/usr/lib", "/System/Library"]

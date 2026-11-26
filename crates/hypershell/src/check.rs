@@ -60,7 +60,10 @@ fn check_inner(
     };
     let (runtime, descriptor, probe) = platform::runtime()?;
     let mut audit = Audit::new(audit_log)?;
-    let job = JobSpec::new(Arc::clone(&snapshot), ["/usr/bin/true"]);
+    let job = JobSpec::new(
+        Arc::clone(&snapshot),
+        [snapshot.declaration().preparation_entry()],
+    );
     let (hash, preparation, error, status) = match runtime.prepare(&job) {
         Ok(prepared) => {
             let id = prepared.id();

@@ -536,9 +536,19 @@ impl ExecutionBackend for Runtime {
                 &runtime.required_controls,
             )
             .map_err(ExecutionError::Unsupported)?;
+        let descriptor = backend.descriptor();
+        if let Some(field) = job
+            .snapshot
+            .declaration()
+            .unsupported_operation(descriptor.id)
+        {
+            return Err(ExecutionError::Unsupported(format!(
+                "{} cannot enforce {field}",
+                descriptor.id
+            )));
+        }
         let id = JobId(next_id()?);
         let plan = backend.prepare(job)?;
-        let descriptor = backend.descriptor();
         let report = plan.report();
         if report.backend != descriptor.id || report.cleanup_scope != descriptor.cleanup_scope {
             plan.discard()?;

@@ -3,8 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::Serialize;
+use serde::{ser::SerializeStruct, Serialize};
 use toml::{Table, Value};
+
+mod operations;
+pub mod seatbelt;
+use operations::CommonOperations;
 
 use super::syscalls::{self, Action, Preset};
 
@@ -23,6 +27,8 @@ pub struct PolicyDocumentV1 {
     pub network: Option<Network>,
     pub resources: Resources,
     pub execution: Execution,
+    #[serde(flatten)]
+    pub operations: CommonOperations,
     pub workspace: Workspace,
     pub secrets: Secrets,
     pub audit: Audit,
@@ -159,7 +165,7 @@ pub struct HttpRule {
     pub action: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
     pub cpu_max: u64,
     pub memory_max: u64,
@@ -170,11 +176,36 @@ pub struct Resources {
     pub wall_time: u64,
     pub stdout_max: u64,
     pub stderr_max: u64,
+    /// Whether the platform-specific quotas are part of the declaration.
+    pub platform_limits: bool,
+}
+
+impl Serialize for Resources {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state =
+            serializer.serialize_struct("Resources", if self.platform_limits { 9 } else { 3 })?;
+        if self.platform_limits {
+            state.serialize_field("cpu_max", &self.cpu_max)?;
+            state.serialize_field("memory_max", &self.memory_max)?;
+            state.serialize_field("swap_max", &self.swap_max)?;
+            state.serialize_field("pids_max", &self.pids_max)?;
+            state.serialize_field("open_files_max", &self.open_files_max)?;
+            state.serialize_field("disk_max", &self.disk_max)?;
+        }
+        state.serialize_field("wall_time", &self.wall_time)?;
+        state.serialize_field("stdout_max", &self.stdout_max)?;
+        state.serialize_field("stderr_max", &self.stderr_max)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Execution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_paths: Option<Vec<String>>,
     pub process_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_child_processes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_pool: Option<WorkerPool>,
 }
@@ -238,6 +269,8 @@ pub struct Updates {
 pub struct Backend {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microvm: Option<MicrovmBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos: Option<seatbelt::Macos>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -290,6 +323,7 @@ pub const CONTROL_NAMES: &[&str] = &[
     "isolation",
     "capabilities.linux",
     "syscalls",
+    seatbelt::CONTROL,
     "network",
     "resources",
     "execution",
@@ -668,10 +702,21 @@ const ROOT_KEYS: &[&str] = &[
     "secrets",
     "audit",
     "updates",
+    "ipc",
+    "system",
     "backend",
 ];
 
 impl PolicyDocumentV1 {
+    /// Use an allowed entry when preparing a Seatbelt profile without a job command.
+    pub fn preparation_entry(&self) -> &str {
+        self.execution
+            .exec_paths
+            .as_ref()
+            .and_then(|paths| paths.first())
+            .map_or("/usr/bin/true", String::as_str)
+    }
+
     /// Parses and validates one complete declaration without consulting the host.
     pub fn parse(input: &str) -> Result<Self, SchemaErrors> {
         let table = input.parse::<Table>().map_err(|error| SchemaErrors {
@@ -689,18 +734,33 @@ impl PolicyDocumentV1 {
         let metadata = read_metadata(&scope, &mut v);
         let runtime = read_runtime(&scope, &mut v);
         let identity = read_identity(&scope, &mut v, &runtime.backend);
-        let filesystem = read_filesystem(&scope, &mut v);
+        let macos = runtime.backend == "macos.seatbelt";
+        let filesystem = read_filesystem(&scope, &mut v, macos);
         let isolation = read_isolation(&scope, &mut v);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
-        let syscalls = read_syscalls(&scope, &mut v);
-        let network = read_network(&scope, &mut v);
-        let resources = read_resources(&scope, &mut v);
+        let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
+        let network = read_network(&scope, &mut v, macos);
+        let resources = read_resources(&scope, &mut v, &runtime.backend);
         let execution = read_execution(&scope, &mut v);
-        let workspace = read_workspace(&scope, &mut v);
-        let secrets = read_secrets(&scope, &mut v, network.as_ref());
-        let audit = read_audit(&scope, &mut v);
-        let updates = read_updates(&scope, &mut v);
+        let workspace = read_workspace(&scope, &mut v, macos);
+        let secrets = read_secrets(&scope, &mut v, network.as_ref(), macos);
+        let audit = read_audit(&scope, &mut v, macos);
+        let updates = read_updates(&scope, &mut v, macos);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
+        let operations = CommonOperations::read(&scope, &mut v);
+        if runtime
+            .required_controls
+            .iter()
+            .any(|name| name == seatbelt::CONTROL)
+            && !backend
+                .as_ref()
+                .is_some_and(|backend| backend.macos.is_some())
+        {
+            v.error(
+                "runtime.required_controls".into(),
+                "seatbelt.operations requires [backend.macos.seatbelt]",
+            );
+        }
         if !v.issues.is_empty() {
             return Err(SchemaErrors { issues: v.issues });
         }
@@ -716,6 +776,7 @@ impl PolicyDocumentV1 {
             network,
             resources,
             execution,
+            operations,
             workspace,
             secrets,
             audit,
@@ -948,7 +1009,7 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
     }
 }
 
-fn read_filesystem(root: &Scope<'_>, v: &mut Validator) -> Filesystem {
+fn read_filesystem(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Filesystem {
     let t = root.child(
         v,
         "filesystem",
@@ -963,7 +1024,11 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator) -> Filesystem {
     );
     let path_error = "expected a normalized absolute path or approved path variable";
     Filesystem {
-        default: t.choice(v, "default", &["deny"], "deny"),
+        default: if macos && !t.has("default") {
+            "deny".into()
+        } else {
+            t.choice(v, "default", &["deny"], "deny")
+        },
         read_only: sorted_strings(t.strings(v, "read_only", valid_path_expression, path_error)),
         read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && valid_path_expression(value), "expected a normalized absolute path or approved path variable other than the filesystem root")),
         deny: sorted_strings(t.strings(v, "deny", valid_path_expression, path_error)),
@@ -1039,7 +1104,16 @@ fn read_capabilities(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Opti
     })
 }
 
-fn read_syscalls(root: &Scope<'_>, v: &mut Validator) -> Syscalls {
+fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls {
+    if backend == "macos.seatbelt" && !root.has("syscalls") {
+        return Syscalls {
+            preset: Preset::AgentDefault,
+            additional_deny: Vec::new(),
+            action: Action::Errno,
+            notify: Vec::new(),
+        };
+    }
+
     let t = root.child(
         v,
         "syscalls",
@@ -1082,7 +1156,7 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator) -> Syscalls {
     }
 }
 
-fn read_network(root: &Scope<'_>, v: &mut Validator) -> Option<Network> {
+fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Option<Network> {
     if !root.has("network") {
         return None;
     }
@@ -1101,8 +1175,16 @@ fn read_network(root: &Scope<'_>, v: &mut Validator) -> Option<Network> {
     );
     let ingress_default = t.choice(v, "ingress_default", &["deny"], "deny");
     let dns = t.choice(v, "dns", &["controlled", "deny"], "deny");
-    let allow_private_destinations = t.boolean(v, "allow_private_destinations", "false");
-    let block_cloud_metadata = t.boolean(v, "block_cloud_metadata", "true");
+    let allow_private_destinations = if macos && !t.has("allow_private_destinations") {
+        false
+    } else {
+        t.boolean(v, "allow_private_destinations", "false")
+    };
+    let block_cloud_metadata = if macos && !t.has("block_cloud_metadata") {
+        true
+    } else {
+        t.boolean(v, "block_cloud_metadata", "true")
+    };
 
     let e = t.child(v, "egress", &["default", "allow"]);
     let default = e.choice(v, "default", &["deny", "allowlist"], "deny");
@@ -1320,7 +1402,7 @@ const BYTES: &[(&str, u64)] = &[
 const MILLISECONDS: &[(&str, u64)] = &[("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
 const PERCENT: &[(&str, u64)] = &[("%", 1)];
 
-fn read_resources(root: &Scope<'_>, v: &mut Validator) -> Resources {
+fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resources {
     let t = root.child(
         v,
         "resources",
@@ -1336,25 +1418,54 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator) -> Resources {
             "stderr_max",
         ],
     );
-    Resources {
-        cpu_max: t.quantity(v, "cpu_max", PERCENT, false, "100%"),
-        memory_max: t.quantity(v, "memory_max", BYTES, false, "512MiB"),
-        swap_max: t.quantity(v, "swap_max", BYTES, true, "0B"),
-        pids_max: t
-            .integer(v, "pids_max", 1..=i64::MAX, Some("64"))
-            .unwrap_or(0),
-        open_files_max: t
-            .integer(v, "open_files_max", 1..=i64::MAX, Some("256"))
-            .unwrap_or(0),
-        disk_max: t.quantity(v, "disk_max", BYTES, false, "2GiB"),
-        wall_time: t.quantity(v, "wall_time", MILLISECONDS, false, "2m"),
-        stdout_max: t.quantity(v, "stdout_max", BYTES, false, "2MiB"),
-        stderr_max: t.quantity(v, "stderr_max", BYTES, false, "2MiB"),
-    }
+    let mut resources = if backend == "macos.seatbelt" {
+        for field in [
+            "cpu_max",
+            "memory_max",
+            "swap_max",
+            "pids_max",
+            "open_files_max",
+            "disk_max",
+        ] {
+            t.prohibit(v, field, "cannot be enforced by macos.seatbelt");
+        }
+        Resources::default()
+    } else {
+        Resources {
+            cpu_max: t.quantity(v, "cpu_max", PERCENT, false, "100%"),
+            memory_max: t.quantity(v, "memory_max", BYTES, false, "512MiB"),
+            swap_max: t.quantity(v, "swap_max", BYTES, true, "0B"),
+            pids_max: t
+                .integer(v, "pids_max", 1..=i64::MAX, Some("64"))
+                .unwrap_or(0),
+            open_files_max: t
+                .integer(v, "open_files_max", 1..=i64::MAX, Some("256"))
+                .unwrap_or(0),
+            disk_max: t.quantity(v, "disk_max", BYTES, false, "2GiB"),
+            platform_limits: true,
+            ..Resources::default()
+        }
+    };
+    resources.wall_time = t.quantity(v, "wall_time", MILLISECONDS, false, "2m");
+    resources.stdout_max = t.quantity(v, "stdout_max", BYTES, false, "2MiB");
+    resources.stderr_max = t.quantity(v, "stderr_max", BYTES, false, "2MiB");
+    resources
 }
 
 fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
-    let t = root.child(v, "execution", &["process_model", "worker_pool"]);
+    let t = root.child(
+        v,
+        "execution",
+        &[
+            "process_model",
+            "worker_pool",
+            "allow_child_processes",
+            "exec_paths",
+        ],
+    );
+    let allow_child_processes = t
+        .has("allow_child_processes")
+        .then(|| t.boolean(v, "allow_child_processes", "false"));
     let process_model = t.choice(v, "process_model", &["fresh", "fork_cow"], "fresh");
     let worker_pool = if process_model == "fork_cow" || t.has("worker_pool") {
         if process_model == "fresh" {
@@ -1379,12 +1490,25 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
         None
     };
     Execution {
+        exec_paths: operations::list(&t, v, "exec_paths"),
         process_model,
+        allow_child_processes,
         worker_pool,
     }
 }
 
-fn read_workspace(root: &Scope<'_>, v: &mut Validator) -> Workspace {
+fn read_workspace(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Workspace {
+    if macos && !root.has("workspace") {
+        return Workspace {
+            mode: "none".into(),
+            source: None,
+            sandbox_path: None,
+            on_success: None,
+            on_failure: None,
+            conflict: None,
+            snapshot_before_run: None,
+        };
+    }
     const TRANSACTION_FIELDS: &[&str] = &[
         "source",
         "sandbox_path",
@@ -1428,7 +1552,18 @@ fn read_workspace(root: &Scope<'_>, v: &mut Validator) -> Workspace {
     }
 }
 
-fn read_secrets(root: &Scope<'_>, v: &mut Validator, network: Option<&Network>) -> Secrets {
+fn read_secrets(
+    root: &Scope<'_>,
+    v: &mut Validator,
+    network: Option<&Network>,
+    macos: bool,
+) -> Secrets {
+    if macos && !root.has("secrets") {
+        return Secrets {
+            default: "deny".into(),
+            grants: Vec::new(),
+        };
+    }
     let t = root.child(v, "secrets", &["default", "grants"]);
     let default = t.choice(v, "default", &["deny"], "deny");
     let grants = t.tables(
@@ -1492,7 +1627,17 @@ fn valid_provider_reference(value: &str) -> bool {
     })
 }
 
-fn read_audit(root: &Scope<'_>, v: &mut Validator) -> Audit {
+fn read_audit(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Audit {
+    if macos && !root.has("audit") {
+        return Audit {
+            enabled: true,
+            record_allowed: false,
+            record_denied: false,
+            record_process_events: true,
+            record_network_events: false,
+            redact_secrets: true,
+        };
+    }
     let t = root.child(
         v,
         "audit",
@@ -1515,7 +1660,14 @@ fn read_audit(root: &Scope<'_>, v: &mut Validator) -> Audit {
     }
 }
 
-fn read_updates(root: &Scope<'_>, v: &mut Validator) -> Updates {
+fn read_updates(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Updates {
+    if macos && !root.has("updates") {
+        return Updates {
+            static_change: "recreate".into(),
+            dynamic_change: "new_generation".into(),
+            emergency_action: "terminate".into(),
+        };
+    }
     let t = root.child(
         v,
         "updates",
@@ -1532,7 +1684,25 @@ fn read_backend(root: &Scope<'_>, v: &mut Validator, runtime_backend: &str) -> O
     if !root.has("backend") {
         return None;
     }
-    let b = root.child(v, "backend", &["microvm"]);
+    let b = root.child(v, "backend", &["microvm", "macos"]);
+    let macos = b
+        .table
+        .and_then(|table| table.get("macos"))
+        .and_then(|value| {
+            if runtime_backend != "macos.seatbelt" {
+                v.error(
+                    b.field("macos"),
+                    "requires runtime.backend = macos.seatbelt",
+                );
+            }
+            match value.clone().try_into::<seatbelt::Macos>() {
+                Ok(settings) => Some(settings),
+                Err(error) => {
+                    v.error(b.field("macos"), &error.to_string());
+                    None
+                }
+            }
+        });
     let microvm = b.has("microvm").then(|| {
         let t = b.child(
             v,
@@ -1570,9 +1740,11 @@ fn read_backend(root: &Scope<'_>, v: &mut Validator, runtime_backend: &str) -> O
             snapshot_mode: t.choice(v, "snapshot_mode", &["disabled"], "disabled"),
         }
     });
-    microvm.map(|options| Backend {
-        microvm: Some(options),
-    })
+    if microvm.is_none() && macos.is_none() {
+        None
+    } else {
+        Some(Backend { microvm, macos })
+    }
 }
 
 #[cfg(test)]
@@ -1580,7 +1752,7 @@ mod tests {
     use super::*;
 
     const PYTHON: &str = include_str!("../../../profiles/python-code.toml");
-    const MACOS: &str = include_str!("../../../profiles/macos/python-code.toml");
+    const MACOS: &str = include_str!("../../../profiles/macos/tool-execution.toml");
     const PRIVATE_SCOPES: &str = r#"
 process_view = "private"
 ipc_scope = "private"
@@ -1767,7 +1939,6 @@ rules = []
                 include_str!("../../../profiles/openclaw.toml"),
                 Preset::AgentDefault,
             ),
-            ("python-code", MACOS, Preset::CodeExecution),
         ];
         for (name, source, preset) in builtins {
             let doc =

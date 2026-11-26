@@ -138,20 +138,31 @@ impl Launcher {
         let mut err = Vec::new();
         let mut exceeded = false;
         let limit = control.output_limit();
-        let timeout = control.timeout();
+        let wall_time = plan.spec.wall_time;
+        let timeout = Some(
+            control
+                .timeout()
+                .map_or(wall_time, |job| job.min(wall_time)),
+        );
+        let stdout_max = plan.spec.stdout_max;
+        let stderr_max = plan.spec.stderr_max;
         let pump =
             |out: &mut Vec<u8>, err: &mut Vec<u8>, exceeded: &mut bool| -> io::Result<usize> {
                 let mut consumed = drain(
                     stdout.as_raw_fd(),
                     out,
-                    limit.saturating_sub(out.len() + err.len()),
+                    limit
+                        .saturating_sub(out.len() + err.len())
+                        .min(stdout_max.saturating_sub(out.len())),
                     exceeded,
                 )?;
                 if !*exceeded {
                     consumed += drain(
                         stderr.as_raw_fd(),
                         err,
-                        limit.saturating_sub(out.len() + err.len()),
+                        limit
+                            .saturating_sub(out.len() + err.len())
+                            .min(stderr_max.saturating_sub(err.len())),
                         exceeded,
                     )?;
                 }
@@ -290,6 +301,12 @@ impl Launcher {
             // the group is gone. Its prepared scratch can be discarded.
             plan.active = false;
         }
+        if started_at.is_some() && !plan.descendants_possible {
+            // The policy denies process-fork, so no descendant can escape the
+            // process group; the empty group is authoritative and the scratch
+            // is safe to discard.
+            plan.active = false;
+        }
         Ok(TaskOutcome {
             pid: started_at.map(|_| pid),
             reason,
@@ -304,7 +321,13 @@ impl Launcher {
             details: json!({
                 "enforcement_installed": started_at.is_some(),
                 "process_group_reaped": true,
-                "descendant_cleanup": if plan.active { "unconfirmed" } else { "no_payload" },
+                "descendant_cleanup": if started_at.is_none() {
+                    "no_payload"
+                } else if plan.descendants_possible {
+                    "unconfirmed"
+                } else {
+                    "not_applicable_no_fork"
+                },
                 "scratch_retained": plan.active,
                 "payload_exit_code": exit_code,
             }),

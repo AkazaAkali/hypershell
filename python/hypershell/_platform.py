@@ -20,3 +20,4 @@ def native_identity():
 
 
 TARGET, WHEEL_TAG = native_identity()
+DEFAULT_PROFILE = "macos-tool-execution" if sys.platform == "darwin" else "python-code"

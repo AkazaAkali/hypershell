@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const PROFILE: &str = include_str!("../../../profiles/macos/python-code.toml");
+const PROFILE: &str = include_str!("../../../tests/macos/private-views.toml");
 
 struct Fixture(PathBuf);
 

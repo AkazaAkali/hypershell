@@ -38,7 +38,7 @@ class ExecContracts(unittest.TestCase):
         self.managed = self.root / "managed"
         self.workspace.mkdir()
         self.managed.mkdir()
-        profile = ROOT / "profiles" / ("macos/python-code.toml" if MAC else "python-code.toml")
+        profile = ROOT / ("tests/macos/private-views.toml" if MAC else "profiles/python-code.toml")
         self.source = profile.read_text()
         if TARGET == "aarch64-unknown-linux-musl":
             self.source = self.source.replace(', "/lib64"', "")

@@ -288,3 +288,52 @@ fn runtime_shares_hash_and_lifecycle_without_a_native_backend() {
     assert_eq!(discarded.load(Ordering::Relaxed), 1);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
+    let fixture = Fixture::new();
+    let compiler = PolicyCompiler::new(None);
+    let registry =
+        BackendRegistry::new(vec![Arc::new(MockBackend(Arc::new(AtomicU32::new(0))))]).unwrap();
+    let runtime = Runtime::new(registry).unwrap();
+
+    for selected in ["linux.process", "auto"] {
+        let source = Fixture::source()
+            .replace(
+                "backend = \"linux.process\"",
+                &format!("backend = {selected:?}"),
+            )
+            .replace("TMPDIR = \"${SANDBOX_TMP}\"\n", "")
+            .replace(", \"${SANDBOX_TMP}\"", "");
+        for (section, value, field) in [
+            ("[execution]", "exec_paths = []", "execution.exec_paths"),
+            (
+                "[execution]",
+                "allow_child_processes = false",
+                "execution.allow_child_processes = false",
+            ),
+        ] {
+            let restricted = source.replace(section, &format!("{section}\n{value}"));
+            let declaration = PolicyDeclaration::parse(&restricted).unwrap();
+            let snapshot = compiler
+                .prepare(
+                    "test",
+                    &declaration,
+                    &fixture.context(),
+                    0,
+                    &JobRestrictions::default(),
+                )
+                .unwrap();
+            let error = runtime
+                .prepare(&JobSpec::new(Arc::new(snapshot), ["one"]))
+                .err()
+                .expect("an unsupported operation must reject the task");
+            assert!(
+                matches!(error, ExecutionError::Unsupported(ref reason)
+                if reason == &format!("linux.process cannot enforce {field}")),
+                "{error}"
+            );
+        }
+    }
+    runtime.shutdown().unwrap();
+}
