@@ -44,7 +44,9 @@ def _trusted_mode(info: os.stat_result, label: str, *, directory: bool = False) 
     # would allow pathname substitution and are rejected.
     sticky_root = directory and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
     if info.st_mode & 0o022 and not sticky_root:
-        raise RuntimeValidationError(f"{label} must not be group/other-writable (mode & 0022 must be zero)")
+        raise RuntimeValidationError(
+            f"{label} must not be group/other-writable (mode & 0022 must be zero); "
+            "fix the directory with `chmod g-w` (see docs/deployment.md on umask 0022)")
 
 
 def _mode_label(info: os.stat_result, label: str) -> str:
@@ -92,6 +94,18 @@ def _open_runtime(path: Path) -> int:
         raise RuntimeValidationError("runtime requires native little-endian LP64 Linux x86_64/AArch64 or macOS arm64")
     if not path.is_absolute() or ".." in path.parts:
         raise RuntimeValidationError("runtime path must be absolute; PATH lookup is disabled")
+    # Missing-binary probe for a clear remediation message. It runs before the
+    # strict ancestor walk so an absent runtime is not masked by unrelated
+    # ancestor-mode failures, and it never weakens validation: an existing
+    # file still goes through the full walk below.
+    try:
+        os.stat(path, follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise RuntimeValidationError(
+            f"native runtime {path} is missing: build the native release "
+            "(`cargo build --release --target <native-target>`) and stage it with "
+            "`python3 python/tools/stage_runtime.py --build` from the repository, "
+            "or install the platform wheel") from exc
     ancestor = Path("/")
     directory = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
