@@ -1,20 +1,18 @@
 # Python Sandbox 与 Executor
 
-`Sandbox` 和 `Executor` 通过 [proto=3](protocol.md) 使用包内的 `hypershell serve --stdio`。Linux 的命令和 Python 任务都由 Rust Runtime 安装隔离。SDK 在应用进程中校验任务参数并管理服务生命周期。macOS 当前能力见 [macOS 支持缺项](macos-support-gaps.md)。
+`Sandbox` 和 `Executor` 通过 [proto=3](protocol.md) 使用 `hypershell serve --stdio`。Linux 使用系统安装的 `/usr/bin/hypershell`，macOS 使用 wheel 内的 Runtime。SDK 在应用进程中校验任务参数并管理服务生命周期。macOS 当前能力见 [macOS 支持缺项](macos-support-gaps.md)。
 
 ## 安装
 
-需要 Python 3.11 或更高版本。原生 Linux x86_64 和 AArch64 开发环境可构建并暂存静态 Runtime。
+需要 Python 3.11 或更高版本。Linux 先安装发行版对应的 RPM 或 DEB，再在 venv 中安装同版本 wheel。Ubuntu 24.04 按部署需要安装 AppArmor 配套 DEB。完整命令见[部署说明](deployment.md#packaging-and-verification)。
 
 ```bash
-umask 0022
-python3 python/tools/stage_runtime.py --build
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e 'python[test]'
+python -m pip install ./dist/hypershell-0.1.0-py3-none-any.whl
 ```
 
-暂存工具校验本机构建产物，并原子更新包内 Runtime。导入 SDK 会用有界的 `--version` 子进程验证包内文件及版本。SDK 从固定的包路径加载 Runtime。启动服务时验证该文件和协议握手。构建路径、安装路径及 cgroup 委托见[部署说明](deployment.md)和[cgroup 委托](cgroup-delegate.md)。
+Linux 可先导入 SDK，首次启动 Runtime 时才验证系统二进制并执行协议握手。文件缺失时抛出 `RuntimeUnavailable` 并提示系统安装命令。macOS 在导入时验证包内 Runtime。真实执行所需的委托上下文见 [cgroup 委托](cgroup-delegate.md)。
 
 ## 选择策略并执行命令
 

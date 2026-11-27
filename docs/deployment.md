@@ -25,11 +25,12 @@ See Python's [venv documentation](https://docs.python.org/3/library/venv.html).
 The current build does not require `pkg-config`. `/usr/bin/strace` is required
 for `learn` and tests that exercise it, not for ordinary sandbox execution.
 
-On both Linux architectures, keep the README's `RUST_HOST` and linker `PATH`
-setup: `.cargo/config.toml` selects `rust-lld` by name. The `rust-docs` component
-provides `share/doc/rust/COPYRIGHT-library.html` for packaging notices. Compiling
-the executable can succeed without it, but repository wheel/sdist creation
-requires it and the license files for all locked Cargo dependencies.
+For manual Linux Cargo builds, keep the README's `RUST_HOST` and linker `PATH`
+setup. `.cargo/config.toml` selects `rust-lld` by name. The release script finds
+that linker in the active toolchain. Native RPM, DEB, and macOS wheel builds
+need `rust-docs` for `share/doc/rust/COPYRIGHT-library.html` and the license
+files for all locked Cargo dependencies. A Linux SDK wheel can build with the
+Python packaging tools alone.
 
 ## Trusted build and installation paths
 
@@ -39,11 +40,10 @@ there is no single umask shared by every Ubuntu or Debian installation.
 Changing umask only affects subsequently created paths. Copying an existing
 directory or extracting an archive can also preserve previously unsafe modes.
 
-The native executable and its ancestors must pass the SDK's owner, mode and
-symlink checks. Group/world-writable ancestors are refused, with the documented
-exception for root-owned sticky directories such as `/tmp`. Scratch paths have
-their own trusted-parent checks. A shared group-writable checkout is therefore
-not a suitable location for an SDK runtime bundle.
+On Linux the SDK verifies the real `/usr/bin/hypershell` executable and requires
+root ownership throughout its path. On macOS the same ownership, mode and
+symlink validation applies to the bundled runtime, where the current user may
+also own the files. Scratch paths have their own trusted-parent checks.
 
 On Linux, inspect the actual rejected path and each ancestor, for example with
 `namei -l /absolute/path/to/hypershell` and
@@ -86,24 +86,25 @@ an architecture flag or successful compilation is not an enforcement test.
 
 ## Offline installation from built artifacts
 
-The smallest offline deployment is a native wheel built and verified on a
-connected host of the same supported platform/architecture. Transfer that wheel
-through a trusted channel, verify its recorded checksum, create a fresh
-virtualenv on the destination and install it with no package index:
+For Linux, transfer the SDK wheel and the native package for the destination
+distribution and architecture. On Ubuntu, include the optional AppArmor DEB
+if the deployment requires it. Install the native packages using the commands
+in [Packaging and verification](#packaging-and-verification). Verify the
+recorded checksums from a trusted source, create a fresh virtualenv, and install
+the SDK with no package index:
 
 ```bash
 umask 0022
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index /absolute/path/to/hypershell-native.whl
+python -m pip install --no-index /absolute/path/to/hypershell-0.1.0-py3-none-any.whl
 ```
 
-Replace the example filename with the actual platform wheel. The SDK has no
-third-party runtime Python dependencies. Its wheel contains the runtime and
-notices and needs no Rust compiler on the destination. The destination still
-needs the documented kernel/delegation capabilities and, for Executor, the
-system CPython interpreter. A checksum establishes transfer integrity only
-when the expected value comes from a trusted source.
+Replace the example filename with the actual release wheel. On macOS, use the
+platform-specific wheel containing the native Runtime. The SDK has no third-party
+Python runtime dependencies. The destination still needs the documented
+kernel/delegation capabilities and, for Linux Executor, the system CPython
+interpreter.
 
 ## Offline source build
 
@@ -152,24 +153,16 @@ umask 0022
 export CARGO_NET_OFFLINE=true
 export PIP_NO_INDEX=1
 export PIP_FIND_LINKS="$PWD/wheelhouse"
-RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
-export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
-cargo build --frozen --release --target aarch64-unknown-linux-musl
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install build
-python -m build --wheel --outdir dist python
-python python/tools/verify_wheel.py dist/*.whl
+python tools/build_release.py --artifacts rpm wheel --arch aarch64
 ```
 
-For native x86_64 Linux, substitute `x86_64-unknown-linux-musl`; do not change
-the host-derived linker lookup. Cargo's offline setting also reaches the
-packaging backend's `cargo metadata` notice collection. An incomplete bundle
-fails instead of fetching missing dependencies. Cross-built executables can be
-transferred, but staging/packaging/verification still run on the matching native
-host and validate the fixed native release path. Finally run the same
-[profile/delegation checks](cgroup-delegate.md) and SDK smoke tests as an online
-installation.
+Select `deb wheel` for Ubuntu, and `--arch x86_64` for x86-64. Cargo's offline
+setting also applies to native notice collection. Run the same
+[profile/delegation checks](cgroup-delegate.md) and SDK smoke tests on the
+target distribution and architecture as for an online installation.
 
 ## Native macOS build
 
@@ -188,12 +181,53 @@ See [macOS support gaps](macos-support-gaps.md) for the implementation and valid
 
 ## Packaging and verification
 
-From a built checkout:
+Run from the repository root with Python 3.11 or newer. Wheel builds need
+`python -m pip install build`. RPM builds need `rpmbuild` and `rpm`, and DEB
+builds need `dpkg-deb`. For native Linux packages, install the Rust target, for
+example `rustup target add aarch64-unknown-linux-musl`, and `rustup component add rust-docs`.
 
 ```bash
-python -m pip install build
-python -m build --wheel --outdir dist python
-python python/tools/verify_wheel.py dist/*.whl
+python tools/build_release.py --artifacts rpm deb wheel --arch aarch64
+python tools/build_release.py --artifacts deb --arch amd64 --output dist/ubuntu
+python tools/build_release.py --artifacts wheel --output dist/sdk
 ```
 
-The wheel bundles a checked native runtime and needs no Rust compiler at install time. Repository builds collect locked Cargo dependency notices and the build toolchain's standard-library notices (including musl portions), so `rust-docs` must be installed and the build may fetch locked dependencies for other targets. Both wheel and sdist retain these notices, and wheel verification also rejects missing or stale Python modules. Rebuild to refresh them when dependencies or the toolchain change. Standalone runtime distributions must carry the same notices alongside the binary.
+`--artifacts` accepts one or more of `rpm`, `deb`, and `wheel`. For native
+Linux packages `--arch` defaults to the host architecture. Build output defaults
+to `dist/`. The script builds the Linux ELF once per invocation, packages the
+selected formats, verifies the packages, and prints SHA-256 digests. Use
+`--no-isolation` for a prepared Python build environment. On native arm64 macOS,
+`--artifacts wheel` builds and verifies the bundled Seatbelt Runtime wheel.
+
+Install the same release of the system package and SDK. These commands use
+x86-64 packages from release `0.1.0`. Substitute the filenames printed by your build.
+
+```bash
+# openEuler
+sudo dnf install ./dist/hypershell-0.1.0-1.x86_64.rpm
+
+# Ubuntu
+sudo apt install ./dist/hypershell_0.1.0-1_amd64.deb
+sudo apt install ./dist/hypershell-apparmor_0.1.0-1_all.deb
+
+# SDK virtualenv, on either Linux distribution
+python -m pip install ./dist/hypershell-0.1.0-py3-none-any.whl
+```
+
+The Ubuntu companion is opt-in. It attaches to `/usr/bin/hypershell` and is
+intended for hosts using Ubuntu's AppArmor user namespace restriction. Its
+local overrides go in `/etc/apparmor.d/local/usr.bin.hypershell`. On shared
+hosts, follow [Ubuntu's guidance on restricting unprivileged profile changes](https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007).
+
+The system package lets CLI and all SDK virtualenvs use one Runtime. Upgrade or
+roll back the matching wheel and native package together. Importing the SDK
+on a supported Linux host works with just the wheel; the first service launch
+checks the binary and reports the installation command if it is absent.
+
+Validate on the target OS as an ordinary user in the deployment's cgroup
+delegation context. Check the CLI and both `Sandbox.run` and `Executor.run`.
+On Ubuntu keep `kernel.apparmor_restrict_unprivileged_userns=1`, check the
+Runtime's AppArmor label, and verify that the granted profile refuses `learn`
+before it can launch a host command. Repeat the namespace probe without the
+companion to verify the default refusal path, and check that a wheel without a
+system Runtime or with a mismatched Runtime produces the expected SDK error.

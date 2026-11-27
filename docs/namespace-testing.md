@@ -153,7 +153,7 @@ cargo test -p hypershell-core --target "$TARGET" --test policy --test readiness
 systemd-run --user --wait --pipe --collect --setenv=PATH="$PATH" \
   --working-directory="$PWD" cargo test --workspace --target "$TARGET" --all-features
 
-# 4. 构建并安装匹配本次源码的 SDK Runtime。
+# 4. 构建匹配本次源码的 Runtime，并安装可编辑的 Python SDK。
 cargo build --locked --release --target "$TARGET"
 python3 -m venv .venv
 . .venv/bin/activate
@@ -161,10 +161,12 @@ python -m pip install -e 'python[test]'
 
 # 5. Python 与公共隔离集合也须在真实委托上下文执行。
 systemd-run --user --wait --pipe --collect --setenv=PATH="$PATH" \
+  --setenv=HYPERSHELL_TEST_RUNTIME="$PWD/target/$TARGET/release/hypershell" \
   --working-directory="$PWD" "$PWD/.venv/bin/python" -m pytest -q python/tests
 systemd-run --user --wait --pipe --collect --setenv=PATH="$PATH" \
   --working-directory="$PWD" "$PWD/.venv/bin/python" tests/isolation/run.py \
-  --build-native --require-capabilities --output target/isolation-namespace.json
+  --runtime "$PWD/target/$TARGET/release/hypershell" --build-native \
+  --require-capabilities --output target/isolation-namespace.json
 ```
 
 上述完整套件仍不能替代本文件的模式/环境矩阵；需新增矩阵驱动或针对性测试。macOS 在原生 macOS 26 arm64 runner 运行已有 Seatbelt 测试；只做 Darwin cross-check 不能宣称完成平台回归。测试报告逐项区分 PASS/FAIL/SKIP/NOT RUN，不以 exit 0 代替测试实际执行，不把缺少必需环境的 skip 记成安全通过。

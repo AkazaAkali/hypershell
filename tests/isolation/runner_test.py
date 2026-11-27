@@ -70,11 +70,12 @@ class AbiGuards(unittest.TestCase):
 
 class NativeArtifacts(unittest.TestCase):
     def setUp(self):
-        from hypershell.client import bundled_runtime_path
+        from hypershell.client import runtime_path
         self.directory = tempfile.TemporaryDirectory(prefix="hypershell-native-artifact-")
         self.addCleanup(self.directory.cleanup)
         self.binary = Path(self.directory.name) / "native-test"
-        shutil.copyfile(bundled_runtime_path(), self.binary)
+        configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
+        shutil.copyfile(configured or runtime_path(), self.binary)
         self.binary.chmod(0o755)
 
     def test_foreign_elf_rejected_without_listing_or_executing(self):

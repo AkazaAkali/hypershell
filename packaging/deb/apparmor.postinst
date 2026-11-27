@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+profile=/etc/apparmor.d/usr.bin.hypershell
+disabled=/etc/apparmor.d/disable/usr.bin.hypershell
+
+case "$1" in
+    configure|abort-remove|abort-deconfigure|abort-upgrade)
+        if [ -f "$profile" ] && [ ! -e "$disabled" ] && [ ! -L "$disabled" ] &&
+           aa-enabled --quiet; then
+            apparmor_parser -r -K "$profile"
+        fi
+        ;;
+esac

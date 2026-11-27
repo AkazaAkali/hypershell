@@ -10,7 +10,7 @@ description = "Python client for the Hypershell out-of-process runtime"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html"]
+license-files = ["LICENSE"]
 authors = [{ name = "Hypershell contributors" }]
 classifiers = ["Operating System :: POSIX :: Linux", "Operating System :: MacOS :: MacOS X", "Programming Language :: Python :: 3", "Programming Language :: Rust"]
 
@@ -25,12 +25,13 @@ test = ["pytest>=8"]
 [tool.setuptools.dynamic]
 version = {file = "VERSION"}
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["hypershell*"]
-
-[tool.setuptools.package-data]
-hypershell = ["bin/hypershell", "bin/runtime-origin.json"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

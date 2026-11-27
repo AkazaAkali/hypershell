@@ -21,11 +21,12 @@ cargo build --release --target aarch64-unknown-linux-musl
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e 'python[test]'
+export HYPERSHELL_TEST_RUNTIME="$PWD/target/aarch64-unknown-linux-musl/release/hypershell"
 python tests/contracts/test_exec.py -v
 python -m pytest -q python/tests
 ```
 
-The editable build stages the release runtime. SDK tests need a valid bundled runtime even for import. On native Linux x86_64, use `x86_64-unknown-linux-musl` instead of the AArch64 musl target; keep the host-derived `RUST_HOST` / linker `PATH` lines unchanged. On native macOS 26 arm64, use `aarch64-apple-darwin` instead of the musl target, omit the Linux linker setup, and also run `python tests/macos/test_seatbelt.py -v`.
+Linux editable installs contain the SDK. Tests can use the local release build via `HYPERSHELL_TEST_RUNTIME`. An installed SDK normally opens `/usr/bin/hypershell`. On native Linux x86_64, use `x86_64-unknown-linux-musl` for the Cargo commands and the test binary path. Keep the host-derived `RUST_HOST` and linker `PATH` lines unchanged. On macOS 26 arm64, use `aarch64-apple-darwin`, omit the Linux linker setup and `HYPERSHELL_TEST_RUNTIME`, and run `python tests/macos/test_seatbelt.py -v` as well.
 
 Linux default-profile integration tests require actual user cgroup delegation; first follow the [delegation diagnostics](docs/cgroup-delegate.md#先检查实际启动上下文). If a direct shell is outside the delegated tree, run the tests through the documented `systemd-run --user` wrapper, preserving the working directory and toolchain PATH. A successful user-service launch alone does not establish controller availability. Report capability skips explicitly. Never loosen production policy to make tests pass.
 
@@ -42,4 +43,4 @@ The design and mechanism documents under `docs/` describe current behavior; the 
 
 ## Distribution notices
 
-Repository package builds collect locked Cargo notices and the active Rust toolchain library copyright file. Install `rust-docs`; missing notices fail the build. Collection may download locked dependencies for other targets. Wheel verification checks both notice files, and sdist rebuilds preserve them without Cargo. When distributing the standalone runtime, include `python/THIRD_PARTY_NOTICES.txt` and `python/RUST_LIBRARY_COPYRIGHT.html` from that same build.
+Use [the release packaging script](docs/deployment.md#packaging-and-verification) to build the selected artifacts. Native packages and the macOS bundled wheel include locked Cargo notices and the active Rust toolchain library copyright file. Install `rust-docs` for those builds. Collection may download locked dependencies for other targets. Linux SDK wheels contain Python code and its license. If distributing a standalone native executable, include `THIRD_PARTY_NOTICES.txt` and `RUST_LIBRARY_COPYRIGHT.html` from that same build.

@@ -19,5 +19,11 @@ def native_identity():
     raise RuntimeError("runtime requires native little-endian LP64 Linux x86_64/AArch64 or macOS arm64")
 
 
-TARGET, WHEEL_TAG = native_identity()
 DEFAULT_PROFILE = "macos-tool-execution" if sys.platform == "darwin" else "python-code"
+
+
+def __getattr__(name):
+    if name in ("TARGET", "WHEEL_TAG"):
+        target, wheel_tag = native_identity()
+        return target if name == "TARGET" else wheel_tag
+    raise AttributeError(name)

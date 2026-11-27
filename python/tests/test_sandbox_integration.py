@@ -48,13 +48,21 @@ def sdk_environment(tmp_path, monkeypatch):
     if sys.platform != "linux":
         pytest.skip("these SDK execution cases require the Linux backend")
     configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
-    runtime = Path(configured).resolve() if configured else client_module.bundled_runtime_path()
-    assert runtime.is_file(), f"missing real SDK test runtime at {runtime}"
+    runtime = Path(configured).resolve() if configured else client_module.runtime_path()
+    if not runtime.is_file():
+        message = f"missing real SDK test runtime at {runtime}"
+        if configured or os.environ.get("HYPERSHELL_REQUIRE_SDK_CGROUP"):
+            pytest.fail(message)
+        pytest.skip(message)
     for name in ("config", "managed-tmp"):
         (tmp_path / name).mkdir()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("TMPDIR", str(tmp_path / "managed-tmp"))
-    monkeypatch.setattr(client_module, "bundled_runtime_path", lambda: runtime)
+    def open_client():
+        return Client(binary=runtime if configured else None)
+
+    if configured:
+        monkeypatch.setattr("hypershell.sandbox.Client", open_client)
 
     services = []
     original_popen = subprocess.Popen
@@ -66,7 +74,7 @@ def sdk_environment(tmp_path, monkeypatch):
         return process
 
     monkeypatch.setattr(client_module.subprocess, "Popen", spawn)
-    yield {"root": tmp_path}
+    yield {"root": tmp_path, "client": open_client}
 
     leaked = []
     for process in services:
@@ -89,7 +97,7 @@ def unprivileged_execution(sdk_environment):
         if required:
             pytest.fail("system payload interpreter /usr/bin/python3 is unavailable")
         pytest.skip("system payload interpreter /usr/bin/python3 is unavailable")
-    with Client() as client:
+    with sdk_environment["client"]() as client:
         probe = client.handshake["probe"]
     probe = probe.get("details", probe)
     if not all(probe.get(key) is True for key in (
@@ -135,7 +143,7 @@ def test_required_deferred_control_is_rejected_after_registration(sdk_environmen
         'required_controls = ["identity"', 'required_controls = ["workspace", "identity"'
     )
     marker = root / "marker"
-    with Client() as client:
+    with sdk_environment["client"]() as client:
         policy = client.request("policy.register", source=source, workspace=str(root))
         assert len(policy["document_hash"]) == 64
         assert policy["policy_hash"] is None
@@ -151,7 +159,7 @@ def test_required_deferred_control_is_rejected_after_registration(sdk_environmen
 
 
 def test_registration_reference_is_instance_scoped(sdk_environment):
-    with Client() as client:
+    with sdk_environment["client"]() as client:
         policy = client.request("policy.register", profile="python-code")
         with pytest.raises(HypershellError, match="unknown") as error:
             client.request("job.run", argv=["/bin/true"], instance_id="Previous-service",

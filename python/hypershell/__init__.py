@@ -1,18 +1,20 @@
-"""Python client with a verified, package-local native runtime."""
+"""Python client for the verified Hypershell runtime."""
 
-from pathlib import Path
+import sys
 
 from ._version import VERSION as __version__
-from ._runtime import RuntimeValidationError, verified_runtime
-from .errors import RuntimeUnavailable
+from .errors import CleanupError, HypershellError, ProtocolError, RuntimeUnavailable
 
-try:
-    with verified_runtime(Path(__file__).resolve().parent / "bin" / "hypershell", __version__):
-        pass
-except RuntimeValidationError as exc:
-    raise RuntimeUnavailable(str(exc)) from exc
+if sys.platform == "darwin":
+    from ._runtime import RuntimeValidationError, verified_runtime
+    from .client import bundled_runtime_path
 
-from .errors import CleanupError, HypershellError, ProtocolError
+    try:
+        with verified_runtime(bundled_runtime_path(), __version__):
+            pass
+    except RuntimeValidationError as exc:
+        raise RuntimeUnavailable(str(exc)) from exc
+
 from .executor import Executor
 from .result import Result
 from .sandbox import Sandbox

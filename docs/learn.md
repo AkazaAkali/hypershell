@@ -8,6 +8,8 @@ hypershell learn --output FILE [--timeout SECONDS] [--] CMD [ARG...]
 
 **学习命令在当前用户权限下非隔离执行。只对已经信任的命令使用。** CLI 在执行前向 stderr 输出 `LEARNING RUN IS UNCONFINED` 警告。学习过程不安装 Landlock、seccomp 或私有 cgroup；被观测命令仍可读取宿主秘密、联网或修改宿主文件。不要用它探测不可信生成代码，也不要将 root 学习当作普通用户的权限证明。
 
+Ubuntu 的 `hypershell-apparmor` 配套包给系统 Runtime 授予 user namespace 权限。`learn` 在该 AppArmor 标签下会在启动宿主命令前返回 126。
+
 stdin 为 `/dev/null`，不支持交互输入。stdout/stderr 分别捕获、完成后回放，合计上限为 1 MiB；原始 trace 上限为 16 MiB。路径上限为 4,096 字节，唯一观测项和未完成 syscall 状态均有数量上限。超时、SIGINT/SIGTERM 或异常会终止并回收自有 tracer/后代，包括脱离原进程组的后代；清理未确认成功时不发布草稿。回收优先用 pidfd 钉住身份再发信号。解释器没有 `os.pidfd_open` 时，改为再次确认 `/proc` 中仍是自己的直接子进程，然后用数字 PID 发信号；确认和发信号之间该 PID 可能被系统复用，这条回退弱于 pidfd。collector 强制死亡时，tracer 的父死亡 SIGKILL 与 strace 的 EXITKILL 会终止正在追踪的进程；这不等于 collector 能完成正常回收和临时文件清理。超时和输出预算只是 collector 的收尾约束，并不是被执行命令的安全隔离或内存/磁盘限额。
 
 ## 草稿实际包含什么

@@ -36,7 +36,9 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
 
-安装 Python SDK 并运行最小沙箱：
+使用 `python tools/build_release.py --artifacts rpm deb wheel` 选择构建交付包。Linux 上先安装匹配版本的 RPM 或 DEB，再运行 SDK 示例。Ubuntu 24.04 默认策略阻止 user namespace 时，由管理员安装可选的 AppArmor 配套包。见[打包、安装与验收](docs/deployment.md#packaging-and-verification)。
+
+在虚拟环境安装 Python SDK 并运行最小沙箱：
 
 ```bash
 python3 -m venv .venv

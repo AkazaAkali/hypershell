@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from hypershell import Executor, HypershellError
-from hypershell.client import Client
 from test_sandbox_integration import assert_reaped, sdk_environment, unprivileged_execution
 
 
@@ -165,7 +164,7 @@ def test_startup_denial_never_runs_worker_user_code(unprivileged_execution):
 
 def test_invalid_worker_requests_fail_without_preparing_a_job(unprivileged_execution):
     root = unprivileged_execution["root"]
-    with Client() as client:
+    with unprivileged_execution["client"]() as client:
         registered = client.request("policy.register", profile="python-code", workspace=str(root))
         reference = {key: registered[key] for key in ("instance_id", "generation")}
         for fields in ({"path": "relative.py"}, {"call": "module:invalid!function"}):
@@ -179,7 +178,7 @@ def test_invalid_worker_requests_fail_without_preparing_a_job(unprivileged_execu
 
 @pytest.mark.parametrize("request_type", ["pool.ensure", "pool.drop"])
 def test_native_service_rejects_deferred_pool_requests(sdk_environment, request_type):
-    with Client() as client:
+    with sdk_environment["client"]() as client:
         with pytest.raises(HypershellError) as failure:
             client.request(request_type, profile="python-code")
         assert failure.value.code == "policy_unsupported"

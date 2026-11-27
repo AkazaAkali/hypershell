@@ -36,7 +36,9 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).
 
-Install the Python SDK and run a minimal sandbox:
+Build the requested release packages with `python tools/build_release.py --artifacts rpm deb wheel`. On Linux, install the matching RPM or DEB before running the SDK example. On Ubuntu 24.04, use the opt-in AppArmor package if the default policy blocks user namespaces. [Package installation and verification](docs/deployment.md#packaging-and-verification)
+
+Install the Python SDK in a virtualenv and run a minimal sandbox:
 
 ```bash
 python3 -m venv .venv

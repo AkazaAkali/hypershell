@@ -1,4 +1,4 @@
-"""Fail-closed package import, executable compatibility and pathname pinning."""
+"""Runtime discovery, executable compatibility and pathname pinning."""
 
 from __future__ import annotations
 
@@ -15,17 +15,27 @@ from types import SimpleNamespace
 import pytest
 
 from hypershell._runtime import (
-    RuntimeValidationError, _native_elf_machine, _trusted_mode, _macho_dependencies, validate_macho,
+    RuntimeMissingError, RuntimePermissionError, RuntimeValidationError,
+    _native_elf_machine, _trusted_mode, _macho_dependencies, validate_macho,
     expected_runtime_version, validate_elf, verified_runtime,
 )
 from hypershell._version import VERSION
-from hypershell.client import bundled_runtime_path
+from hypershell.client import bundled_runtime_path, runtime_path
+
+
+@pytest.fixture(scope="module")
+def native_runtime():
+    configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
+    path = Path(configured).resolve() if configured else runtime_path()
+    if not path.is_file():
+        pytest.skip("requires an installed runtime or HYPERSHELL_TEST_RUNTIME")
+    return path
 
 
 @pytest.fixture
-def runtime_copy(tmp_path):
+def runtime_copy(tmp_path, native_runtime):
     destination = tmp_path / "hypershell"
-    shutil.copyfile(bundled_runtime_path(), destination)
+    shutil.copyfile(native_runtime, destination)
     destination.chmod(0o755)
     return destination
 
@@ -38,20 +48,24 @@ def test_sdk_and_rust_version_mapping(sdk, expected):
     assert expected_runtime_version(sdk) == expected
 
 
-def test_import_and_version_probe_support_high_descriptors():
+def test_version_probe_supports_high_descriptors(native_runtime):
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1100:
         pytest.skip("requires at least 1100 file descriptors")
     command = '''
 import os, sys
+from pathlib import Path
 descriptors = []
 while not descriptors or descriptors[-1] < 1050:
     descriptors.append(os.open(os.devnull, os.O_RDONLY))
 sys.path.insert(0, sys.argv[1])
 import hypershell
+from hypershell._runtime import verified_runtime
+with verified_runtime(Path(sys.argv[2]), hypershell.__version__):
+    pass
 print(hypershell.__version__)
 '''
     process = subprocess.run(
-        [sys.executable, "-I", "-c", command, str(bundled_runtime_path().parents[2])],
+        [sys.executable, "-I", "-c", command, str(Path(__file__).resolve().parents[1]), str(native_runtime)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
     )
     assert process.returncode == 0, process.stderr.decode(errors="replace")
@@ -69,7 +83,7 @@ def test_valid_runtime_and_atomic_path_replacement_keep_pinned_inode(runtime_cop
         os.replace(replacement, runtime_copy)
         output = subprocess.check_output([str(runtime_copy), "--version"],
                                          executable=f"/proc/self/fd/{fd}", pass_fds=(fd,))
-    assert output == b"hypershell 0.1.0\n"
+    assert output == f"hypershell {expected_runtime_version(VERSION)}\n".encode()
 
 
 @pytest.mark.parametrize("mode", [0o644, 0o666, 0o775, 0o777])
@@ -143,6 +157,33 @@ def test_runtime_ancestor_trust_rules_are_unchanged(monkeypatch, uid, mode, allo
     else:
         with pytest.raises(RuntimeValidationError, match="writable"):
             _trusted_mode(info, "runtime ancestor /example", directory=True)
+
+
+def test_system_runtime_requires_root_control(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 501)
+    user = SimpleNamespace(st_uid=501, st_mode=0o100755)
+    root = SimpleNamespace(st_uid=0, st_mode=0o100755)
+    _trusted_mode(root, "runtime /usr/bin/hypershell", require_root=True)
+    _trusted_mode(user, "runtime /home/alice/hypershell")
+    with pytest.raises(RuntimePermissionError, match="owned by root"):
+        _trusted_mode(user, "runtime /usr/bin/hypershell", require_root=True)
+    with pytest.raises(RuntimePermissionError, match="owned by root"):
+        _trusted_mode(user, "runtime ancestor /usr/bin", directory=True, require_root=True)
+    root.st_mode = 0o041777
+    with pytest.raises(RuntimePermissionError, match="writable"):
+        _trusted_mode(root, "runtime ancestor /usr/bin", directory=True, require_root=True)
+
+
+def test_runtime_missing_is_distinct_from_dangling_symlink(tmp_path):
+    binary = tmp_path / "hypershell"
+    with pytest.raises(RuntimeMissingError, match=str(binary)):
+        with verified_runtime(binary, VERSION, check_version=False):
+            pass
+    binary.symlink_to(tmp_path / "absent")
+    with pytest.raises(RuntimeValidationError, match="symbolic links") as error:
+        with verified_runtime(binary, VERSION, check_version=False):
+            pass
+    assert not isinstance(error.value, RuntimeMissingError)
 
 
 def test_dynamic_runtime_and_wrong_version_are_rejected(runtime_copy):
@@ -246,8 +287,31 @@ def test_runtime_open_and_elf_validation_reject_unsupported_host(
                 operation()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux no longer requires a bundled runtime")
+def test_linux_import_is_lazy_without_a_runtime(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "hypershell"
+    shutil.copytree(source, tmp_path / "hypershell", ignore=shutil.ignore_patterns("bin", "__pycache__"))
+    command = '''
+import platform, subprocess, sys
+def no_spawn(*args, **kwargs):
+    raise AssertionError("import or construction started the Runtime")
+subprocess.Popen = no_spawn
+platform.machine = lambda: "riscv64"
+sys.path.insert(0, sys.argv[1])
+from hypershell import Sandbox, Executor
+Sandbox().close()
+Executor().close()
+'''
+    process = subprocess.run(
+        [sys.executable, "-I", "-c", command, str(tmp_path)],
+        capture_output=True, timeout=5,
+    )
+    assert process.returncode == 0, process.stderr.decode(errors="replace")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS still checks the bundle at import")
 @pytest.mark.parametrize("failure", ["missing", "permissions", "dynamic", "version", "symlink"])
-def test_import_checks_bundle_and_never_uses_path(tmp_path, failure):
+def test_macos_import_checks_bundle_and_never_uses_path(tmp_path, failure):
     source = bundled_runtime_path().parent.parent
     package = tmp_path / "hypershell"
     shutil.copytree(source, package, ignore=shutil.ignore_patterns("__pycache__"))

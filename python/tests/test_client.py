@@ -16,8 +16,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hypershell._runtime import RuntimeValidationError, verified_runtime
-from hypershell.client import Client, EXPECTED_RUNTIME_VERSION, MAX_FRAME_BYTES, MAX_REQUEST_ID, STDERR_TAIL_BYTES
+from hypershell._runtime import RuntimeMissingError, RuntimeValidationError, verified_runtime
+from hypershell.client import (
+    Client, EXPECTED_RUNTIME_VERSION, MAX_FRAME_BYTES, MAX_REQUEST_ID, STDERR_TAIL_BYTES, runtime_path,
+)
 from hypershell.errors import CleanupError, HypershellError, ProtocolError, RuntimeUnavailable
 
 
@@ -96,15 +98,48 @@ class ClientTests(unittest.TestCase):
             client.request("job.list")
         self.assertEqual(error.exception.code, "client_closed")
 
-    def test_missing_bundle_never_searches_path(self) -> None:
+    @unittest.skipUnless(sys.platform == "linux", "system runtime is Linux-only")
+    def test_missing_system_runtime_reports_install_hint_and_never_searches_path(self) -> None:
         executable = self.runtime("receive()")
-        with patch("hypershell.client.bundled_runtime_path",
-                   return_value=Path(self.temp.name) / "absent"), \
-                patch.dict(os.environ, {"PATH": str(executable.parent)}):
-            with self.assertRaises(RuntimeUnavailable) as error:
-                Client()
-        self.assertEqual(error.exception.code, "runtime_missing")
-        self.assertEqual(error.exception.exit_code, 125)
+        executable.rename(executable.with_name("hypershell"))
+        for release, command in (
+            ({"ID": "ubuntu", "ID_LIKE": "debian"}, "sudo apt install hypershell"),
+            ({"ID": "openeuler"}, "sudo dnf install hypershell"),
+            ({"ID": "example", "ID_LIKE": "rhel fedora"}, "sudo dnf install hypershell"),
+            ({}, "Install the matching Hypershell system package for this distribution"),
+        ):
+            with self.subTest(release=release), \
+                    patch("hypershell.client.verified_runtime", side_effect=RuntimeMissingError("missing")) as verify, \
+                    patch("hypershell.client.platform.freedesktop_os_release", return_value=release), \
+                    patch.dict(os.environ, {"PATH": str(executable.parent)}):
+                with self.assertRaises(RuntimeUnavailable) as error:
+                    Client()
+                verify.assert_called_once()
+                self.assertEqual(verify.call_args.args[0], Path("/usr/bin/hypershell"))
+                self.assertEqual(verify.call_args.kwargs, {"check_version": False, "require_root": True})
+                self.assertIn("/usr/bin/hypershell", str(error.exception))
+                self.assertIn(command, str(error.exception))
+                self.assertEqual(error.exception.code, "runtime_missing")
+                self.assertEqual(error.exception.exit_code, 125)
+
+    @unittest.skipUnless(sys.platform == "linux", "system runtime is Linux-only")
+    def test_system_runtime_permission_and_invalid_errors_do_not_suggest_installing(self) -> None:
+        for failure, code in (
+            (PermissionError("permission denied"), "runtime_permission"),
+            (RuntimeValidationError("wrong ELF architecture"), "runtime_invalid"),
+            (FileNotFoundError("descriptor unavailable"), "runtime_invalid"),
+        ):
+            with self.subTest(failure=failure), \
+                    patch("hypershell.client.verified_runtime", side_effect=failure), \
+                    patch("hypershell.client.platform.freedesktop_os_release",
+                          side_effect=AssertionError("not an installation problem")):
+                with self.assertRaises(RuntimeUnavailable) as error:
+                    Client()
+                self.assertEqual(error.exception.code, code)
+                self.assertIn(str(failure), str(error.exception))
+
+    def test_explicit_runtime_rejects_relative_missing_or_non_executable_paths(self) -> None:
+        executable = self.runtime("receive()")
         for path in (Path("hypershell"), Path(self.temp.name) / "missing"):
             with self.subTest(path=path), self.assertRaises(RuntimeUnavailable):
                 Client(path)
@@ -156,8 +191,11 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual(failure.exception.code, "runtime_missing")
 
     def test_native_client_uses_handshake_instead_of_version_process(self) -> None:
+        configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
+        if configured is None and not runtime_path().is_file():
+            self.skipTest("requires an installed runtime or HYPERSHELL_TEST_RUNTIME")
         with patch("hypershell._runtime._version", side_effect=AssertionError("extra exec")):
-            with Client() as client:
+            with Client(binary=Path(configured).resolve() if configured else None) as client:
                 self.assertEqual(client.handshake["version"], EXPECTED_RUNTIME_VERSION)
             self.assert_dead(client)
 

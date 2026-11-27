@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import hashlib
 import json
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -70,7 +71,7 @@ def parser():
     result.add_argument("--require-capabilities", action="store_true",
                         help="exit nonzero for any selected capability skip")
     result.add_argument("--runtime", type=Path,
-                        help="absolute trusted runtime artifact; defaults to the installed SDK runtime")
+                        help="absolute trusted runtime artifact (default: /usr/bin/hypershell)")
     native = result.add_mutually_exclusive_group()
     native.add_argument("--build-native", action="store_true",
                         help="build the current native Linux backend lib test")
@@ -476,14 +477,14 @@ def main():
     from hypershell import client
     from hypershell._runtime import verified_runtime
 
-    if args.runtime is not None:
-        client.bundled_runtime_path = lambda: args.runtime
-    runtime = client.bundled_runtime_path()
+    runtime = args.runtime if args.runtime is not None else client.runtime_path()
+    sdk_runtime = (patch("hypershell.sandbox.Client", lambda: client.Client(binary=runtime))
+                   if args.runtime is not None else nullcontext())
     native = build_native() if args.build_native else args.native_test
     checks = []
     with tempfile.TemporaryDirectory(prefix="hypershell-isolation-") as temporary:
         root = Path(temporary)
-        with task_environment(root), verified_runtime(runtime, client.VERSION) as runtime_fd:
+        with task_environment(root), sdk_runtime, verified_runtime(runtime, client.VERSION) as runtime_fd:
             def command(*arguments):
                 process = subprocess.run(
                     [str(runtime), *arguments],
