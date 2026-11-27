@@ -248,15 +248,15 @@ fn job_timeout_is_enforced() {
 }
 
 #[test]
-fn declared_resource_limit_is_parsed_without_reducing_the_job_output_budget() {
+fn declared_stream_limit_truncates_output_and_reclaims() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     let source = fs::read_to_string(&fixture.policy).unwrap();
     let source = source.replace("stdout_max = \"1MiB\"", "stdout_max = \"1B\"");
     fs::write(&fixture.policy, source).unwrap();
     let output = fixture.shell("printf deferred").output().unwrap();
-    code(&output, 0);
-    assert_eq!(output.stdout, b"deferred");
+    code(&output, 125);
+    assert_eq!(output.stdout, b"d");
 }
 
 #[test]
