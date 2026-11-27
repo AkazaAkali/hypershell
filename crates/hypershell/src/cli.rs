@@ -115,13 +115,14 @@ fn positive_value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<u64, &'s
 }
 
 fn parse(args: &[OsString]) -> Result<Command, &'static str> {
-    // Any --help/-h among the option region (before a `--` separator, so
-    // payload arguments like `run -- /bin/echo --help` stay untouched) wins
-    // over subcommand parsing: a typo'd flag must never shadow the reflex.
+    // A trailing --help/-h in the option region (before any `--` separator,
+    // so payload arguments like `run -- /bin/echo --help` stay untouched)
+    // wins over subcommand parsing: a typo'd flag must never shadow the
+    // reflex. A non-final --help keeps the strict usage-error convention.
     let option_region = args.split(|arg| arg == "--").next().unwrap_or_default();
     if option_region
-        .iter()
-        .any(|arg| arg == "--help" || arg == "-h")
+        .last()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
         return Ok(Command::Help);
     }
