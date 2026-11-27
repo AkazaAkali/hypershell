@@ -13,6 +13,6 @@
 
 ## 预热和复用
 
-当前 Worker 为单次新进程。旧的 COW 模板和可复用 Worker 池未接入 Policy v1。仍可解析 `execution.*` 的完整声明，执行模型和进程池字段在 T15 再接入。proto=3 中的显式池操作继续返回 `policy_unsupported`。
+当前 Worker 为单次新进程。旧的 COW 模板和可复用 Worker 池未接入 Policy v1。仍可解析 `execution.*` 的完整声明，执行模型和进程池字段留待后续版本接入。proto=3 中的显式池操作继续返回 `policy_unsupported`。
 
 SDK 用法见[Python Sandbox 与 Executor](python-sdk.md)。平台边界见[当前架构](architecture-current.md)和[macOS 支持缺项](macos-support-gaps.md)。
