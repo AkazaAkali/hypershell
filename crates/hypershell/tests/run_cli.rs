@@ -97,7 +97,7 @@ impl Fixture {
         let mut command = self.command();
         command
             .arg("run")
-            .arg("--policy")
+            .arg("--profile")
             .arg(&self.policy)
             .arg("--workspace")
             .arg(&self.workspace);
@@ -307,7 +307,7 @@ fn run_without_workspace_defaults_to_the_current_directory() {
     command
         .current_dir(&fixture.workspace)
         .arg("run")
-        .arg("--policy")
+        .arg("--profile")
         .arg(&fixture.policy)
         .args([
             "--",
@@ -434,7 +434,7 @@ fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
             .arg("--workspace")
             .arg(&fixture.workspace);
         if let Some(name) = selection {
-            command.args(["--policy", name]);
+            command.args(["--profile", name]);
         }
         let output = command
             .args([
@@ -465,7 +465,7 @@ fn builtin_python_profile_executes_python_on_a_delegated_host() {
         Path::new("/usr/bin/python3").is_file(),
         "native delegated CLI test needs Python"
     );
-    let output = fixture.command().args(["run", "--policy", "python-code", "--workspace"])
+    let output = fixture.command().args(["run", "--profile", "python-code", "--workspace"])
         .arg(&fixture.workspace)
         .args(["--", "/usr/bin/python3", "-c",
             "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"])
@@ -527,7 +527,7 @@ fn explicitly_selected_file_named_like_builtin_is_not_shadowed() {
     assert_eq!(shown.stdout, source.as_bytes());
     let output = fixture
         .command()
-        .args(["run", "--policy"])
+        .args(["run", "--profile"])
         .arg(&explicit)
         .arg("--workspace")
         .arg(&fixture.workspace)

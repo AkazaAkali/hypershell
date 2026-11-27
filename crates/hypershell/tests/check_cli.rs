@@ -283,7 +283,7 @@ fn help_works_for_every_subcommand_shape() {
         "profile init name --help",
         "policy check name --help",
         "backend capabilities --help",
-        "run --policy x --help",
+        "run --profile x --help",
         "serve --help",
         "help",
         "--help",

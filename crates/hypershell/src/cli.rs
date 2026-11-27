@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
+const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
                     \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
@@ -24,7 +24,7 @@ const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--stdin] [--
                     \x20      hypershell profile validate NAME_OR_PATH [--json]\n\
                     \x20      hypershell profile init NAME [--from NAME_OR_PATH] [--json]\n\
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
-                    \x20      hypershell backend capabilities --policy NAME_OR_PATH [--json] [context options]\n\
+                    \x20      hypershell backend capabilities --profile NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell serve --stdio [context options]\n\
                     \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)] [--agent-state ABSOLUTE_PATH]\n\
                     \x20      hypershell --version\n\
@@ -216,7 +216,6 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
         }
         [command, flags @ ..] if command == "run" => {
             const RUN_VALUED: &[&str] = &[
-                "--policy",
                 "--profile",
                 "--cwd",
                 "--audit-log",
@@ -241,7 +240,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             let mut restrictions = None;
             let mut flags = flags[..options_end].iter();
             while let Some(flag) = flags.next() {
-                if (flag == "--policy" || flag == "--profile") && profile.is_none() {
+                if flag == "--profile" && profile.is_none() {
                     profile = Some(value(&mut flags)?);
                 } else if flag == "--stdin" && !stdin {
                     stdin = true;
@@ -394,7 +393,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             parse_policy_report(selector, flags, action != "check")
         }
         [command, action, key, selector, flags @ ..]
-            if command == "backend" && action == "capabilities" && key == "--policy" =>
+            if command == "backend" && action == "capabilities" && key == "--profile" =>
         {
             parse_policy_report(selector, flags, true)
         }
@@ -584,7 +583,7 @@ mod cli_tests {
             ..
         } = parse(&tokens(&[
             "run",
-            "--policy",
+            "--profile",
             "python-code",
             "--timeout-ms",
             "2000",

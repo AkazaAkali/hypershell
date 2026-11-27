@@ -81,7 +81,7 @@ hypershell policy check "$draft" --json
 hypershell policy explain "$draft" --workspace "$work" --json
 
 # 两项检查通过后，显式选择该文件执行受限回归。
-hypershell run --policy "$draft" --workspace "$work" -- /usr/bin/python3 -I -S -c 'print("hello")'
+hypershell run --profile "$draft" --workspace "$work" -- /usr/bin/python3 -I -S -c 'print("hello")'
 ```
 
 人工编辑时逐项核对精确路径和必要访问类型，将确认的普通授权合入 `read_only` 或 `read_write` 列表。个别设备的授权使用 `devices_allow`。 `policy check` 验证声明，`policy explain` 准备并释放资源，受限执行回归验证实际命令。路径绑定和网络策略见[策略](policy.md)。

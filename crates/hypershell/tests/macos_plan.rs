@@ -104,7 +104,7 @@ fn unsupported_private_views_refuse_before_payload_and_scratch_even_without_requ
     let workspace = fixture.0.join("workspace");
     let output = fixture
         .cli()
-        .args(["run", "--policy"])
+        .args(["run", "--profile"])
         .arg(&policy)
         .arg("--workspace")
         .arg(&workspace)
