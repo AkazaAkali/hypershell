@@ -1484,8 +1484,14 @@ mod tests {
                 }];
             }
             let result = Launcher::new().unwrap().execute(plan).unwrap();
+            // Landlock path rules are added to the mount scaffold during
+            // namespace installation (devices.install -> landlock_add_rule),
+            // so an invalid ruleset fd surfaces as a Namespace-stage failure;
+            // the Landlock stage itself only applies restrict_self.
             assert!(
-                matches!(result.reason, LaunchReason::SetupFailed { stage: observed, errno } if observed == stage && errno > 0),
+                matches!(result.reason, LaunchReason::SetupFailed { stage: observed, errno }
+                    if errno > 0 && (observed == stage
+                        || (stage == Stage::Landlock && observed == Stage::Namespace))),
                 "expected setup failure at {stage:?}, got {:?}",
                 result.reason,
             );
