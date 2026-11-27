@@ -248,6 +248,31 @@ fn job_timeout_is_enforced() {
 }
 
 #[test]
+fn run_without_workspace_defaults_to_the_current_directory() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    // No --workspace: the trusted workspace binds to the current directory
+    // with identical validation, and the payload's working directory is that
+    // same binding.
+    let mut command = fixture.command();
+    command
+        .current_dir(&fixture.workspace)
+        .arg("run")
+        .arg("--policy")
+        .arg(&fixture.policy)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo written > marker.txt && cat marker.txt",
+        ]);
+    let output = command.output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"written\n");
+    assert!(fixture.workspace.join("marker.txt").is_file());
+}
+
+#[test]
 fn declared_stream_limit_truncates_output_and_reclaims() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
@@ -339,15 +364,19 @@ fn old_scratch_and_overlay_options_fail_before_execution() {
 }
 
 #[test]
-fn builtins_require_explicit_binding_and_fail_closed_when_the_host_is_unavailable() {
+fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
     let fixture = Fixture::new();
-    let unbound = fixture
+    // The workspace defaults to the current directory; a default the policy
+    // cannot accept (a read-only grant conflict on /usr) still fails closed
+    // before any payload runs.
+    let rejected = fixture
         .command()
+        .current_dir("/usr")
         .args(["run", "--", "/bin/true"])
         .output()
         .unwrap();
-    code(&unbound, 126);
-    assert!(String::from_utf8_lossy(&unbound.stderr).contains("WORKSPACE"));
+    code(&rejected, 126);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("profile rejected"));
 
     for selection in [None, Some("default"), Some("python-code")] {
         let mut command = fixture.command();

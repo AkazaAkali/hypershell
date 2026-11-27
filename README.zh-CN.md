@@ -30,9 +30,8 @@ rustup target add aarch64-unknown-linux-musl
 RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
-work="$(mktemp -d)"
 ./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run --workspace "$work" -- /bin/echo hello
+./target/aarch64-unknown-linux-musl/release/hypershell run -- /bin/echo hello
 ```
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。

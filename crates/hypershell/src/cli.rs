@@ -26,7 +26,7 @@ const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--cwd PATH] 
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell backend capabilities --policy NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell serve --stdio [context options]\n\
-                    \x20      context options: [--workspace ABSOLUTE_PATH] [--agent-state ABSOLUTE_PATH]\n\
+                    \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)] [--agent-state ABSOLUTE_PATH]\n\
                     \x20      hypershell --version\n\
                     \x20      hypershell --help";
 
@@ -452,7 +452,7 @@ fn main() -> ExitCode {
         };
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = match parse(&args) {
+    let mut command = match parse(&args) {
         Ok(command) => command,
         Err(error) => {
             if writeln!(io::stderr().lock(), "hypershell: {error}\n{USAGE}").is_err() {
@@ -461,6 +461,25 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // run/check bind the trusted workspace to the current directory when no
+    // explicit --workspace is given; the same binding validation (ownership,
+    // permissions, symlink resolution) applies to either source.
+    if let Some(options) = match &mut command {
+        Command::Run { options, .. } | Command::Check { options, .. } => Some(options),
+        _ => None,
+    } {
+        if options.workspace.is_none() {
+            match std::env::current_dir() {
+                Ok(directory) => options.workspace = Some(directory),
+                Err(error) => {
+                    eprintln!(
+                        "hypershell: default --workspace from the current directory failed: {error}"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
     // Workload commands need the delegated cgroup subtree; when started
     // outside it, enter the user manager first (Linux + systemd hosts).
     #[cfg(target_os = "linux")]

@@ -75,6 +75,21 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn check_without_workspace_defaults_to_the_current_directory() {
+    let fixture = Fixture::new();
+    // No --workspace: the binding resolves to the current directory instead
+    // of failing with a missing ${WORKSPACE} context.
+    let mut command = fixture.cli();
+    command
+        .current_dir(fixture.root.join("workspace"))
+        .args(["check", "--json"]);
+    let result = command.output().unwrap();
+    let report = json(&result);
+    assert_eq!(report["scope"], "policy_check");
+    fixture.scratch_empty();
+}
+
+#[test]
 fn check_prepares_or_refuses_without_claiming_installation_or_execution() {
     let fixture = Fixture::new();
     let mut previous_document = None;
@@ -151,10 +166,17 @@ fn reasons_and_empty_hash_are_observable_when_no_backend_meets_guest_kernel_boun
 #[test]
 fn schema_and_missing_binding_errors_precede_runtime_preparation() {
     let fixture = Fixture::new();
-    let result = fixture.cli().args(["check", "--json"]).output().unwrap();
+    // WORKSPACE now defaults to the current directory, so the missing-binding
+    // leg uses an AGENT_STATE reference without --agent-state.
+    let source = fs::read_to_string(&fixture.policy)
+        .unwrap()
+        .replace("${WORKSPACE}", "${AGENT_STATE}");
+    fs::write(&fixture.policy, source).unwrap();
+    let result = fixture.check(fixture.policy.to_str());
     assert_eq!(result.status.code(), Some(126), "{result:?}");
     assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("WORKSPACE"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("AGENT_STATE"));
+    fs::write(&fixture.policy, PROFILE).unwrap();
     for source in [
         PROFILE.replace("version = 1", "version = 2"),
         format!("{PROFILE}\n[network]\ningress_default = 'deny'\n"),
