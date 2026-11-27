@@ -219,7 +219,7 @@ def legacy_commands(release_tree, monkeypatch):
     setuptools.setup = lambda **kwargs: captured.update(kwargs)
     monkeypatch.setitem(sys.modules, "setuptools", setuptools)
     for name, base in [("setuptools.command.sdist", "sdist"),
-                       ("wheel.bdist_wheel", "bdist_wheel")]:
+                       ("setuptools.command.bdist_wheel", "bdist_wheel")]:
         module = ModuleType(name)
         setattr(module, base, object)
         monkeypatch.setitem(sys.modules, name, module)

@@ -71,7 +71,17 @@ impl Fixture {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        // The offline [network] declaration is what requests a private
+        // network namespace on Linux; identity capability scoping rejects
+        // network capabilities (e.g. CAP_NET_BIND_SERVICE) without one.
+        let declaration = PolicyDeclaration::parse(&format!(
+            "{source}\n[network]\ningress_default = \"deny\"\ndns = \"deny\"\n\
+             allow_private_destinations = false\nblock_cloud_metadata = true\n\
+             [network.egress]\ndefault = \"deny\"\nallow = []\n\
+             [network.tls]\nmode = \"passthrough\"\n\
+             [network.http]\nrules = []\n"
+        ))
+        .unwrap();
         let metadata = CompileContext {
             workspace: self.workspace.clone(),
             job_scratch: self.path.clone(),

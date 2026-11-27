@@ -32,7 +32,7 @@
   <rect x="401" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
   <text x="415" y="162" class="bt">Python SDK · python/hypershell</text>
   <text x="415" y="182" class="bd">Sandbox · Executor · Result</text>
-  <text x="415" y="198" class="bd">client（proto=2 传输）</text>
+  <text x="415" y="198" class="bd">client（proto=3 传输）</text>
   <rect x="758" y="138" width="341" height="76" rx="8" fill="#FFF6E8" stroke="#E0A44C" stroke-width="1.5"/>
   <text x="772" y="162" class="bt">策略预设 profiles/*.toml</text>
   <text x="772" y="182" class="bd">python-code · agent-base</text>
@@ -52,7 +52,7 @@
   <text x="58" y="390" class="bd">profile_cmd</text>
   <rect x="401" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
   <text x="415" y="332" class="bt">私有 stdio 服务</text>
-  <text x="415" y="354" class="bd">serve --stdio（proto=2 帧）</text>
+  <text x="415" y="354" class="bd">serve --stdio（proto=3 帧）</text>
   <text x="415" y="372" class="bd">cli_control · connection</text>
   <text x="415" y="390" class="bd">pty · 信号转发</text>
   <rect x="758" y="308" width="341" height="106" rx="8" fill="#E9F1FB" stroke="#4E7FB5" stroke-width="1.5"/>
@@ -91,7 +91,7 @@
   <text x="1129" y="532" class="bt">跨切面</text>
   <text x="1129" y="556" class="bd">filesystem（plain/scratch/workspace）</text>
   <text x="1129" y="574" class="bd">network · unix</text>
-  <text x="1129" y="598" class="bd">protocol（proto=2 schema）</text>
+  <text x="1129" y="598" class="bd">protocol（proto=3 schema）</text>
   <text x="1129" y="616" class="bd">control（Controller）· audit</text>
 
   <!-- Band 4: backends -->
@@ -131,7 +131,7 @@
   <!-- Arrows: entry -> binary -->
   <line x1="214" y1="214" x2="214" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
   <line x1="571" y1="214" x2="571" y2="306" stroke="#2b6cb0" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrowBlue)"/>
-  <text x="582" y="264" class="note" fill="#2b6cb0">proto=2 stdio</text>
+  <text x="582" y="264" class="note" fill="#2b6cb0">proto=3 stdio</text>
   <line x1="928" y1="214" x2="928" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
 
   <!-- binary -> core -->

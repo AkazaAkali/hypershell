@@ -8,7 +8,7 @@ _platform = _backend["native_wheel_platform"]()
 
 from setuptools import Distribution, setup
 from setuptools.command.sdist import sdist
-from wheel.bdist_wheel import bdist_wheel
+from setuptools.command.bdist_wheel import bdist_wheel
 
 
 def stage_notices():

@@ -1,4 +1,4 @@
-"""Bounded, sequential proto=2 transport to an owned Rust stdio service."""
+"""Bounded, sequential proto=3 transport to an owned Rust stdio service."""
 
 from __future__ import annotations
 

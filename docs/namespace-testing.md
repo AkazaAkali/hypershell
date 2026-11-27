@@ -29,7 +29,7 @@ cgroup 必须有属于同一 UID 的 `user@<uid>.service` 祖先。
 
 本次编码任务按用户要求仅进行编译检查，不运行单元测试、集成测试、CLI `check`、隔离探测或安全验证。本文是交给后续 Agent 的待执行清单；所有运行时场景初始状态均为 **未验证**。编译成功只说明相应目标的代码能构建，不能证明 namespace 隔离安全、默认 profile 可运行或旧测试已适配。
 
-交接时已完成的编译检查（2026-11-12）：`cargo check --locked --workspace --all-targets` 通过；`cargo build --locked --workspace --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl` 通过；`python3 -m py_compile python/_zygote/template.py` 通过。`--all-targets` 只编译测试代码，没有运行测试；AArch64 为交叉构建，没有执行产物。上述结果不包含 macOS 运行验证。
+交接时已完成的编译检查（2026-11-12）：`cargo check --locked --workspace --all-targets` 通过；`cargo build --locked --workspace --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl` 通过。`--all-targets` 只编译测试代码，没有运行测试；AArch64 为交叉构建，没有执行产物。上述结果不包含 macOS 运行验证。
 
 ## 1. 接手范围与最终判据
 
@@ -62,7 +62,6 @@ cgroup 必须有属于同一 UID 的 `user@<uid>.service` 祖先。
 | `crates/hypershell-core/src/execution/mod.rs` 测试区域 | 检查基于 `!probe.landlock_ok` 的旧跳过条件，拆分 namespace 基础测试与 Landlock 专用测试。 |
 | `tests/isolation/run.py` | `Collection.ready()` 当前按 Landlock/ABI3 gate，需改为 namespace 基础条件；报告增加模式与实际增强状态，提供同套 payload 的 off/auto-unavailable 运行入口。 |
 | `tests/isolation/run.py` 的 P01 | 路径拒绝允许该场景合理的 ENOENT/EROFS/EACCES，并验证宿主正向控制、沙箱操作失败及受控文件内容未变。 |
-| `python/tests/test_zygote_template.py` | clone 指令改为 schema 2、变长 FD 布局、可选 ruleset、namespace spec；模板的启动/fork/spare 等控制消息仍使用各自既有 schema，不能全部改成 2。 |
 | `crates/hypershell-core/tests/zygote_pool.rs` 与 zygote 内部测试 | diagnostics 的 namespace 必须为 true，Landlock 应等于所选模式的实际启用状态；FD 数、阶段故障与错误响应同步更新。 |
 | policy/readiness/audit/CLI/macOS 测试 | 检查默认 auto、序列化默认值、namespace_ok、残留风险与报告字段；macOS 构建和已有 Seatbelt 行为不得受 Linux 条件编译影响。 |
 

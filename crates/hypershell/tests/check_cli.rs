@@ -250,3 +250,30 @@ fn check_output_failures_override_readiness_exit_codes() {
     assert_eq!(usage.status.code(), Some(125));
     assert!(usage.stdout.is_empty());
 }
+
+#[test]
+fn help_works_for_every_subcommand_shape() {
+    for args in [
+        "check --help",
+        "check -h",
+        "profile list --help",
+        "profile show name --help",
+        "profile init name --help",
+        "policy check name --help",
+        "backend capabilities --help",
+        "run --policy x --help",
+        "serve --help",
+        "help",
+        "--help",
+    ] {
+        let output = run(&args.split(' ').collect::<Vec<_>>());
+        assert_eq!(output.status.code(), Some(0), "args: {args}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("usage: hypershell run"), "args: {args}");
+        assert!(text.contains("hypershell --help"), "args: {args}");
+    }
+
+    // `--` starts the payload: a later --help belongs to the workload, not the CLI.
+    let payload = run(&["--version", "--", "--help"]);
+    assert_eq!(payload.status.code(), Some(2), "{payload:?}");
+}
