@@ -30,8 +30,6 @@ TMPDIR = "${SANDBOX_TMP}"
 read_only = ["/System", "/usr/bin", "/bin"]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
-devices_default = "deny"
-devices_allow = []
 
 [isolation]
 process_view = "private"
