@@ -112,6 +112,11 @@ fn payload_boundary(
         }
         let token = flags[index].to_str();
         if token.is_some_and(|token| valued.contains(&token)) {
+            // A value option at the end of the arguments is a missing value,
+            // not an empty payload: report it as such.
+            if index + 1 >= flags.len() {
+                return Err("option requires a value");
+            }
             index += 2;
             continue;
         }
@@ -634,8 +639,22 @@ mod cli_tests {
     #[test]
     fn run_dash_leading_unknown_tokens_stay_usage_errors() {
         assert!(parse(&tokens(&["run", "--nope", "/bin/echo"])).is_err());
-        assert!(parse(&tokens(&["run", "--profile"])).is_err());
         assert!(parse(&tokens(&["run"])).is_err());
+    }
+
+    #[test]
+    fn run_valueless_trailing_options_report_missing_values() {
+        // A trailing option without its value must not be misreported as a
+        // missing executable.
+        assert_eq!(parse(&tokens(&["run", "--profile"])).err(), Some("option requires a value"));
+        assert_eq!(
+            parse(&tokens(&["run", "--cwd", "--", "/bin/true"])).err(),
+            Some("option requires a nonempty value")
+        );
+        assert_eq!(
+            parse(&tokens(&["learn", "--output"])).err(),
+            Some("option requires a value")
+        );
     }
 
     #[test]
