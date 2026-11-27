@@ -1,6 +1,6 @@
 use hypershell_core::policy::{
-    CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
-    PolicyError,
+    v1::DevicesDefault, CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler,
+    PolicyDeclaration, PolicyError,
 };
 use hypershell_core::{
     backend::{
@@ -76,6 +76,79 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn linux_device_paths_are_compiled_separately_from_file_grants() {
+    let fixture = Fixture::new();
+    let mut source = Fixture::source().parse::<toml::Value>().unwrap();
+    let filesystem = source["filesystem"].as_table_mut().unwrap();
+    filesystem.insert("devices_default".into(), "deny".into());
+    filesystem.insert(
+        "devices_allow".into(),
+        toml::Value::Array(vec!["/dev/zero".into(), "/dev/null".into()]),
+    );
+    let declaration = PolicyDeclaration::parse(&toml::to_string(&source).unwrap()).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "test",
+            &declaration,
+            &fixture.context(),
+            0,
+            &JobRestrictions::default(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.fs().devices_default(), DevicesDefault::Deny);
+    assert_eq!(
+        snapshot.fs().devices_allow(),
+        [PathBuf::from("/dev/null"), PathBuf::from("/dev/zero")],
+    );
+    assert!(snapshot.fs().readonly().is_empty());
+    assert!(snapshot
+        .fs()
+        .writable()
+        .iter()
+        .all(|path| !path.starts_with("/dev")));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_device_tree_is_reserved_after_binding_and_alias_resolution() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.home = PathBuf::from("/dev");
+    std::os::unix::fs::symlink("/dev", context.workspace.join("alias")).unwrap();
+    let compiler = PolicyCompiler::new(None);
+
+    for path in ["${AGENT_STATE}/null", "${WORKSPACE}/alias/null"] {
+        let source = Fixture::optional_readonly(&[path]);
+        let declaration = PolicyDeclaration::parse(&source).unwrap();
+        let error = compiler
+            .prepare(
+                "test",
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, PolicyError::Invalid(msg) if msg.starts_with("filesystem.read_only_if_exists:"))
+        );
+    }
+
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: None,
+            read_write: None,
+            deny: vec![context.workspace.join("alias").to_str().unwrap().into()],
+        }),
+        ..JobRestrictions::default()
+    };
+    let error = compiler
+        .prepare("test", &Fixture::declaration(), &context, 0, &job)
+        .unwrap_err();
+    assert!(matches!(error, PolicyError::Invalid(msg) if msg.starts_with("job.filesystem.deny:")));
 }
 
 #[test]

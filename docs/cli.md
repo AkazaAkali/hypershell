@@ -10,7 +10,7 @@ hypershell policy explain python-code --workspace "$work" --json
 hypershell backend capabilities --policy python-code --workspace "$work" --json
 ```
 
-`policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --policy` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。
+`policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --policy` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。
 
 `profile list` 列出内置和用户 registry Profile。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH` 创建完整 v1 文件。 `profile validate` 走相同声明校验。
 
@@ -24,7 +24,7 @@ hypershell run --policy ./my-policy.toml --workspace "$work" --agent-state /path
 
 选择器接受内置名称、用户 registry 名称或显式文件路径。 `--` 后的 argv 保留原始字节。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。
 
-Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
+Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。Linux 的设备视图准备警告也会出现在运行报告中，实际安装后的设备警告可在 `run` 的 stderr 查看。
 
 Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。
 

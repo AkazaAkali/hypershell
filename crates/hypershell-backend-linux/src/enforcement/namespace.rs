@@ -22,8 +22,10 @@ use std::{
 
 mod alias;
 mod deny;
+mod devices;
 use alias::{Alias, RequestedAlias};
 use deny::DenyMounts;
+use devices::DevicePlan;
 
 const AT_EMPTY_PATH: u32 = 0x1000;
 /// `linux/fcntl.h` `AT_RECURSIVE`. Directory clones and attribute updates use it.
@@ -69,6 +71,8 @@ pub(crate) struct NamespacePlan {
     staging: Staging,
     grants: Vec<Grant>,
     deny_mounts: DenyMounts,
+    devices: DevicePlan,
+    landlock_abi: u32,
     scaffold: Vec<Scaffold>,
     aliases: Vec<Alias>,
     uid_map: Vec<u8>,
@@ -152,12 +156,6 @@ impl NamespacePlan {
                 };
                 let stat = stat_fd(source.as_raw_fd())?;
                 if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    if matches!(path.to_str(), Some("/dev/null" | "/dev/tty")) {
-                        return Err(invalid(format!(
-                            "namespace standard device cannot be an alias: {}",
-                            path.display()
-                        )));
-                    }
                     requested_aliases.push(RequestedAlias::resolve(path, &source, writable)?);
                     continue;
                 }
@@ -171,18 +169,7 @@ impl NamespacePlan {
                     )));
                 }
                 let directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
-                let device = match path.to_str() {
-                    Some("/dev/null") => is_device(&stat, 1, 3),
-                    Some("/dev/tty") => is_device(&stat, 5, 0),
-                    _ => false,
-                };
-                if matches!(path.to_str(), Some("/dev/null" | "/dev/tty")) && !device {
-                    return Err(invalid(format!(
-                        "namespace standard device has the wrong identity: {}",
-                        path.display()
-                    )));
-                }
-                if !directory && stat.st_mode & libc::S_IFMT != libc::S_IFREG && !device {
+                if !directory && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
                     return Err(invalid(format!(
                         "unsupported namespace grant object {}",
                         path.display()
@@ -214,7 +201,7 @@ impl NamespacePlan {
                     source,
                     writable,
                     directory,
-                    device,
+                    device: false,
                     nested_mount_count,
                 });
             }
@@ -297,6 +284,8 @@ impl NamespacePlan {
             staging: Staging::new()?,
             grants,
             deny_mounts: DenyMounts::default(),
+            devices: DevicePlan::default(),
+            landlock_abi: 0,
             scaffold,
             aliases,
             uid_map: format!("{uid} {uid} 1\n").into_bytes(),
@@ -304,6 +293,32 @@ impl NamespacePlan {
             isolation: 0,
             hostname: None,
         })
+    }
+
+    pub(super) fn configure_devices(
+        &mut self,
+        filesystem: &PreparedFilesystem,
+        terminal: Option<RawFd>,
+        memory_max: u64,
+    ) -> Result<(), LaunchError> {
+        let (mode, explicit) = filesystem.devices();
+        self.devices = DevicePlan::prepare(
+            mode,
+            explicit,
+            self.isolation & libc::CLONE_NEWIPC != 0,
+            filesystem.private_tmp_path().is_some(),
+            terminal,
+            Some(memory_max),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn configure_landlock(&mut self, abi: u32) {
+        self.landlock_abi = abi;
+    }
+
+    pub(super) fn devices_report(&self) -> serde_json::Value {
+        self.devices.report()
     }
 
     pub(crate) fn directory_grant_counts(&self) -> Vec<(String, usize)> {
@@ -504,11 +519,12 @@ impl NamespacePlan {
     /// The caller must exit immediately on error; descriptors created here are
     /// intentionally not wrapped in destructors on the post-fork path.
     pub(crate) unsafe fn install(&self) -> Result<(), i32> {
-        unsafe { self.install_with_mapping(|| Err(libc::ENOSYS)) }
+        unsafe { self.install_with_mapping(None, || Err(libc::ENOSYS)) }
     }
 
     pub(crate) unsafe fn install_with_mapping(
         &self,
+        landlock: Option<RawFd>,
         controller_mapping: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
         unsafe {
@@ -720,6 +736,26 @@ impl NamespacePlan {
                 libc::close(target);
                 libc::close(tree);
             }
+            let mask_source = self.staging.name.as_c_str();
+            let needs_mask_file = self.devices.needs_mask_file();
+            if needs_mask_file {
+                let fd = cvt(libc::openat(
+                    root,
+                    mask_source.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o000,
+                ) as libc::c_long)? as RawFd;
+                libc::close(fd);
+            }
+            self.devices
+                .install(root, landlock, self.landlock_abi, mask_source)?;
+            if needs_mask_file {
+                cvt(libc::unlinkat(root, mask_source.as_ptr(), 0) as libc::c_long)?;
+            }
             self.deny_mounts.install(root)?;
             for alias in &self.aliases {
                 alias.install(root)?;
@@ -756,6 +792,7 @@ impl NamespacePlan {
             for alias in &self.aliases {
                 libc::close(alias.source.as_raw_fd());
             }
+            self.devices.close_sources();
             libc::close(self.staging.directory.as_raw_fd());
             libc::close(self.staging.parent.as_raw_fd());
             Ok(())
@@ -808,6 +845,7 @@ unsafe fn write_map_at(directory: RawFd, path: &CStr, data: &[u8]) -> Result<(),
 fn validate_path(path: &Path) -> Result<(), LaunchError> {
     if !path.is_absolute()
         || path == Path::new("/")
+        || path.starts_with("/dev")
         || path.starts_with("/proc")
         || path.starts_with("/sys")
         || path

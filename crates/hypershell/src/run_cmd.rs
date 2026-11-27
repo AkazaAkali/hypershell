@@ -592,6 +592,15 @@ fn run_job(
     error_output.replay_after_signal = true;
     audit.after_cleanup();
     audit.exited(&job.snapshot, &result)?;
+    if result.enforcement_installed {
+        if let Some(warnings) =
+            result.enforcement.details["filesystem_devices"]["warnings"].as_array()
+        {
+            for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                writeln!(error_output, "hypershell: WARNING: {warning}")?;
+            }
+        }
+    }
     let stdout_result = output
         .write_all(&result.stdout)
         .and_then(|()| output.flush());

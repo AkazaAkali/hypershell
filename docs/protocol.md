@@ -32,7 +32,7 @@
 
 `job.run` 在非空 `argv`、Python `code`、绝对脚本 `path` 或函数 `call` 中恰选一项。可选的 `args` 仅用于 `call`。可选 `cwd` 使用已授权的绝对路径或策略保留变量表达式。`env` 提供任务环境变量，`identity.environment` 中固定的值受保护。`stdin` 可通过 Base64 提供最多 1 MiB 的任务输入。`timeout_ms` 是正整数毫秒，在 Linux 可收紧策略的 `wall_time`。`max_output_bytes` 控制 stdout 与 stderr 的合计预算，协议上限 1 MiB。Linux 同时执行策略的独立 `stdout_max` 与 `stderr_max`。
 
-`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝。填写绝对路径。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。能力和 syscall 字段使用精确注册名称，本次任务收紧只作用于本次准备。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
+`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝。填写绝对路径。在 Linux 上，三个普通路径列表均拒绝 `/dev` 及其子树，设备视图使用可信 profile 中的声明。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。能力和 syscall 字段使用精确注册名称，本次任务收紧只作用于本次准备。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
 | 请求 | 响应及效果 |
 |---|---|

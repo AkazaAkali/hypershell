@@ -194,14 +194,16 @@ pub(super) unsafe fn run(
                     };
                     let result = match stage {
                         Stage::Credentials => namespace.switch_identity(),
-                        Stage::Namespace => namespace.install_with_mapping(|| {
-                            // Cross-UID children cannot open their own
-                            // non-dumpable proc maps. The launcher pins this
-                            // exact trusted child and applies its prepared IDs.
-                            write_byte(fds.ready_write, b'U', fds.error_write, stage);
-                            read_byte(&fds, b'M', stage);
-                            Ok(())
-                        }),
+                        Stage::Namespace => {
+                            namespace.install_with_mapping(view.landlock_fd, || {
+                                // Cross-UID children cannot open their own
+                                // non-dumpable proc maps. The launcher pins this
+                                // exact trusted child and applies its prepared IDs.
+                                write_byte(fds.ready_write, b'U', fds.error_write, stage);
+                                read_byte(&fds, b'M', stage);
+                                Ok(())
+                            })
+                        }
                         Stage::Capabilities => namespace.install_capabilities(),
                         _ => Err(libc::EINVAL),
                     };

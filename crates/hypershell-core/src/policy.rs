@@ -96,6 +96,9 @@ pub struct FsPolicy {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
     deny: Vec<DirectoryDeny>,
+    devices_default: v1::DevicesDefault,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    devices_allow: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     active_readonly_if_exists: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +125,12 @@ impl FsPolicy {
     }
     pub fn deny(&self) -> &[DirectoryDeny] {
         &self.deny
+    }
+    pub fn devices_default(&self) -> v1::DevicesDefault {
+        self.devices_default
+    }
+    pub fn devices_allow(&self) -> &[PathBuf] {
+        &self.devices_allow
     }
     pub fn active_readonly_if_exists(&self) -> &[PathBuf] {
         &self.active_readonly_if_exists

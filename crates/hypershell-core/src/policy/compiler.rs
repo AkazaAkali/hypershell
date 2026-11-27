@@ -1,4 +1,7 @@
-use super::{v1::PolicyDocumentV1, *};
+use super::{
+    v1::{DevicesDefault, PolicyDocumentV1},
+    *,
+};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -189,6 +192,24 @@ fn validate_required_controls(document: &PolicyDocumentV1) -> Result<(), PolicyE
 
 impl PolicySnapshot {
     pub(crate) fn effective_hash(&self, backend: &str, effective: &serde_json::Value) -> String {
+        let devices_default = if backend == "linux.process" {
+            self.fs.devices_default()
+        } else {
+            DevicesDefault::Deny
+        };
+        let mut filesystem = json!({
+            "read_only_paths_hex": self.fs.readonly().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+            "read_write_paths_hex": self.fs.writable().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
+            "devices_default": devices_default,
+        });
+        if backend == "linux.process" && !self.fs.devices_allow().is_empty() {
+            filesystem["devices_allow_paths_hex"] = json!(self
+                .fs
+                .devices_allow()
+                .iter()
+                .map(|path| digest::path_bytes(path))
+                .collect::<Vec<_>>());
+        }
         digest::policy_hash(&json!({
             "backend": backend,
             "native": effective,
@@ -200,13 +221,7 @@ impl PolicySnapshot {
                     (key.to_string_lossy().into_owned(), digest::hex_bytes(value.as_encoded_bytes()))
                 }).collect::<BTreeMap<_, _>>(),
             },
-            "filesystem": {
-                "read_only_paths_hex": self.fs.readonly().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
-                "read_write_paths_hex": self.fs.writable().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
-                "default": self.declaration.filesystem.default,
-                "follow_symlinks": self.declaration.filesystem.follow_symlinks,
-                "devices_default": self.declaration.filesystem.devices_default,
-            },
+            "filesystem": filesystem,
             "isolation": self.declaration.isolation,
         }))
     }
@@ -235,21 +250,48 @@ fn compile_filesystem(
     job: Option<&JobFilesystemRestrictions>,
 ) -> Result<FsPolicy, PolicyError> {
     let fields = &document.filesystem;
-    if fields.follow_symlinks != "safe_only" || fields.devices_default != "deny" {
-        return Err(unsupported(
-            "unsupported filesystem symlink or device policy",
-        ));
-    }
-    let expand = |values: &[String]| {
+    let backend = document.runtime.backend.as_str();
+    let linux = backend == "linux.process" || (backend == "auto" && cfg!(target_os = "linux"));
+    let (devices_default, devices_allow) = if linux {
+        if fields.devices_default == DevicesDefault::All && !fields.devices_allow.is_empty() {
+            return Err(invalid(
+                "filesystem.devices_allow must be empty when devices_default is all",
+            ));
+        }
+        let allowed = fields
+            .devices_allow
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                if !v1::valid_linux_device_path(path, fields.devices_default) {
+                    return Err(invalid(format!(
+                        "filesystem.devices_allow[{index}]: expected a normalized absolute child of /dev outside reserved paths"
+                    )));
+                }
+                Ok(PathBuf::from(path))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (fields.devices_default, allowed)
+    } else {
+        (DevicesDefault::Deny, Vec::new())
+    };
+    let expand = |field: &str, values: &[String]| {
         values
             .iter()
-            .map(|text| bindings.path(text))
+            .map(|text| {
+                let path = bindings.path(text)?;
+                check_regular_filesystem_path(field, &path, linux)?;
+                Ok(path)
+            })
             .collect::<Result<BTreeSet<_>, _>>()
     };
-    let mut deny = expand(&fields.deny)?;
-    let mut readonly = expand(&fields.read_only)?;
-    let mut optional = expand(&fields.read_only_if_exists)?;
-    let mut writable = expand(&fields.read_write)?;
+    let mut deny = expand("filesystem.deny", &fields.deny)?;
+    let mut readonly = expand("filesystem.read_only", &fields.read_only)?;
+    let mut optional = expand(
+        "filesystem.read_only_if_exists",
+        &fields.read_only_if_exists,
+    )?;
+    let mut writable = expand("filesystem.read_write", &fields.read_write)?;
     if let Some(job) = job {
         if let Some(paths) = &job.read_only {
             (readonly, optional) = narrow_grants(
@@ -258,6 +300,7 @@ fn compile_filesystem(
                 &readonly,
                 &writable,
                 &optional,
+                linux,
             )?;
         }
         if let Some(paths) = &job.read_write {
@@ -267,9 +310,10 @@ fn compile_filesystem(
                 &writable,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
+                linux,
             )?;
         }
-        deny.extend(job_paths("job.filesystem.deny", &job.deny)?);
+        deny.extend(job_paths("job.filesystem.deny", &job.deny, linux)?);
     }
     if writable.contains(Path::new("/")) {
         return Err(invalid(
@@ -326,6 +370,8 @@ fn compile_filesystem(
         readonly,
         writable: verify(writable)?,
         deny,
+        devices_default,
+        devices_allow,
         active_readonly_if_exists,
         missing_readonly_if_exists,
         missing_denies,
@@ -340,10 +386,11 @@ fn narrow_grants(
     required: &BTreeSet<PathBuf>,
     writable: &BTreeSet<PathBuf>,
     optional: &BTreeSet<PathBuf>,
+    linux: bool,
 ) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), PolicyError> {
     let mut narrowed_required = BTreeSet::new();
     let mut narrowed_optional = BTreeSet::new();
-    for path in job_paths(field, paths)? {
+    for path in job_paths(field, paths, linux)? {
         if optional.contains(&path) && !required.contains(&path) {
             // Keeping an optional path explicitly must not make it required.
             narrowed_optional.insert(path);
@@ -438,11 +485,32 @@ fn resolve_directory_denies(
     Ok((deny, missing))
 }
 
-fn job_paths(path: &str, input: &[String]) -> Result<BTreeSet<PathBuf>, PolicyError> {
-    checked_set(path, input, |text| {
+fn check_regular_filesystem_path(field: &str, path: &Path, linux: bool) -> Result<(), PolicyError> {
+    // Preparation may need to handle missing paths, including a managed
+    // scratch root. A successful resolution additionally catches aliases to /dev.
+    if linux
+        && (path.starts_with("/dev")
+            || physical_location(path).is_ok_and(|target| target.starts_with("/dev")))
+    {
+        return Err(invalid(format!(
+            "{field}: {} is in the reserved /dev tree",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn job_paths(field: &str, input: &[String], linux: bool) -> Result<BTreeSet<PathBuf>, PolicyError> {
+    checked_set(field, input, |text| {
         text.starts_with('/') && v1::valid_path_expression(text)
+    })?
+    .into_iter()
+    .map(|path| {
+        let path = PathBuf::from(path);
+        check_regular_filesystem_path(field, &path, linux)?;
+        Ok(path)
     })
-    .map(|paths| paths.into_iter().map(PathBuf::from).collect())
+    .collect()
 }
 
 struct Bindings<'a> {

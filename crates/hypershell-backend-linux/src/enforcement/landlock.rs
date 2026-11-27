@@ -1,4 +1,4 @@
-//! Parent-only Landlock ruleset construction. No restriction is applied here.
+//! Landlock ruleset construction and extension. No restriction is applied here.
 //!
 //! The ABI 3 production contract deliberately excludes later network, ioctl,
 //! scope and audit fields, even when the current kernel supports them.
@@ -12,7 +12,7 @@ use std::{
     ffi::CString,
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::ffi::OsStrExt,
     },
     path::{Component, Path},
@@ -42,6 +42,52 @@ struct RulesetAttr {
 struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: i32,
+}
+
+pub(super) enum DeviceAccess {
+    DirectoryList,
+    Device,
+    Tree,
+}
+
+/// Extend the ruleset from a pinned object in the installed device view.
+///
+/// The caller must keep both descriptors live through this call. This executes
+/// in the trusted post-fork path and neither allocates nor reopens the path.
+pub(super) unsafe fn add_device_path(
+    ruleset: RawFd,
+    opened: RawFd,
+    access: DeviceAccess,
+    actual_abi: u32,
+) -> Result<(), i32> {
+    let handled = handled_access(actual_abi).map_err(|_| libc::EOPNOTSUPP)?;
+    let requested = match access {
+        DeviceAccess::DirectoryList => ACCESS_READ_DIR,
+        DeviceAccess::Device => ACCESS_READ_FILE | ACCESS_WRITE_FILE,
+        DeviceAccess::Tree => handled & !(DEVICE_CREATION | ACCESS_EXECUTE),
+    };
+    unsafe { add_path_rule(ruleset, opened, requested & handled) }
+}
+
+unsafe fn add_path_rule(ruleset: RawFd, opened: RawFd, access: u64) -> Result<(), i32> {
+    let attributes = PathBeneathAttr {
+        allowed_access: access,
+        parent_fd: opened,
+    };
+    // SAFETY: both descriptors are live and the kernel takes its own object reference.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset,
+            RULE_PATH_BENEATH,
+            &attributes,
+            0,
+        )
+    } < 0
+    {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    Ok(())
 }
 
 pub(super) fn compile(namespace: &NamespacePlan, actual_abi: u32) -> Result<OwnedFd, LaunchError> {
@@ -80,28 +126,21 @@ pub(super) fn compile(namespace: &NamespacePlan, actual_abi: u32) -> Result<Owne
             })?;
         }
         let directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
-        let attributes = PathBeneathAttr {
-            allowed_access: allowed_access(handled, writable, directory),
-            parent_fd: opened,
-        };
-        // SAFETY: the packed attribute contains a live O_PATH descriptor;
-        // the ruleset keeps its own object reference after this call.
-        if unsafe {
-            libc::syscall(
-                libc::SYS_landlock_add_rule,
+        // SAFETY: the plan and ruleset own both descriptors throughout this call.
+        unsafe {
+            add_path_rule(
                 ruleset.as_raw_fd(),
-                RULE_PATH_BENEATH,
-                &attributes,
-                0,
+                opened,
+                allowed_access(handled, writable, directory),
             )
-        } < 0
-        {
-            return Err(LaunchError::InvalidPlan(format!(
+        }
+        .map_err(|error| {
+            LaunchError::InvalidPlan(format!(
                 "cannot add Landlock path {}: {}",
                 path.display(),
-                io::Error::last_os_error()
-            )));
-        }
+                io::Error::from_raw_os_error(error)
+            ))
+        })?;
     }
     Ok(ruleset)
 }
@@ -349,6 +388,18 @@ mod tests {
             let namespace = NamespacePlan::prepare(&filesystem).unwrap();
             let ruleset = compile(&namespace, abi).unwrap();
             assert!(ruleset.as_raw_fd() >= 3);
+            let directory = open_path(&root).unwrap();
+            let device = open_path(Path::new("/dev/null")).unwrap();
+            let tree = open_path(&root.join("scratch")).unwrap();
+            for (path, access) in [
+                (directory, DeviceAccess::DirectoryList),
+                (device, DeviceAccess::Device),
+                (tree, DeviceAccess::Tree),
+            ] {
+                // SAFETY: the ruleset and each pinned path remain live during the syscall.
+                unsafe { add_device_path(ruleset.as_raw_fd(), path.as_raw_fd(), access, abi) }
+                    .unwrap();
+            }
             // SAFETY: the ruleset descriptor is live; F_GETFD has no argument.
             let flags = unsafe { libc::fcntl(ruleset.as_raw_fd(), libc::F_GETFD) };
             assert!(flags >= 0);

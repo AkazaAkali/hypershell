@@ -192,6 +192,23 @@ fn binding_state_does_not_change_document_hash_or_claim_execution() {
 }
 
 #[test]
+fn policy_check_warns_about_host_device_passthrough_without_probing() {
+    let fixture = Fixture::new();
+    let source =
+        source("all-devices").replace("devices_default = \"allow\"", "devices_default = \"all\"");
+    let path = fixture.write("all-devices.toml", &source);
+    let checked = fixture.run(&["policy", "check", path.to_str().unwrap(), "--json"]);
+    assert!(checked.status.success(), "{checked:?}");
+    let report = json(&checked);
+    assert_eq!(report["schema_valid"], true);
+    assert!(report.get("probe").is_none());
+    assert_eq!(report["enforcement_installed"], false);
+    assert!(report["warnings"][0]
+        .as_str()
+        .is_some_and(|warning| warning.contains("host /dev")));
+}
+
+#[test]
 fn required_deferred_fields_and_removed_input_report_structured_errors() {
     let fixture = Fixture::new();
     let text = format!(

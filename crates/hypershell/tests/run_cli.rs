@@ -348,7 +348,12 @@ fn builtins_require_explicit_binding_and_fail_closed_when_the_host_is_unavailabl
             command.args(["--policy", name]);
         }
         let output = command
-            .args(["--", "/bin/sh", "-c", "printf ok; printf ran > marker"])
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "test -c /dev/null && : > /dev/null && printf ok && printf ran > marker",
+            ])
             .output()
             .unwrap();
         if kernel().is_some() {

@@ -27,12 +27,11 @@ PATH = "/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
-default = "deny"
 read_only = ["/System", "/usr/bin", "/bin"]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
-follow_symlinks = "safe_only"
 devices_default = "deny"
+devices_allow = []
 
 [isolation]
 process_view = "private"

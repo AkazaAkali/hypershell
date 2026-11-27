@@ -103,7 +103,21 @@ def test_readonly_opath_and_failed_calls_never_grant():
 def test_device_annotation_keeps_only_exact_observed_path(kind, device):
     record = opened("/dev/null", "O_RDWR").replace(">\n", "<{} {}>>\n".format(kind, device))
     result = learn.parse_trace(record)
-    assert result["writable"] == ["/dev/null"]
+    assert result["devices"] == ["/dev/null"]
+    assert result["readonly"] == result["writable"] == []
+
+
+def test_other_device_paths_do_not_become_grant_suggestions():
+    off_tree_device = opened("/somewhere/node").replace(">\n", "<char 1:3>>\n")
+    host_pty = opened("/dev/pts/3").replace(">\n", "<char 136:3>>\n")
+    trace = opened("/dev") + opened("/dev/plain", "O_RDWR") + host_pty + off_tree_device
+    result = learn.parse_trace(trace)
+    assert result["readonly"] == result["writable"] == result["devices"] == []
+    assert result["other_device_paths"] == ["/dev", "/dev/plain", "/dev/pts/3", "/somewhere/node"]
+    draft = learn.render_draft(result, BASELINE)
+    assert '# devices_allow = [\n# ]' in draft
+    assert '#   "/dev/plain"\n' in draft
+    assert tomllib.loads(draft) == expected_draft()
 
 
 def test_interleaved_unfinished_and_resumed_records_match_pid():
@@ -447,7 +461,8 @@ def test_real_null_device_annotation_is_exact_path(tmp_path, real_strace):
     result = run_collector(output, "f=open('/dev/null','w'); f.close()")
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     draft = output.read_text()
-    assert '#   "/dev/null",' in draft
+    assert '# devices_allow = [\n#   "/dev/null",\n# ]' in draft
+    assert tomllib.loads(draft) == expected_draft()
     assert "char 1:3" not in draft
 
 

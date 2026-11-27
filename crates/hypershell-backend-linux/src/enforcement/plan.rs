@@ -120,6 +120,7 @@ pub struct KernelEnforcementReport {
     pub filesystem_aliases: Vec<FilesystemAliasReport>,
     pub filesystem_read_only_if_exists: OptionalReadOnlyReport,
     pub filesystem_deny: serde_json::Value,
+    pub filesystem_devices: serde_json::Value,
     pub landlock_mode: LandlockMode,
     pub landlock_enabled: bool,
     pub landlock_reason: Option<String>,
@@ -351,6 +352,14 @@ impl LaunchPlan {
             task.hostname.clone(),
         )?;
         namespace.configure_identity(&subject)?;
+        namespace.configure_devices(
+            filesystem,
+            self.terminal
+                .as_ref()
+                .and_then(|terminal| terminal.slave.as_ref())
+                .map(std::os::fd::AsRawFd::as_raw_fd),
+            resources.memory_max,
+        )?;
         self.namespace = Some(namespace);
         let requirements = CapabilityRequirements::for_network_mode(net_mode);
         let mode = requirements.landlock;
@@ -410,6 +419,8 @@ impl LaunchPlan {
                 assessment.blockers
             )));
         }
+        self.namespace.as_mut().unwrap().configure_landlock(abi);
+        let filesystem_devices = self.namespace.as_ref().unwrap().devices_report();
         let ruleset = if enable_landlock {
             Some(super::landlock::compile(
                 self.namespace.as_ref().unwrap(),
@@ -506,10 +517,17 @@ impl LaunchPlan {
                 "status": "deferred",
                 "reason": "requires a managed workspace quota",
             }),
+            filesystem_devices: filesystem_devices.clone(),
             syscall_rules: syscalls.report(),
         });
+        let mut effective_devices = filesystem_devices;
+        effective_devices
+            .as_object_mut()
+            .unwrap()
+            .remove("warnings");
         self.effective = serde_json::json!({
-            "backend_revision": 7,
+            "backend_revision": 8,
+            "filesystem_devices": effective_devices,
             "architecture": std::env::consts::ARCH,
             "abi": "native",
             "identity": {

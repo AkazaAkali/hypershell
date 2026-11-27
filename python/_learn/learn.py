@@ -24,6 +24,8 @@ MAX_TRACE = 16 * 1024 * 1024
 MAX_OUTPUT = 1024 * 1024
 MAX_PATH = 4096
 MAX_ENTRIES = 4096
+# The draft copies the Linux python-code profile and its private /dev layout.
+MANAGED_DEV_ENTRIES = {"console", "core", "fd", "ptmx", "pts", "shm", "stderr", "stdin", "stdout"}
 CALLS = {"open", "openat", "openat2", "creat", "connect", "bind"}
 OPEN_FLAGS = {
     "O_RDONLY", "O_WRONLY", "O_RDWR", "O_PATH", "O_CLOEXEC", "O_CREAT",
@@ -165,6 +167,7 @@ def parse_trace(text):
     if len(text.encode("utf-8")) > MAX_TRACE:
         raise LearnError("trace exceeds limit")
     readonly, writable, network = set(), set(), set()
+    devices, other_device_paths = set(), set()
     pending, failures, calls = {}, 0, 0
     for line in text.splitlines():
         # -f normally prefixes a decimal PID; accept the bracket form as well.
@@ -239,12 +242,20 @@ def parse_trace(text):
                 if not any(token in {"O_RDONLY", "O_WRONLY", "O_RDWR", "O_PATH"} for token in tokens):
                     raise LearnError("missing open access mode")
                 is_write = bool(set(tokens) & {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_TMPFILE"})
-            (writable if is_write else readonly).add(path)
-        if len(readonly | writable) + len(network) > MAX_ENTRIES:
+            dev_entry = path[5:].partition("/")[0] if path.startswith("/dev/") else ""
+            if device and dev_entry and dev_entry not in MANAGED_DEV_ENTRIES:
+                devices.add(path)
+            elif device or dev_entry or path == "/dev":
+                other_device_paths.add(path)
+            else:
+                (writable if is_write else readonly).add(path)
+        if len(readonly | writable | devices | other_device_paths) + len(network) > MAX_ENTRIES:
             raise LearnError("too many observed entries")
     if pending:
         raise LearnError("unfinished trace at end of collection")
-    return {"readonly": sorted(readonly - writable), "writable": sorted(writable),
+    return {"readonly": sorted(readonly - writable - other_device_paths),
+            "writable": sorted(writable - other_device_paths),
+            "devices": sorted(devices), "other_device_paths": sorted(other_device_paths - devices),
             "network": [json.loads(item) for item in sorted(network)],
             "successful_calls": calls, "failed_calls": failures}
 
@@ -265,10 +276,14 @@ def render_draft(observations, baseline):
         "# Suggested filesystem observations (all inactive; preserve baseline when reviewing):",
         "# [filesystem]",
     ]
-    for kind, field in (("readonly", "read_only"), ("writable", "read_write")):
+    for kind, field in (("readonly", "read_only"), ("writable", "read_write"), ("devices", "devices_allow")):
         lines.append("# " + field + " = [")
         lines.extend("#   " + json.dumps(path, ensure_ascii=True) + "," for path in observations[kind])
         lines.append("# ]")
+    if observations["other_device_paths"]:
+        lines.extend(["", "# Other device-path observations without authorization suggestions:"])
+        lines.extend("#   " + json.dumps(path, ensure_ascii=True)
+                     for path in observations["other_device_paths"])
     lines.extend(["", "# Network observations leave the baseline isolation and rules unchanged.",
                   "# Successful endpoint observations only; no host/network rule is inferred:"])
     lines.extend("# " + json.dumps(item, ensure_ascii=True, sort_keys=True)

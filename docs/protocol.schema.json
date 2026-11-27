@@ -538,7 +538,7 @@
             "type": "string",
             "pattern": "^/"
           },
-          "description": "Replacement read-only grants, within existing authorized paths."
+          "description": "Replacement read-only grants within existing authorized paths, excluding /dev and its subtree on Linux."
         },
         "read_write": {
           "type": "array",
@@ -546,7 +546,7 @@
             "type": "string",
             "pattern": "^/"
           },
-          "description": "Replacement read-write grants, within existing writable paths."
+          "description": "Replacement read-write grants within existing writable paths, excluding /dev and its subtree on Linux."
         },
         "deny": {
           "type": "array",
@@ -554,7 +554,7 @@
             "type": "string",
             "pattern": "^/"
           },
-          "description": "Additional denies, combined with the policy's existing denies."
+          "description": "Additional denies combined with the policy's existing denies, excluding /dev and its subtree on Linux."
         }
       }
     }

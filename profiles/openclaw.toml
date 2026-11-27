@@ -27,13 +27,12 @@ PATH = "/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
-default = "deny"
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
 read_only_if_exists = ["/lib64"]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
-follow_symlinks = "safe_only"
-devices_default = "deny"
+devices_default = "allow"
+devices_allow = []
 
 [isolation]
 process_view = "private"

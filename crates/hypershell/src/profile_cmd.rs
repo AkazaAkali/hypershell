@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hypershell_core::{
     execution::{ExecutionBackend, JobSpec},
-    policy::{PolicyDeclaration, PolicyError},
+    policy::{v1::DevicesDefault, PolicyDeclaration, PolicyError},
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -165,6 +165,11 @@ pub fn policy_report(
         "task_context": if missing_bindings.is_empty() { "not_verified" } else { "unbound" },
         "execution": "not_verified",
     });
+    if document.filesystem.devices_default == DevicesDefault::All {
+        report["warnings"] = json!([
+            "On Linux, filesystem.devices_default = \"all\" requests device passthrough from the host /dev tree"
+        ]);
+    }
     let preparation = if !explain {
         Ok(())
     } else if !missing_bindings.is_empty() {

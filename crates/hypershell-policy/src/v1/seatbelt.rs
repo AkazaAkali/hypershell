@@ -74,7 +74,6 @@ mod tests {
     #[test]
     fn tool_profile_is_strict_and_backend_specific() {
         let profile = PolicyDocumentV1::parse(PROFILE).unwrap();
-        assert_eq!(profile.filesystem.default, "deny");
         assert_eq!(profile.preparation_entry(), "/usr/bin/wc");
         assert_eq!(
             profile.syscalls.preset,

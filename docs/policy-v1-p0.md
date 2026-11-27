@@ -13,7 +13,7 @@ T00a 已将 Schema、Core 和原生机制拆为独立 crate。Linux 与 macOS �
 | `identity.mode/uid/gid` | 模式和适用 UID/GID 组合校验 | Linux 普通用户、保留身份、同身份 dedicated 匹配。真实跨身份切换延期 |
 | `identity.clear_environment/inherit_environment/environment` | 校验初始环境组合、固定键和 Job 输入 | 启动环境快照、显式策略值与普通 Job 值合成。策略变量一次性展开 |
 | `identity.umask/working_directory` | umask 为整数 0 至 511。工作目录为绝对路径或认可变量 | 设置任务初始 umask，在最终视图验证 cwd 和命令。默认 cwd 与 Job 覆盖分开处理。直接 shebang 入口要求精确文件授权固定在私有路径骨架上 |
-| `filesystem.default/read_only/read_write/deny/follow_symlinks/devices_default` | 严格路径及保留标记校验。授权列表可被 Job 收窄 | Linux 私有文件视图、同路径挂载、只读属性、安全链接和设备边界。无法安全表达的嵌套 deny 拒绝 |
+| `filesystem.read_only/read_only_if_exists/read_write/deny/devices_default/devices_allow` | 严格校验普通路径及设备配置。普通授权列表可被 Job 收窄 | Linux 私有文件视图、同路径挂载、只读属性、安全链接和设备边界。无法安全表达的嵌套 deny 拒绝 |
 | `isolation.process_view/filesystem_view/network_view/ipc_scope/hostname_scope/user_scope` | 校验当前登记的各视图 | Linux 独立 PID、mount、network、IPC、UTS 和 user namespace，验证 PID 1 回收。macOS 按能力差异拒绝无法落实的视图 |
 | `capabilities.linux.drop/add` | 精确名称、重复和 `ALL` 组合校验，支持 Job drop | 计算最终集合。空集合安装并核验，非空集合延期 |
 | `syscalls.preset/additional_deny/action/notify` | 规范名称、预设、动作和组合校验。Job 仅可增加拒绝 | `agent-default` 和 `code-execution` 生效。按目标 ABI 处理范围、异常编号、兼容和动作。非空 notify 及 strict/custom 拒绝执行 |

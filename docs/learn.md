@@ -19,7 +19,7 @@ stdin 为 `/dev/null`，不支持交互输入。stdout/stderr 分别捕获、完
 | `open` / `openat` / `openat2` / `creat` | 返回 FD 对应的绝对路径，按访问标志分为 readonly/writable 建议 | 不自动提升为父目录、工作区或 HOME 授权；失败尝试不变成授权 |
 | `connect` / `bind` | 成功连接/绑定的地址族和端点注释 | 仅生成注释，不生成 `[network]` |
 
-路径会排序、去重，同一路径有写观测时归入 writable。返回 FD 路径可以反映符号链接解析后的目标，但观测与后续运行之间仍可能有路径替换和文件系统变化；它不是固定 FD 的策略授权证明。目录规则、设备、ioctl 和创建/删除所需权限仍需人工判断。
+普通路径会排序、去重，同一路径有写观测时归入 writable。带字符或块设备注解且适用于内置配置的 `/dev` 节点列入 `devices_allow` 注释。其他 `/dev` 路径、宿主 PTY 和 `/dev` 外的设备路径只作为观测列出。返回 FD 路径可以反映符号链接解析后的目标，但观测与后续运行之间仍可能有路径替换和文件系统变化；它不是固定 FD 的策略授权证明。目录规则、设备、ioctl 和创建/删除所需权限仍需人工判断。
 
 成功网络记录当前支持 `AF_INET`、`AF_INET6` 和 `AF_UNIX`。遇到未知、截断或不支持的 trace 格式会返回 125，不发布部分草稿；这不是兼容任意 strace 版本或地址族的解析器。
 
@@ -31,6 +31,8 @@ stdin 为 `/dev/null`，不支持交互输入。stdout/stderr 分别捕获、完
 #   "/example/observed-file",
 # ]
 # read_write = [
+# ]
+# devices_allow = [
 # ]
 ```
 
@@ -82,4 +84,4 @@ hypershell policy explain "$draft" --workspace "$work" --json
 hypershell run --policy "$draft" --workspace "$work" -- /usr/bin/python3 -I -S -c 'print("hello")'
 ```
 
-人工编辑时逐项核对精确路径和必要访问类型，将确认的授权合入现有 `read_only` 或 `read_write` 列表。 `policy check` 验证声明，`policy explain` 准备并释放资源，受限执行回归验证实际命令。路径绑定和网络策略见[策略](policy.md)。
+人工编辑时逐项核对精确路径和必要访问类型，将确认的普通授权合入 `read_only` 或 `read_write` 列表。个别设备的授权使用 `devices_allow`。 `policy check` 验证声明，`policy explain` 准备并释放资源，受限执行回归验证实际命令。路径绑定和网络策略见[策略](policy.md)。

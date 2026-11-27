@@ -44,7 +44,7 @@ namespace directory grant contains a nested mount: /usr
 | 可写授权 | **参照 bwrap，对子挂载不做额外区分**；宿主上可写的子挂载进沙箱后仍可写 |
 | 属性方向 | 只收紧：在克隆后的树上设置 `RDONLY`（仅只读授权）/`NOSUID`/`NODEV`；不清除宿主已有的更严标志 |
 | 伪文件系统 | 现有黑名单应用到 grant 根 **以及** 其下每个子挂载；命中则拒绝该 grant |
-| 设备节点 | 普通目录树仍用 `NODEV`；精确 `/dev/null`、`/dev/tty` 设备挂载例外不变 |
+| 设备节点 | 普通目录树仍用 `NODEV`，设备由独立设备视图配置 |
 | 传播 | 继续 `MS_PRIVATE`，不用 bwrap 的 `MS_SLAVE` |
 | 失败策略 | 任一子挂载检查或属性设置失败 → 拒绝；不静默跳过 |
 | 检查时机 | 准备阶段读宿主挂载表做类型筛查；安装阶段递归克隆并递归设属性 |
@@ -76,7 +76,7 @@ namespace directory grant contains a nested mount: /usr
 
 ### 4.4 `/dev` 与危险视图
 
-宽 `/dev` 授权在典型宿主上含子挂载（如 `/dev/pts`、`/dev/mqueue`）。这些类型在黑名单中，递归方案下仍会因**子挂载类型筛查**被拒绝，而不是依赖“凡有子挂载一律拒绝”。没有子挂载的普通设备目录若被允许，仍靠 `NODEV` 阻止打开设备节点；精确 `/dev/null`、`/dev/tty` 例外不变。
+普通路径列表拒绝 `/dev` 及其子树。其他普通目录继续按子挂载类型筛查，并以 `NODEV` 阻止打开其中的设备节点。需要设备时使用独立的 [Linux 设备视图](filesystem.md#linux-设备视图)。
 
 显式授权 `/`、`/proc`、`/sys` 及其子路径继续在路径校验阶段拒绝。
 
@@ -183,7 +183,7 @@ Python 模板的 `_install_namespace` 必须与 Exec 使用同一语义：递归
 
 1. **删除或改写**断言“`/usr` 因嵌套挂载被拒绝”的 `VERIFIED REFUSAL`（`default_profile`、`run_cli`、`serve_cli`、`pty_cli` 等）：在存在普通数据面嵌套挂载的宿主上，默认 profile 应能进入执行或进入后续真实边界断言。
 2. **新增** fixture：在测试自有目录下挂只读/可写子挂载（仅测自有路径，不改宿主全局 sysctl），覆盖只读 grant 全树只读、可写 grant 下可写子挂载仍可写、黑名单类型子挂载拒绝。
-3. **保留**显式 `/proc`、`/sys`、宽 `/dev`（含 devpts）拒绝。
+3. **覆盖**普通路径列表对 `/proc`、`/sys` 及 `/dev` 的拒绝。
 4. WSL2 上重跑 pytest / 契约 / 隔离套件，确认原先被 `/usr` 嵌套挂载挡住的失败是否暴露下一层问题。
 
 ## 9. 风险与缓解

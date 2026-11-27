@@ -28,6 +28,8 @@ pub struct PreparedFilesystem {
     denied: Vec<DirectoryDeny>,
     scratch: Option<ScratchLease>,
     private_tmp: Option<PathBuf>,
+    devices_default: hypershell_core::policy::v1::DevicesDefault,
+    devices_allow: Vec<PathBuf>,
 }
 
 impl PreparedFilesystem {
@@ -45,6 +47,10 @@ impl PreparedFilesystem {
 
     pub fn writable(&self) -> &[PathBuf] {
         &self.writable
+    }
+
+    pub(crate) fn devices(&self) -> (hypershell_core::policy::v1::DevicesDefault, &[PathBuf]) {
+        (self.devices_default, &self.devices_allow)
     }
 
     pub(crate) fn denied(&self) -> &[DirectoryDeny] {
@@ -111,6 +117,8 @@ fn prepare_plain(snapshot: &PolicySnapshot) -> Result<PreparedFilesystem, Launch
         denied: snapshot.fs().deny().to_vec(),
         scratch,
         private_tmp,
+        devices_default: snapshot.fs().devices_default(),
+        devices_allow: snapshot.fs().devices_allow().to_vec(),
     })
 }
 
@@ -120,10 +128,10 @@ fn prepare_scratch(snapshot: &PolicySnapshot) -> Result<PreparedFilesystem, Laun
         .fs()
         .writable()
         .iter()
-        .any(|path| !path.starts_with(root) && path != Path::new("/dev/null"))
+        .any(|path| !path.starts_with(root))
     {
         return Err(LaunchError::InvalidPlan(
-            "scratch writable grants must be contained in job_scratch_root, except explicit /dev/null".into(),
+            "scratch writable grants must be contained in job_scratch_root".into(),
         ));
     }
     validate_private_tmp(snapshot)?;
@@ -141,6 +149,8 @@ fn prepare_scratch(snapshot: &PolicySnapshot) -> Result<PreparedFilesystem, Laun
         denied: snapshot.fs().deny().to_vec(),
         scratch: Some(scratch),
         private_tmp,
+        devices_default: snapshot.fs().devices_default(),
+        devices_allow: snapshot.fs().devices_allow().to_vec(),
     })
 }
 

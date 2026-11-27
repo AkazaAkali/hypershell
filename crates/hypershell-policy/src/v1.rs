@@ -70,14 +70,22 @@ pub struct Identity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Filesystem {
-    pub default: String,
     pub read_only: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_only_if_exists: Vec<String>,
     pub read_write: Vec<String>,
     pub deny: Vec<String>,
-    pub follow_symlinks: String,
-    pub devices_default: String,
+    pub devices_default: DevicesDefault,
+    pub devices_allow: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicesDefault {
+    #[default]
+    Deny,
+    Allow,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -737,7 +745,7 @@ impl PolicyDocumentV1 {
         let runtime = read_runtime(&scope, &mut v);
         let identity = read_identity(&scope, &mut v, &runtime.backend);
         let macos = runtime.backend == "macos.seatbelt";
-        let filesystem = read_filesystem(&scope, &mut v, macos);
+        let filesystem = read_filesystem(&scope, &mut v, runtime.backend == "linux.process");
         let isolation = read_isolation(&scope, &mut v);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
@@ -1011,37 +1019,83 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
     }
 }
 
-fn read_filesystem(root: &Scope<'_>, v: &mut Validator, macos: bool) -> Filesystem {
+/// Checks a device path declaration without opening the host object.
+pub fn valid_linux_device_path(value: &str, mode: DevicesDefault) -> bool {
+    let in_path = |prefix| {
+        value == prefix
+            || value
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.starts_with('/'))
+    };
+    value.starts_with("/dev/")
+        && valid_path_expression(value)
+        && !["/dev/pts", "/dev/ptmx"].into_iter().any(in_path)
+        && (mode != DevicesDefault::Allow
+            || ![
+                "/dev/console",
+                "/dev/core",
+                "/dev/fd",
+                "/dev/shm",
+                "/dev/stderr",
+                "/dev/stdin",
+                "/dev/stdout",
+            ]
+            .into_iter()
+            .any(in_path))
+}
+
+fn read_filesystem(root: &Scope<'_>, v: &mut Validator, linux: bool) -> Filesystem {
     let t = root.child(
         v,
         "filesystem",
         &[
-            "default",
             "read_only",
             "read_only_if_exists",
             "read_write",
             "deny",
-            "follow_symlinks",
             "devices_default",
+            "devices_allow",
         ],
     );
-    let path_error = "expected a normalized absolute path or approved path variable";
+    let normal_path = |value: &str| {
+        valid_path_expression(value) && (!linux || (value != "/dev" && !value.starts_with("/dev/")))
+    };
+    let path_error = if linux {
+        "expected a normalized absolute path or approved path variable outside /dev"
+    } else {
+        "expected a normalized absolute path or approved path variable"
+    };
+    let devices_default = match t
+        .choice(v, "devices_default", &["deny", "allow", "all"], "deny")
+        .as_str()
+    {
+        "allow" => DevicesDefault::Allow,
+        "all" => DevicesDefault::All,
+        _ => DevicesDefault::Deny,
+    };
+    let devices_allow = sorted_strings(t.unique_strings(
+        v,
+        "devices_allow",
+        |value| !linux || valid_linux_device_path(value, devices_default),
+        "expected a normalized absolute child of /dev outside reserved paths",
+    ));
+    if linux && devices_default == DevicesDefault::All && !devices_allow.is_empty() {
+        v.error(
+            t.field("devices_allow"),
+            "must be empty when devices_default is all",
+        );
+    }
     Filesystem {
-        default: if macos && !t.has("default") {
-            "deny".into()
-        } else {
-            t.choice(v, "default", &["deny"], "deny")
-        },
-        read_only: sorted_strings(t.strings(v, "read_only", valid_path_expression, path_error)),
+        read_only: sorted_strings(t.strings(v, "read_only", normal_path, path_error)),
         read_only_if_exists: if t.has("read_only_if_exists") {
-            sorted_strings(t.strings(v, "read_only_if_exists", valid_path_expression, path_error))
+            sorted_strings(t.strings(v, "read_only_if_exists", normal_path, path_error))
         } else {
             Vec::new()
         },
-        read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && valid_path_expression(value), "expected a normalized absolute path or approved path variable other than the filesystem root")),
-        deny: sorted_strings(t.strings(v, "deny", valid_path_expression, path_error)),
-        follow_symlinks: t.choice(v, "follow_symlinks", &["safe_only"], "safe_only"),
-        devices_default: t.choice(v, "devices_default", &["deny"], "deny"),
+        read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && normal_path(value), if linux { "expected a normalized absolute path or approved path variable outside /dev, other than the filesystem root" } else { "expected a normalized absolute path or approved path variable other than the filesystem root" })),
+        deny: sorted_strings(t.strings(v, "deny", normal_path, path_error)),
+        devices_default,
+        devices_allow,
     }
 }
 
@@ -1804,6 +1858,127 @@ rules = []
         toml::to_string(&policy).unwrap()
     }
 
+    fn policy_with_filesystem(input: &str, edit: impl FnOnce(&mut Table)) -> String {
+        let mut policy: Table = input.parse().unwrap();
+        edit(
+            policy
+                .get_mut("filesystem")
+                .unwrap()
+                .as_table_mut()
+                .unwrap(),
+        );
+        toml::to_string(&policy).unwrap()
+    }
+
+    #[test]
+    fn linux_device_policy_is_explicit_and_normalizes_exact_paths() {
+        for (value, mode) in [
+            ("deny", DevicesDefault::Deny),
+            ("allow", DevicesDefault::Allow),
+            ("all", DevicesDefault::All),
+        ] {
+            let input = policy_with_filesystem(PYTHON, |filesystem| {
+                filesystem.insert("devices_default".into(), Value::String(value.into()));
+            });
+            let filesystem = PolicyDocumentV1::parse(&input).unwrap().filesystem;
+            assert_eq!(filesystem.devices_default, mode);
+            assert!(filesystem.devices_allow.is_empty());
+            assert_eq!(
+                serde_json::to_value(filesystem).unwrap()["devices_allow"],
+                serde_json::json!([])
+            );
+        }
+
+        let input = policy_with_filesystem(PYTHON, |filesystem| {
+            filesystem.remove("devices_default");
+        });
+        assert_eq!(issue_paths(&input), ["filesystem.devices_default"]);
+
+        for source in [PYTHON, MACOS] {
+            let input = policy_with_filesystem(source, |filesystem| {
+                filesystem.remove("devices_allow");
+            });
+            assert_eq!(
+                PolicyDocumentV1::parse(&input).unwrap_err().issues,
+                [SchemaIssue {
+                    path: "filesystem.devices_allow".into(),
+                    message: "required field is missing".into(),
+                    suggestion: Some("[]".into()),
+                }]
+            );
+        }
+
+        let input = policy_with_filesystem(PYTHON, |filesystem| {
+            filesystem.insert("devices_default".into(), Value::String("allow".into()));
+            filesystem.insert(
+                "devices_allow".into(),
+                Value::Array(
+                    ["/dev/zero", "/dev/null"]
+                        .map(|path| Value::String(path.into()))
+                        .into(),
+                ),
+            );
+        });
+        let filesystem = PolicyDocumentV1::parse(&input).unwrap().filesystem;
+        assert_eq!(filesystem.devices_allow, ["/dev/null", "/dev/zero"]);
+    }
+
+    #[test]
+    fn linux_devices_are_excluded_from_ordinary_paths_and_reserved_targets() {
+        let input = policy_with_filesystem(PYTHON, |filesystem| {
+            for field in ["read_only", "read_only_if_exists", "read_write", "deny"] {
+                filesystem.insert(
+                    field.into(),
+                    Value::Array(vec![Value::String("/dev/null".into())]),
+                );
+            }
+        });
+        assert_eq!(
+            issue_paths(&input),
+            [
+                "filesystem.read_only[0]",
+                "filesystem.read_only_if_exists[0]",
+                "filesystem.read_write[0]",
+                "filesystem.deny[0]",
+            ],
+        );
+
+        for (mode, path, issue) in [
+            ("deny", "/dev", "filesystem.devices_allow[0]"),
+            ("deny", "${WORKSPACE}/null", "filesystem.devices_allow[0]"),
+            ("deny", "/dev/a/../null", "filesystem.devices_allow[0]"),
+            ("deny", "/dev/pts/2", "filesystem.devices_allow[0]"),
+            ("deny", "/dev/ptmx", "filesystem.devices_allow[0]"),
+            ("allow", "/dev/fd/0", "filesystem.devices_allow[0]"),
+            ("allow", "/dev/shm/device", "filesystem.devices_allow[0]"),
+            ("all", "/dev/null", "filesystem.devices_allow"),
+        ] {
+            let input = policy_with_filesystem(PYTHON, |filesystem| {
+                filesystem.insert("devices_default".into(), Value::String(mode.into()));
+                filesystem.insert(
+                    "devices_allow".into(),
+                    Value::Array(vec![Value::String(path.into())]),
+                );
+            });
+            assert_eq!(issue_paths(&input), [issue], "{mode}: {path}");
+        }
+
+        let input = policy_with_filesystem(MACOS, |filesystem| {
+            filesystem.insert("devices_default".into(), Value::String("all".into()));
+            filesystem.insert(
+                "read_only".into(),
+                Value::Array(vec![Value::String("/dev".into())]),
+            );
+            filesystem.insert(
+                "devices_allow".into(),
+                Value::Array(vec![Value::String("/dev/pts/2".into())]),
+            );
+        });
+        let filesystem = PolicyDocumentV1::parse(&input).unwrap().filesystem;
+        assert_eq!(filesystem.devices_default, DevicesDefault::All);
+        assert_eq!(filesystem.devices_allow, ["/dev/pts/2"]);
+    }
+
     #[test]
     fn isolation_accepts_private_and_inherited_scopes_only() {
         let inherited = policy_with_isolation(&PRIVATE_SCOPES.replace("private", "inherit"));
@@ -1953,7 +2128,6 @@ rules = []
                 PolicyDocumentV1::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(doc.metadata.name, name);
             assert_eq!(doc.syscalls.preset, preset);
-            assert_eq!(doc.filesystem.default, "deny");
             assert!(doc
                 .filesystem
                 .read_write
@@ -1976,7 +2150,10 @@ rules = []
             )
             .replace("umask = 0o077", "umask = 0o4777")
             .replace("memory_max = \"512MiB\"", "memory_max = 512")
-            .replace("read_only = [", "mounts = []\nread_only = [");
+            .replace(
+                "read_only = [",
+                "mounts = []\ndefault = \"deny\"\nfollow_symlinks = \"safe_only\"\nread_only = [",
+            );
         let input = policy_with_network(
             &input,
             &OFFLINE_NETWORK.replace("rules = []", "invalid = []"),
@@ -1989,6 +2166,8 @@ rules = []
             "identity.gid",
             "identity.no_new_privileges",
             "identity.umask",
+            "filesystem.default",
+            "filesystem.follow_symlinks",
             "filesystem.mounts",
             "resources.memory_max",
             "network.http.invalid",
