@@ -215,7 +215,7 @@ impl Audit {
             (
                 Resource::Output,
                 matches!(result.reason, TerminationReason::OutputLimit),
-                Some(result.max_output_bytes),
+                Some(output_limit_hit(snapshot, result)),
                 Some((result.stdout.len() + result.stderr.len()) as u64),
             ),
         ] {
@@ -240,4 +240,29 @@ impl Audit {
             },
         )
     }
+}
+
+/// The output constraint that actually fired, for the `ResourceLimit` event.
+/// A per-stream policy ceiling (`resources.stdout_max`/`stderr_max`) can be
+/// tighter than the job-level `max_output_bytes`; reporting the job aggregate
+/// while enforcing a stream ceiling misstates the observed behavior. Falls
+/// back to the job limit when no captured length provably reached a ceiling
+/// (the payload was killed mid-flight before the pipes drained).
+fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> u64 {
+    let resources = &snapshot.declaration().resources;
+    let stdout = result.stdout.len() as u64;
+    let stderr = result.stderr.len() as u64;
+    [
+        (stdout >= resources.stdout_max, resources.stdout_max),
+        (stderr >= resources.stderr_max, resources.stderr_max),
+        (
+            stdout + stderr >= result.max_output_bytes,
+            result.max_output_bytes,
+        ),
+    ]
+    .into_iter()
+    .filter(|(hit, _)| *hit)
+    .map(|(_, limit)| limit)
+    .min()
+    .unwrap_or(result.max_output_bytes)
 }
