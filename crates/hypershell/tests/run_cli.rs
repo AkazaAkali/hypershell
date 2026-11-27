@@ -133,7 +133,8 @@ fn run_arguments_require_a_separator_command_and_unique_known_options() {
     for args in [
         vec!["run"],
         vec!["run", "--"],
-        vec!["run", "/bin/echo", "ok"],
+        // `run /bin/echo ok` is now valid: the payload starts at the first
+        // non-option token.
         vec!["run", "--profile"],
         vec!["run", "--cwd"],
         vec!["run", "--json", "--", "/bin/true"],

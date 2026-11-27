@@ -18,11 +18,12 @@ hypershell backend capabilities --policy python-code --workspace "$work" --json
 
 ```bash
 hypershell run --policy python-code --workspace "$work" -- /bin/echo hello
+hypershell run /bin/echo hello
 hypershell run --policy ./my-policy.toml --workspace "$work" --agent-state /path/to/state \
   --timeout-ms 2000 --max-output-bytes 65536 -- python3 task.py
 ```
 
-`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。 `--` 后的 argv 保留原始字节。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。
+`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。
 
 Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。Linux 的设备视图准备警告也会出现在运行报告中，实际安装后的设备警告可在 `run` 的 stderr 查看。
 

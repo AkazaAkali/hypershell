@@ -31,7 +31,7 @@ RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run -- /bin/echo hello
+./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
 ```
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).

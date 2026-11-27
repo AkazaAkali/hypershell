@@ -1,7 +1,7 @@
 # `hypershell learn`：权限观测与人工审阅草稿
 
 ```text
-hypershell learn --output FILE [--timeout SECONDS] -- CMD [ARG...]
+hypershell learn --output FILE [--timeout SECONDS] [--] CMD [ARG...]
 ```
 
 ## 运行前需要理解的边界

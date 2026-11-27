@@ -15,8 +15,8 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] -- CMD...\n\
-                    \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] -- CMD...\n\
+const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
+                    \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
                     \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
                     \x20      hypershell profile list [--json]\n\
@@ -93,6 +93,34 @@ fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, &'stati
     }
 }
 
+/// Every run/learn option consumes exactly one value, so the payload argv
+/// starts at the first token that is neither an option nor its value. An
+/// explicit `--` remains the boundary for payload argv that starts with a
+/// dash; unknown dash-leading tokens stay usage errors instead of silently
+/// becoming the payload. Returns `(options_end, payload_start)`.
+fn payload_boundary(
+    flags: &[OsString],
+    valued: &[&str],
+) -> Result<(usize, usize), &'static str> {
+    let mut index = 0;
+    while index < flags.len() {
+        if flags[index] == "--" {
+            return Ok((index, index + 1));
+        }
+        let token = flags[index].to_str();
+        if token.is_some_and(|token| valued.contains(&token)) {
+            index += 2;
+            continue;
+        }
+        if token.is_some_and(|token| token.starts_with('-')) {
+            return Err("unknown, duplicate, or trailing argument");
+        }
+        // A non-dash token (or non-UTF-8 argv) is the payload's program.
+        return Ok((index, index));
+    }
+    Ok((flags.len(), flags.len()))
+}
+
 fn context_flag(
     flag: &OsString,
     flags: &mut std::slice::Iter<'_, OsString>,
@@ -132,17 +160,15 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
         [arg] if arg == "--version" || arg == "-V" => Ok(Command::Version),
         [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(Command::Help),
         [command, flags @ ..] if command == "learn" => {
-            let separator = flags
-                .iter()
-                .position(|flag| flag == "--")
-                .ok_or("learn requires '--' before the trusted command")?;
-            let argv = flags[separator + 1..].to_vec();
+            let (options_end, payload_start) =
+                payload_boundary(flags, &["--output", "--timeout"])?;
+            let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|value| value.is_empty()) {
                 return Err("learn requires a nonempty executable");
             }
             let mut output = None;
             let mut timeout = None;
-            let mut flags = flags[..separator].iter();
+            let mut flags = flags[..options_end].iter();
             while let Some(flag) = flags.next() {
                 if flag == "--output" && output.is_none() {
                     output = Some(value(&mut flags)?.into());
@@ -182,20 +208,30 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             Ok(Command::Serve { options })
         }
         [command, flags @ ..] if command == "run" => {
-            let separator = flags
-                .iter()
-                .position(|flag| flag == "--")
-                .ok_or("run requires '--' before the command")?;
-            let argv = flags[separator + 1..].to_vec();
+            const RUN_VALUED: &[&str] = &[
+                "--policy",
+                "--profile",
+                "--cwd",
+                "--audit-log",
+                "--timeout-ms",
+                "--max-output-bytes",
+                "--restrictions",
+                "--drop-capability",
+                "--deny-syscall",
+                "--workspace",
+                "--agent-state",
+            ];
+            let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED)?;
+            let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|program| program.is_empty()) {
-                return Err("run requires a nonempty executable after '--'");
+                return Err("run requires a nonempty executable");
             }
             let mut profile = None;
             let mut options = profile::Options::default();
             let mut cwd = None;
             let mut audit_log = None;
             let mut restrictions = None;
-            let mut flags = flags[..separator].iter();
+            let mut flags = flags[..options_end].iter();
             while let Some(flag) = flags.next() {
                 if (flag == "--policy" || flag == "--profile") && profile.is_none() {
                     profile = Some(value(&mut flags)?);
@@ -504,5 +540,95 @@ fn main() -> ExitCode {
             }
             ExitCode::from(125)
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn tokens(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn run_payload_starts_at_the_first_non_option_token() {
+        let Command::Run { argv, .. } = parse(&tokens(&["run", "/bin/echo", "hello"])).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(argv, tokens(&["/bin/echo", "hello"]));
+
+        let Command::Run {
+            profile,
+            options,
+            argv,
+            ..
+        } = parse(&tokens(&[
+            "run",
+            "--policy",
+            "python-code",
+            "--timeout-ms",
+            "2000",
+            "/bin/sh",
+            "-c",
+            "true",
+        ]))
+        .unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(profile.as_deref(), Some(std::ffi::OsStr::new("python-code")));
+        assert_eq!(options.timeout_ms, Some(2000));
+        assert_eq!(argv, tokens(&["/bin/sh", "-c", "true"]));
+    }
+
+    #[test]
+    fn run_explicit_separator_and_payload_owned_flags() {
+        let Command::Run { argv, .. } =
+            parse(&tokens(&["run", "--", "/bin/echo", "--help"])).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(argv, tokens(&["/bin/echo", "--help"]));
+
+        // After the implicit boundary every token belongs to the payload.
+        let Command::Run { argv, .. } =
+            parse(&tokens(&["run", "/bin/echo", "--profile", "x"])).unwrap()
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(argv, tokens(&["/bin/echo", "--profile", "x"]));
+    }
+
+    #[test]
+    fn run_dash_leading_unknown_tokens_stay_usage_errors() {
+        assert!(parse(&tokens(&["run", "--nope", "/bin/echo"])).is_err());
+        assert!(parse(&tokens(&["run", "--profile"])).is_err());
+        assert!(parse(&tokens(&["run"])).is_err());
+    }
+
+    #[test]
+    fn learn_payload_boundary_matches_run() {
+        let Command::Learn {
+            output,
+            timeout,
+            argv,
+        } = parse(&tokens(&[
+            "learn",
+            "--output",
+            "draft.toml",
+            "--timeout",
+            "30",
+            "/usr/bin/strace",
+            "echo",
+        ]))
+        .unwrap()
+        else {
+            panic!("expected learn");
+        };
+        assert_eq!(output, std::path::PathBuf::from("draft.toml"));
+        assert_eq!(timeout, 30);
+        assert_eq!(argv, tokens(&["/usr/bin/strace", "echo"]));
     }
 }
