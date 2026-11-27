@@ -438,7 +438,7 @@ fn parse_policy_report(
     })
 }
 
-fn run(command: Command) -> io::Result<ExitCode> {
+fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
     let mut output = io::stdout().lock();
     match command {
         Command::Learn { output: draft, timeout, argv } => {
@@ -456,6 +456,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
                 &options,
                 cwd.as_deref(),
                 stdin,
+                workspace_defaulted,
                 argv,
                 audit_log.as_deref(),
             );
@@ -522,13 +523,17 @@ fn main() -> ExitCode {
     // run/check bind the trusted workspace to the current directory when no
     // explicit --workspace is given; the same binding validation (ownership,
     // permissions, symlink resolution) applies to either source.
+    let mut workspace_defaulted = false;
     if let Some(options) = match &mut command {
         Command::Run { options, .. } | Command::Check { options, .. } => Some(options),
         _ => None,
     } {
         if options.workspace.is_none() {
             match std::env::current_dir() {
-                Ok(directory) => options.workspace = Some(directory),
+                Ok(directory) => {
+                    options.workspace = Some(directory);
+                    workspace_defaulted = true;
+                }
                 Err(error) => {
                     eprintln!(
                         "hypershell: default --workspace from the current directory failed: {error}"
@@ -547,7 +552,7 @@ fn main() -> ExitCode {
     ) {
         reexec::maybe_reexec(&args);
     }
-    match run(command) {
+    match run(command, workspace_defaulted) {
         Ok(status) => status,
         Err(error) => {
             // stderr itself may be the failed audit/output sink. Preserve the
