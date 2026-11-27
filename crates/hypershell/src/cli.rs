@@ -8,6 +8,8 @@ mod profile;
 mod profile_cmd;
 mod run_cmd;
 mod serve;
+#[cfg(target_os = "linux")]
+mod reexec;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -459,6 +461,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Workload commands need the delegated cgroup subtree; when started
+    // outside it, enter the user manager first (Linux + systemd hosts).
+    #[cfg(target_os = "linux")]
+    if matches!(
+        command,
+        Command::Run { .. } | Command::Check { .. } | Command::Serve { .. } | Command::Learn { .. }
+    ) {
+        reexec::maybe_reexec(&args);
+    }
     match run(command) {
         Ok(status) => status,
         Err(error) => {
