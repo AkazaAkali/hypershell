@@ -249,6 +249,54 @@ fn job_timeout_is_enforced() {
 }
 
 #[test]
+fn run_stdin_flag_pipes_the_own_stdin_into_the_payload() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = fixture.run_command();
+    command.args(["--stdin", "--", "/bin/cat"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped-payload")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"piped-payload");
+}
+
+#[test]
+fn run_without_stdin_flag_leaves_the_payload_stdin_closed() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = fixture.run_command();
+    command.args(["--", "/bin/cat"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"never-delivered")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
 fn run_without_workspace_defaults_to_the_current_directory() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();

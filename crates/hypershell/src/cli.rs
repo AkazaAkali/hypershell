@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
+const USAGE: &str = "usage: hypershell run [--policy NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
                     \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
@@ -46,6 +46,7 @@ enum Command {
         profile: Option<OsString>,
         options: profile::Options,
         cwd: Option<std::path::PathBuf>,
+        stdin: bool,
         argv: Vec<OsString>,
         audit_log: Option<std::path::PathBuf>,
     },
@@ -93,7 +94,8 @@ fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, &'stati
     }
 }
 
-/// Every run/learn option consumes exactly one value, so the payload argv
+/// Every run/learn option consumes exactly one value (boolean --stdin
+/// aside), so the payload argv
 /// starts at the first token that is neither an option nor its value. An
 /// explicit `--` remains the boundary for payload argv that starts with a
 /// dash; unknown dash-leading tokens stay usage errors instead of silently
@@ -101,6 +103,7 @@ fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, &'stati
 fn payload_boundary(
     flags: &[OsString],
     valued: &[&str],
+    boolean: &[&str],
 ) -> Result<(usize, usize), &'static str> {
     let mut index = 0;
     while index < flags.len() {
@@ -110,6 +113,10 @@ fn payload_boundary(
         let token = flags[index].to_str();
         if token.is_some_and(|token| valued.contains(&token)) {
             index += 2;
+            continue;
+        }
+        if token.is_some_and(|token| boolean.contains(&token)) {
+            index += 1;
             continue;
         }
         if token.is_some_and(|token| token.starts_with('-')) {
@@ -161,7 +168,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
         [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(Command::Help),
         [command, flags @ ..] if command == "learn" => {
             let (options_end, payload_start) =
-                payload_boundary(flags, &["--output", "--timeout"])?;
+                payload_boundary(flags, &["--output", "--timeout"], &[])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|value| value.is_empty()) {
                 return Err("learn requires a nonempty executable");
@@ -221,13 +228,14 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 "--workspace",
                 "--agent-state",
             ];
-            let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED)?;
+            let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|program| program.is_empty()) {
                 return Err("run requires a nonempty executable");
             }
             let mut profile = None;
             let mut options = profile::Options::default();
+            let mut stdin = false;
             let mut cwd = None;
             let mut audit_log = None;
             let mut restrictions = None;
@@ -235,6 +243,8 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             while let Some(flag) = flags.next() {
                 if (flag == "--policy" || flag == "--profile") && profile.is_none() {
                     profile = Some(value(&mut flags)?);
+                } else if flag == "--stdin" && !stdin {
+                    stdin = true;
                 } else if flag == "--cwd" && cwd.is_none() {
                     cwd = Some(value(&mut flags)?.into());
                 } else if flag == "--audit-log" && audit_log.is_none() {
@@ -277,6 +287,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 profile,
                 options,
                 cwd,
+                stdin,
                 argv,
                 audit_log,
             })
@@ -434,9 +445,16 @@ fn run(command: Command) -> io::Result<ExitCode> {
             drop(output);
             return serve::run(&options);
         }
-        Command::Run { profile, options, cwd, argv, audit_log } => {
+        Command::Run { profile, options, cwd, stdin, argv, audit_log } => {
             drop(output);
-            return run_cmd::run(profile.as_deref(), &options, cwd.as_deref(), argv, audit_log.as_deref());
+            return run_cmd::run(
+                profile.as_deref(),
+                &options,
+                cwd.as_deref(),
+                stdin,
+                argv,
+                audit_log.as_deref(),
+            );
         }
         Command::Version => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
         Command::Help => writeln!(
@@ -599,6 +617,19 @@ mod cli_tests {
             panic!("expected run");
         };
         assert_eq!(argv, tokens(&["/bin/echo", "--profile", "x"]));
+    }
+
+    #[test]
+    fn run_stdin_is_a_boolean_flag_and_survives_the_boundary_scan() {
+        let Command::Run { stdin, argv, .. } =
+            parse(&tokens(&["run", "--stdin", "/bin/echo", "--stdin"])).unwrap()
+        else {
+            panic!("expected run");
+        };
+        // The option-region --stdin sets the flag; the trailing one is
+        // payload argv.
+        assert!(stdin);
+        assert_eq!(argv, tokens(&["/bin/echo", "--stdin"]));
     }
 
     #[test]

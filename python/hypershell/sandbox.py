@@ -192,7 +192,7 @@ class Sandbox:
         return {"source": source, **self._bindings}
 
     def run(self, argv, *, cwd=None, env=None, timeout=None, max_output_bytes=None,
-            filesystem=None, capability_drop=None, additional_deny=None):
+            filesystem=None, capability_drop=None, additional_deny=None, stdin=None):
         if not isinstance(argv, (list, tuple)) or not argv:
             raise ValueError("argv must be a nonempty list of strings")
         argv = [_text(value, "argv element") for value in argv]
@@ -201,7 +201,7 @@ class Sandbox:
         fields = _job_fields(
             cwd=cwd, env=env, timeout=timeout, max_output_bytes=max_output_bytes,
             filesystem=filesystem, capability_drop=capability_drop,
-            additional_deny=additional_deny,
+            additional_deny=additional_deny, stdin=stdin,
         )
         with self._run_lock:
             return self._run_job({"argv": argv, **fields})
