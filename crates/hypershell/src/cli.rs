@@ -115,13 +115,20 @@ fn positive_value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<u64, &'s
 }
 
 fn parse(args: &[OsString]) -> Result<Command, &'static str> {
+    // Any --help/-h among the option region (before a `--` separator, so
+    // payload arguments like `run -- /bin/echo --help` stay untouched) wins
+    // over subcommand parsing: a typo'd flag must never shadow the reflex.
+    let option_region = args.split(|arg| arg == "--").next().unwrap_or_default();
+    if option_region
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        return Ok(Command::Help);
+    }
     match args {
         [arg] if arg == "--version" || arg == "-V" => Ok(Command::Version),
-        [arg] if arg == "--help" || arg == "-h" => Ok(Command::Help),
+        [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(Command::Help),
         [command, flags @ ..] if command == "learn" => {
-            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
-                return Ok(Command::Help);
-            }
             let separator = flags
                 .iter()
                 .position(|flag| flag == "--")
@@ -154,9 +161,6 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             })
         }
         [command, flags @ ..] if command == "serve" => {
-            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
-                return Ok(Command::Help);
-            }
             let mut stdio = false;
             let mut options = profile::Options::default();
             let mut flags = flags.iter();
@@ -175,9 +179,6 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             Ok(Command::Serve { options })
         }
         [command, flags @ ..] if command == "run" => {
-            if flags == [OsString::from("--help")] || flags == [OsString::from("-h")] {
-                return Ok(Command::Help);
-            }
             let separator = flags
                 .iter()
                 .position(|flag| flag == "--")
