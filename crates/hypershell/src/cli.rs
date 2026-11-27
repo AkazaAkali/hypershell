@@ -397,7 +397,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
         }
         Command::Run { profile, options, cwd, argv, audit_log } => {
             drop(output);
-                        return run_cmd::run(profile.as_deref(), &options, cwd.as_deref(), argv, audit_log.as_deref());
+            return run_cmd::run(profile.as_deref(), &options, cwd.as_deref(), argv, audit_log.as_deref());
         }
         Command::Version => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
         Command::Help => writeln!(
