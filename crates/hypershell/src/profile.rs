@@ -83,7 +83,11 @@ pub struct Entry {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn warnings(name: &str) -> Vec<&'static str> {
     match name {
-        "hermes" | "openclaw" => {
+        "hermes" => vec![
+            "Hermes CLI launch is measured (exec chain, --version, workspace binding); \
+full agent sessions, model APIs, network egress and tools remain unverified.",
+        ],
+        "openclaw" => {
             vec!["Uncertified placeholder: Agent compatibility and private paths have not been measured."]
         }
         "jiuwen-swarm" => vec!["JiuwenSwarm --help only has been measured; non-production profile. Full sessions, model APIs and tools remain unverified."],
