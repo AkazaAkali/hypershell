@@ -453,7 +453,7 @@ fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
 }
 
 #[test]
-fn profile_init_binds_a_template_workspace_hint() {
+fn profile_init_binds_a_template_agent_root() {
     let fixture = Fixture::new();
     // The fixture HOME is root/home; the hermes hint ~/.hermes does not
     // exist yet, so init keeps the placeholders and says so.

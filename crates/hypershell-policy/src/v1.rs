@@ -48,7 +48,7 @@ pub struct Metadata {
     /// Never consulted at compile or run time: the binding that gets
     /// enforced is whatever the generated profile says literally.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_hint: Option<String>,
+    pub agent_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -810,7 +810,7 @@ fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
     let t = root.child(
         v,
         "metadata",
-        &["name", "description", "labels", "owner", "workspace_hint"],
+        &["name", "description", "labels", "owner", "agent_root"],
     );
     Metadata {
         name: t.checked_string(v, "name", nonempty, "expected a nonempty Profile name"),
@@ -820,9 +820,9 @@ fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
             .to_owned(),
         labels: t.strings(v, "labels", |_| true, ""),
         owner: t.checked_string(v, "owner", nonempty, "expected a nonempty policy owner"),
-        workspace_hint: t
-            .has("workspace_hint")
-            .then(|| t.string(v, "workspace_hint", None))
+        agent_root: t
+            .has("agent_root")
+            .then(|| t.string(v, "agent_root", None))
             .flatten()
             .map(str::to_owned),
     }

@@ -12,7 +12,7 @@ hypershell backend capabilities --profile python-code --workspace "$work" --json
 
 `policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --profile` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。
 
-`profile list` 列出内置和用户 registry Profile。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH]` 创建完整 v1 文件；传入 `--workspace` 时把模板中的 `${WORKSPACE}` 占位符绑定成该绝对路径，省略时若模板的 `metadata.workspace_hint`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定，均不可用时保持占位符。 `profile validate` 走相同声明校验。
+`profile list` 列出内置和用户 registry Profile。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH]` 创建完整 v1 文件；传入 `--workspace` 时把模板中的 `${WORKSPACE}` 占位符绑定成该绝对路径，省略时若模板的 `metadata.agent_root`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定，均不可用时保持占位符。 `profile validate` 走相同声明校验。
 
 ## 运行命令
 

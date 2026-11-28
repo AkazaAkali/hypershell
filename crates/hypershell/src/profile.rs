@@ -297,7 +297,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
     // Binding ${WORKSPACE} is the declarer-of-trust moment for a registered
     // profile: the literal path travels with the file instead of each
     // caller's current directory. An explicit --workspace always wins; a
-    // template may offer a conventional root via metadata.workspace_hint,
+    // template may offer a conventional root via metadata.agent_root,
     // which is only consulted here (never at compile or run time) and only
     // taken when it points at an existing directory.
     let (workspace, workspace_note) = match workspace {
@@ -312,7 +312,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
                 )),
             )
         }
-        None => match template_workspace_hint(&source) {
+        None => match template_agent_root(&source) {
             Some(hint) => match expand_home(&hint) {
                 Some(path) if path.is_absolute() => {
                     if path.exists() {
@@ -320,7 +320,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
                             Some(path.clone()),
                             Some(format!(
                                 "Bound ${{WORKSPACE}} placeholders to the template \
-                                 workspace_hint {}; the copy runs from any directory. Pass \
+                                 agent_root {}; the copy runs from any directory. Pass \
                                  --workspace to choose another root.",
                                 path.display()
                             )),
@@ -329,7 +329,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
                         (
                             None,
                             Some(format!(
-                                "Template workspace_hint {} does not exist; the copy keeps \
+                                "Template agent_root {} does not exist; the copy keeps \
                                  ${{WORKSPACE}} unbound. Pass --workspace to bind it.",
                                 path.display()
                             )),
@@ -339,7 +339,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
                 _ => (
                     None,
                     Some(format!(
-                        "Ignoring template workspace_hint {hint:?}: expected a `~/`-prefixed \
+                        "Ignoring template agent_root {hint:?}: expected a `~/`-prefixed \
                          absolute path."
                     )),
                 ),
@@ -396,11 +396,11 @@ fn bind_absolute(path: &OsStr) -> Result<std::path::PathBuf, Error> {
 }
 
 /// The template's declared conventional `${WORKSPACE}` root, if any.
-fn template_workspace_hint(source: &str) -> Option<String> {
+fn template_agent_root(source: &str) -> Option<String> {
     let value: toml::Value = toml::from_str(source).ok()?;
     value
         .get("metadata")?
-        .get("workspace_hint")?
+        .get("agent_root")?
         .as_str()
         .map(str::to_owned)
 }

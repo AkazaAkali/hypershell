@@ -847,7 +847,7 @@ const PROFILE_HELP: &str = concat!(
     "kernel capabilities or cgroup delegation. init scaffolds an editable user\n",
     "profile copied from an existing one; --workspace replaces the source's\n",
     "${WORKSPACE} placeholders with that absolute path, and a template's\n",
-    "metadata workspace_hint is bound instead when no path is given. See\n",
+    "metadata agent_root is bound instead when no path is given. See\n",
     "docs/cli.md.\n",
 );
 

@@ -28,7 +28,7 @@
 #
 #   hypershell profile init my-hermes --from hermes
 #
-# init reads this template's workspace_hint (~/.hermes) and binds the
+# init reads this template's agent_root (~/.hermes) and binds the
 # ${WORKSPACE} placeholders to your literal agent root when that directory
 # exists (--workspace overrides it). PATH above already resolves the bare
 # `hermes` wrapper, and script_launch trusts its shebang interpreter so the
@@ -41,7 +41,7 @@ name = "hermes"
 description = "Linux isolation template for the Hermes agent CLI"
 labels = ["agent", "runtime", "hermes"]
 owner = "hypershell"
-workspace_hint = "~/.hermes"
+agent_root = "~/.hermes"
 
 [runtime]
 backend = "linux.process"
