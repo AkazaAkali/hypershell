@@ -22,6 +22,17 @@
 # filesystem grants still exclude everything outside the workspace.
 # Interactive TUI sessions need a terminal and are out of scope for the
 # captured-output CLI; use non-interactive subcommands (serve, --version).
+#
+# To run from any directory without --workspace, personalize a copy:
+#
+#   hypershell profile init my-hermes --from hermes
+#   # edit ~/.config/hypershell/profiles/my-hermes.toml:
+#   #   [filesystem] read_write = ["/home/YOU/.hermes", "${SANDBOX_TMP}"]
+#   #   [identity]  working_directory = "/home/YOU/.hermes"
+#
+# A registered user profile replaces ${WORKSPACE} with your literal agent
+# root, so the trusted directory travels with the profile instead of the
+# caller's current directory.
 
 version = 1
 
