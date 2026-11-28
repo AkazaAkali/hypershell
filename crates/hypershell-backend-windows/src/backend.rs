@@ -12,7 +12,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     io::Read,
-    path::PathBuf,
+    path::{Component, Path, PathBuf, Prefix},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -38,6 +38,48 @@ fn text(value: &OsStr) -> Result<String, ExecutionError> {
         .to_str()
         .map(str::to_owned)
         .ok_or_else(|| ExecutionError::Rejected("MXC requires Unicode task inputs".into()))
+}
+
+fn local_path(field: &str, path: &Path, allow_root: bool) -> Result<String, ExecutionError> {
+    let rejected =
+        || ExecutionError::Unsupported(format!("{field} requires a local Windows drive path"));
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(rejected());
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return Err(rejected()),
+    };
+    if parts.next() != Some(Component::RootDir)
+        || (!allow_root && parts.as_path().as_os_str().is_empty())
+    {
+        return Err(rejected());
+    }
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+    // SAFETY: root is a NUL-terminated drive root and remains live for the call.
+    if !matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE
+    ) {
+        return Err(rejected());
+    }
+    for atom in parts {
+        let Component::Normal(segment) = atom else {
+            return Err(rejected());
+        };
+        let segment = text(segment)?;
+        if segment.contains([':', '\0', '*', '?', '<', '>', '|', '"'])
+            || segment.ends_with(['.', ' '])
+        {
+            return Err(rejected());
+        }
+    }
+    text(path.as_os_str())
 }
 
 impl Backend for WindowsBackend {
@@ -110,10 +152,18 @@ impl Backend for WindowsBackend {
                 "filesystem.deny requires native MXC deny-path support".into(),
             ));
         }
-        let paths = |entries: &[PathBuf]| {
+        let paths = |field, entries: &[PathBuf]| {
             entries
                 .iter()
-                .map(|path| text(path.as_os_str()))
+                .map(|path| {
+                    let declared = local_path(field, path, false)?;
+                    if path != job.snapshot.job_scratch_root() {
+                        // Validate the destination of existing junctions without
+                        // removing their spelling from MXC's precedence rules.
+                        local_path(field, &fs::canonicalize(path)?, false)?;
+                    }
+                    Ok::<_, ExecutionError>(declared)
+                })
                 .collect::<Result<Vec<_>, _>>()
         };
         let request = LaunchRequest {
@@ -122,22 +172,22 @@ impl Backend for WindowsBackend {
                 .iter()
                 .map(|arg| text(arg))
                 .collect::<Result<_, _>>()?,
-            cwd: text(job.cwd.as_deref().unwrap_or(&task.cwd).as_os_str())?,
+            cwd: local_path("cwd", job.cwd.as_deref().unwrap_or(&task.cwd), true)?,
             environment: env.into_iter().collect(),
-            read_only: paths(fs.readonly())?,
-            read_write: paths(fs.writable())?,
+            read_only: paths("filesystem.read_only", fs.readonly())?,
+            read_write: paths("filesystem.read_write", fs.writable())?,
             deny: fs
                 .deny()
                 .iter()
-                .map(|rule| text(rule.declared.as_os_str()))
-                .chain(
-                    fs.missing_denies()
-                        .iter()
-                        .map(|path| text(path.as_os_str())),
-                )
+                .flat_map(|rule| [&rule.declared, &rule.resolved])
+                .chain(fs.missing_denies())
+                .map(|path| local_path("filesystem.deny", path, false))
                 .collect::<Result<_, _>>()?,
         };
         let scratch = job.snapshot.job_scratch_root().to_owned();
+        if !scratch.as_os_str().is_empty() {
+            local_path("scratch", &scratch, false)?;
+        }
         let report = PreparationReport {
             backend: ID,
             cleanup_scope: SCOPE,
