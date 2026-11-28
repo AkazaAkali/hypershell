@@ -46,13 +46,25 @@ preferred_backends = []
 [identity]
 mode = "unprivileged"
 clear_environment = true
-inherit_environment = ["LANG", "LC_ALL", "HOME"]
+inherit_environment = ["LANG", "LC_ALL"]
 umask = 0o077
 working_directory = "${WORKSPACE}"
 
+# HOME is redirected into the state root instead of inherited: the CLI
+# derives both its data root and its ~/.config sidecar from the home
+# directory, so pointing HOME at ${AGENT_ROOT} keeps every home-derived
+# path inside the one granted tree (a fake home, fail-closed for anything
+# else). JIUWENSWARM_DATA_DIR pins the real data root, which the CLI would
+# otherwise look up as $HOME/.jiuwenswarm.
 [identity.environment]
 PATH = "${WORKSPACE}/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
+HOME = "${AGENT_ROOT}"
+JIUWENSWARM_DATA_DIR = "${AGENT_ROOT}"
+# openjiuwen_runtime Settings() mkdirs these at import time (default /tmp/...).
+# Keep them inside the granted state tree instead of the read-only /tmp view.
+DEPLOY_DIR = "${AGENT_ROOT}/tmp/deploys"
+DIST_DIR = "${AGENT_ROOT}/tmp/dist"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
