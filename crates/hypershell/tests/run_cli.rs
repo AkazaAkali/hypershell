@@ -333,7 +333,12 @@ fn declared_stream_limit_truncates_output_and_reclaims() {
     assert_eq!(output.stdout, b"d");
     // The event must report the enforced stream ceiling, not the job-level
     // max_output_bytes aggregate (16 MiB by default).
-    let events = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let pointer = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("hypershell: audit: "))
+        .expect("audit pointer line");
+    let events = fs::read_to_string(pointer).expect("default audit file exists");
     let limit = events
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

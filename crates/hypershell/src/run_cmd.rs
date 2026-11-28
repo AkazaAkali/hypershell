@@ -404,6 +404,7 @@ pub fn run(
     };
     let result = InterruptibleWriter::new(libc::STDOUT_FILENO).and_then(|mut output| {
         let mut audit = Audit::new(audit_log)?;
+        audit.announce()?;
         run_inner(
             selector,
             options,
@@ -616,7 +617,6 @@ fn run_job(
     forwarding.finish();
     output.replay_after_signal = true;
     error_output.replay_after_signal = true;
-    audit.after_cleanup();
     audit.exited(&job.snapshot, &result)?;
     if result.enforcement_installed {
         if let Some(warnings) =

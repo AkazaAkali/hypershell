@@ -7,7 +7,8 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::OpenOptionsExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use hypershell_core::{
@@ -17,72 +18,54 @@ use hypershell_core::{
     policy::PolicySnapshot,
 };
 
-use crate::run_cmd::{fd_stat, InterruptibleWriter};
+use crate::run_cmd::fd_stat;
 
-enum Destination {
-    Stderr(InterruptibleWriter),
-    File(File),
-}
+/// File-open flags shared by the explicit and default audit destinations.
+const AUDIT_OPEN_FLAGS: i32 =
+    libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
 
 pub(crate) struct Audit {
     // One serialized record at a time. Started is drained without blocking the
     // job's control loop; no borrowed policy/result survives in this queue.
     encoder: JsonlSink<Vec<u8>>,
-    destination: Destination,
+    file: File,
+    // Set when the destination was chosen by default: the path is announced
+    // on stderr so interactive terminals stay payload-clean.
+    path: Option<PathBuf>,
     offset: usize,
     failed: bool,
 }
 
 impl Audit {
     pub(crate) fn new(path: Option<&Path>) -> io::Result<Self> {
-        let destination = match path {
-            None => Destination::Stderr(InterruptibleWriter::new(libc::STDERR_FILENO)?),
-            Some(path) => {
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .custom_flags(
-                        libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
-                    )
-                    .open(path)?;
-                if file.as_raw_fd() < 3 {
-                    // Preserve closed stdio holes rather than turning the audit
-                    // descriptor into a capability inherited as stdio.
-                    // SAFETY: file is live and fcntl returns a new owned fd.
-                    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    // SAFETY: the fresh fd belongs exclusively to this File.
-                    file = unsafe { File::from_raw_fd(fd) };
-                }
-                let actual = fd_stat(file.as_raw_fd())?;
-                if actual.st_mode & libc::S_IFMT != libc::S_IFREG {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "audit log must be a regular file",
-                    ));
-                }
-                for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-                    if fd_stat(fd).is_ok_and(|stdio| {
-                        (stdio.st_dev, stdio.st_ino) == (actual.st_dev, actual.st_ino)
-                    }) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "audit log must be separate from stdout and stderr",
-                        ));
-                    }
-                }
-                Destination::File(file)
+        let (file, path) = match path {
+            None => {
+                // The default sink is a private per-run file, not the
+                // terminal: audit events stay complete without burying the
+                // payload's output.
+                let (file, path) = private_temporary_audit()?;
+                (file, Some(path))
             }
+            Some(path) => (explicit_audit_file(path)?, None),
         };
         Ok(Self {
             encoder: JsonlSink::new(Vec::new()),
-            destination,
+            file,
+            path,
             offset: 0,
             failed: false,
         })
+    }
+
+    /// One stderr line pointing at the default audit file so the events stay
+    /// discoverable. Explicit `--audit-log` destinations are not announced.
+    pub(crate) fn announce(&self) -> io::Result<()> {
+        match &self.path {
+            Some(path) => {
+                writeln!(io::stderr().lock(), "hypershell: audit: {}", path.display())
+            }
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn record(&mut self, context: Context<'_>, event: AuditEvent<'_>) -> io::Result<()> {
@@ -114,10 +97,7 @@ impl Audit {
         if pending.is_empty() {
             return Ok(());
         }
-        let result = match &mut self.destination {
-            Destination::Stderr(writer) => writer.try_write(pending),
-            Destination::File(writer) => writer.write(pending),
-        };
+        let result = self.file.write(pending);
         match result {
             Ok(0) => {
                 self.failed = true;
@@ -149,10 +129,7 @@ impl Audit {
             return Err(io::Error::other("audit sink failed"));
         }
         let pending = &self.encoder.writer_mut()[self.offset..];
-        let result = match &mut self.destination {
-            Destination::Stderr(writer) => writer.write_all(pending).and_then(|()| writer.flush()),
-            Destination::File(writer) => writer.write_all(pending).and_then(|()| writer.flush()),
-        };
+        let result = self.file.write_all(pending).and_then(|()| self.file.flush());
         if let Err(error) = result {
             self.failed = true;
             return Err(error);
@@ -160,12 +137,6 @@ impl Audit {
         self.encoder.writer_mut().clear();
         self.offset = 0;
         Ok(())
-    }
-
-    pub(crate) fn after_cleanup(&mut self) {
-        if let Destination::Stderr(writer) = &mut self.destination {
-            writer.allow_signal_replay();
-        }
     }
 
     pub(crate) fn policy(
@@ -265,4 +236,76 @@ fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> u64 {
     .map(|(_, limit)| limit)
     .min()
     .unwrap_or(result.max_output_bytes)
+}
+
+fn explicit_audit_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(AUDIT_OPEN_FLAGS)
+        .open(path)?;
+    finish_audit_file(file)
+}
+
+/// The default destination: a fresh 0600 file under the system temporary
+/// directory. Retention follows the directory's normal cleanup policy.
+fn private_temporary_audit() -> io::Result<(File, PathBuf)> {
+    let directory = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..64u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default();
+        let path = directory.join(format!(
+            "hypershell-audit-{pid:x}-{nanos:x}-{attempt:x}.jsonl"
+        ));
+        let opened = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(AUDIT_OPEN_FLAGS)
+            .open(&path);
+        match opened {
+            Ok(file) => return finish_audit_file(file).map(|file| (file, path)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "cannot create a private audit file in the temporary directory",
+    ))
+}
+
+fn finish_audit_file(mut file: File) -> io::Result<File> {
+    if file.as_raw_fd() < 3 {
+        // Preserve closed stdio holes rather than turning the audit
+        // descriptor into a capability inherited as stdio.
+        // SAFETY: file is live and fcntl returns a new owned fd.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the fresh fd belongs exclusively to this File.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    let actual = fd_stat(file.as_raw_fd())?;
+    if actual.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audit log must be a regular file",
+        ));
+    }
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if fd_stat(fd).is_ok_and(|stdio| {
+            (stdio.st_dev, stdio.st_ino) == (actual.st_dev, actual.st_ino)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit log must be separate from stdout and stderr",
+            ));
+        }
+    }
+    Ok(file)
 }
