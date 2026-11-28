@@ -381,6 +381,7 @@ pub fn run(
     options: &profile::Options,
     cwd: Option<&Path>,
     stdin: bool,
+    workspace_defaulted: bool,
     argv: Vec<OsString>,
     audit_log: Option<&Path>,
 ) -> io::Result<ExitCode> {
@@ -408,6 +409,7 @@ pub fn run(
             options,
             cwd,
             stdin,
+            workspace_defaulted,
             argv,
             &mut output,
             &mut error_output,
@@ -436,6 +438,7 @@ fn run_inner(
     options: &profile::Options,
     cwd: Option<&Path>,
     stdin: bool,
+    workspace_defaulted: bool,
     argv: Vec<OsString>,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
@@ -445,7 +448,21 @@ fn run_inner(
         Ok(snapshot) => snapshot,
         Err(profile::Error::Io(error)) => return Err(error),
         Err(profile::Error::Rejected(error)) => {
-            writeln!(error_output, "hypershell: profile rejected: {error}")?;
+            // When the workspace came from the current-directory default,
+            // the directory the rejection names was never typed by the
+            // user: say where it came from and how to override it.
+            let hint = if workspace_defaulted
+                && options
+                    .workspace
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .is_some_and(|workspace| error.contains(workspace))
+            {
+                " (--workspace defaulted to the current directory; pass --workspace to choose another)"
+            } else {
+                ""
+            };
+            writeln!(error_output, "hypershell: profile rejected: {error}{hint}")?;
             return Ok(exit_status(126));
         }
     };

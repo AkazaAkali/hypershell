@@ -425,7 +425,31 @@ fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
         .output()
         .unwrap();
     code(&rejected, 126);
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("profile rejected"));
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("profile rejected"), "{stderr}");
+    // The directory came from the current-directory default, so the
+    // rejection must say so and name the override.
+    assert!(
+        stderr.contains("--workspace defaulted to the current directory"),
+        "{stderr}"
+    );
+
+    // An explicitly passed workspace must not earn the default hint.
+    let explicit = fixture
+        .command()
+        .arg("run")
+        .arg("--profile")
+        .arg("python-code")
+        .arg("--workspace")
+        .arg("/usr")
+        .arg("--")
+        .arg("/bin/true")
+        .output()
+        .unwrap();
+    code(&explicit, 126);
+    let stderr = String::from_utf8_lossy(&explicit.stderr);
+    assert!(stderr.contains("profile rejected"), "{stderr}");
+    assert!(!stderr.contains("defaulted"), "{stderr}");
 
     for selection in [None, Some("default"), Some("python-code")] {
         let mut command = fixture.command();

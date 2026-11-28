@@ -85,10 +85,10 @@ enum Command {
     },
 }
 
-fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, &'static str> {
+fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, String> {
     let value = flags.next().ok_or("option requires a value")?;
     if value.is_empty() || value.to_string_lossy().starts_with('-') {
-        Err("option requires a nonempty value")
+        Err("option requires a nonempty value".into())
     } else {
         Ok(value.clone())
     }
@@ -104,7 +104,7 @@ fn payload_boundary(
     flags: &[OsString],
     valued: &[&str],
     boolean: &[&str],
-) -> Result<(usize, usize), &'static str> {
+) -> Result<(usize, usize), String> {
     let mut index = 0;
     while index < flags.len() {
         if flags[index] == "--" {
@@ -112,6 +112,14 @@ fn payload_boundary(
         }
         let token = flags[index].to_str();
         if token.is_some_and(|token| valued.contains(&token)) {
+            // A value option at the end of the arguments is a missing value,
+            // not an empty payload: report it as such.
+            if index + 1 >= flags.len() {
+                return Err(format!(
+                    "option requires a value for {}",
+                    flags[index].to_string_lossy()
+                ));
+            }
             index += 2;
             continue;
         }
@@ -120,7 +128,7 @@ fn payload_boundary(
             continue;
         }
         if token.is_some_and(|token| token.starts_with('-')) {
-            return Err("unknown, duplicate, or trailing argument");
+            return Err(format!("unknown argument {}", flags[index].to_string_lossy()));
         }
         // A non-dash token (or non-UTF-8 argv) is the payload's program.
         return Ok((index, index));
@@ -132,26 +140,29 @@ fn context_flag(
     flag: &OsString,
     flags: &mut std::slice::Iter<'_, OsString>,
     options: &mut profile::Options,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     if flag == "--workspace" && options.workspace.is_none() {
         options.workspace = Some(value(flags)?.into());
     } else if flag == "--agent-state" && options.agent_state.is_none() {
         options.agent_state = Some(value(flags)?.into());
     } else {
-        return Err("unknown, duplicate, or trailing argument");
+        return Err(format!(
+            "unknown or duplicate argument {}",
+            flag.to_string_lossy()
+        ));
     }
     Ok(())
 }
 
-fn positive_value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<u64, &'static str> {
+fn positive_value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<u64, String> {
     value(flags)?
         .to_str()
         .and_then(|text| text.parse().ok())
         .filter(|value| *value > 0)
-        .ok_or("option requires a positive integer")
+        .ok_or_else(|| "option requires a positive integer".into())
 }
 
-fn parse(args: &[OsString]) -> Result<Command, &'static str> {
+fn parse(args: &[OsString]) -> Result<Command, String> {
     // A trailing --help/-h in the option region (before any `--` separator,
     // so payload arguments like `run -- /bin/echo --help` stay untouched)
     // wins over subcommand parsing: a typo'd flag must never shadow the
@@ -171,7 +182,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 payload_boundary(flags, &["--output", "--timeout"], &[])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|value| value.is_empty()) {
-                return Err("learn requires a nonempty executable");
+                return Err("learn requires a nonempty executable".into());
             }
             let mut output = None;
             let mut timeout = None;
@@ -187,7 +198,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                         .ok_or("learn timeout must be 1..300 seconds")?;
                     timeout = Some(number);
                 } else {
-                    return Err("unknown or duplicate learn option");
+                    return Err("unknown or duplicate learn option".into());
                 }
             }
             Ok(Command::Learn {
@@ -206,11 +217,11 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 } else if flag == "--workspace" || flag == "--agent-state" {
                     context_flag(flag, &mut flags, &mut options)?;
                 } else {
-                    return Err("unknown or duplicate serve option");
+                    return Err("unknown or duplicate serve option".into());
                 }
             }
             if !stdio {
-                return Err("serve requires --stdio");
+                return Err("serve requires --stdio".into());
             }
             Ok(Command::Serve { options })
         }
@@ -230,7 +241,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|program| program.is_empty()) {
-                return Err("run requires a nonempty executable");
+                return Err("run requires a nonempty executable".into());
             }
             let mut profile = None;
             let mut options = profile::Options::default();
@@ -316,7 +327,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                     || options.workspace.is_some()
                     || options.agent_state.is_some())
             {
-                Err("--probe-only cannot select a profile or compilation context")
+                Err("--probe-only cannot select a profile or compilation context".into())
             } else if probe_only {
                 Ok(Command::Probe { json, audit_log })
             } else {
@@ -331,11 +342,14 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
         [command, action, flags @ ..] if command == "profile" && action == "list" => match flags {
             [] => Ok(Command::ProfileList { json: false }),
             [flag] if flag == "--json" => Ok(Command::ProfileList { json: true }),
-            _ => Err("unknown, duplicate, or trailing argument"),
+            _ => Err(format!(
+                "unknown or duplicate argument {}",
+                flags[0].to_string_lossy()
+            )),
         },
         [command, action, name, flags @ ..] if command == "profile" && action == "init" => {
             if name.is_empty() || name.to_string_lossy().starts_with('-') {
-                return Err("profile init requires a name");
+                return Err("profile init requires a name".into());
             }
             let mut json = false;
             let mut from = None;
@@ -346,7 +360,10 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 } else if flag == "--from" && from.is_none() {
                     from = Some(value(&mut flags)?);
                 } else {
-                    return Err("unknown, duplicate, or trailing argument");
+                    return Err(format!(
+                        "unknown or duplicate argument {}",
+                        flag.to_string_lossy()
+                    ));
                 }
             }
             Ok(Command::ProfileInit {
@@ -359,7 +376,7 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             if command == "profile" && (action == "show" || action == "validate") =>
         {
             if selector.is_empty() || selector.to_string_lossy().starts_with('-') {
-                return Err("profile command requires a name or path");
+                return Err("profile command requires a name or path".into());
             }
             let mut json = false;
             let mut options = profile::Options::default();
@@ -370,7 +387,10 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
                 } else if action == "validate" {
                     context_flag(flag, &mut flags, &mut options)?;
                 } else {
-                    return Err("unknown, duplicate, or trailing argument");
+                    return Err(format!(
+                        "unknown or duplicate argument {}",
+                        flag.to_string_lossy()
+                    ));
                 }
             }
             if action == "show" {
@@ -397,7 +417,8 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
         {
             parse_policy_report(selector, flags, true)
         }
-        _ => Err("unsupported command or arguments"),
+        [command, ..] => Err(format!("unknown command {}", command.to_string_lossy())),
+        _ => Err("a subcommand is required".into()),
     }
 }
 
@@ -405,9 +426,9 @@ fn parse_policy_report(
     selector: &OsString,
     flags: &[OsString],
     explain: bool,
-) -> Result<Command, &'static str> {
+) -> Result<Command, String> {
     if selector.is_empty() || selector.to_string_lossy().starts_with('-') {
-        return Err("policy requires a name or path");
+        return Err("policy requires a name or path".into());
     }
     let mut json = false;
     let mut options = profile::Options::default();
@@ -418,7 +439,7 @@ fn parse_policy_report(
             json = true;
         } else if flag == "--backend" && explain && !backend_auto {
             if value(&mut flags)? != "auto" {
-                return Err("--backend accepts auto; choose a concrete backend in the policy");
+                return Err("--backend accepts auto; choose a concrete backend in the policy".into());
             }
             backend_auto = true;
         } else {
@@ -433,7 +454,7 @@ fn parse_policy_report(
     })
 }
 
-fn run(command: Command) -> io::Result<ExitCode> {
+fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
     let mut output = io::stdout().lock();
     match command {
         Command::Learn { output: draft, timeout, argv } => {
@@ -451,6 +472,7 @@ fn run(command: Command) -> io::Result<ExitCode> {
                 &options,
                 cwd.as_deref(),
                 stdin,
+                workspace_defaulted,
                 argv,
                 audit_log.as_deref(),
             );
@@ -517,13 +539,17 @@ fn main() -> ExitCode {
     // run/check bind the trusted workspace to the current directory when no
     // explicit --workspace is given; the same binding validation (ownership,
     // permissions, symlink resolution) applies to either source.
+    let mut workspace_defaulted = false;
     if let Some(options) = match &mut command {
         Command::Run { options, .. } | Command::Check { options, .. } => Some(options),
         _ => None,
     } {
         if options.workspace.is_none() {
             match std::env::current_dir() {
-                Ok(directory) => options.workspace = Some(directory),
+                Ok(directory) => {
+                    options.workspace = Some(directory);
+                    workspace_defaulted = true;
+                }
                 Err(error) => {
                     eprintln!(
                         "hypershell: default --workspace from the current directory failed: {error}"
@@ -542,7 +568,7 @@ fn main() -> ExitCode {
     ) {
         reexec::maybe_reexec(&args);
     }
-    match run(command) {
+    match run(command, workspace_defaulted) {
         Ok(status) => status,
         Err(error) => {
             // stderr itself may be the failed audit/output sink. Preserve the
@@ -634,8 +660,27 @@ mod cli_tests {
     #[test]
     fn run_dash_leading_unknown_tokens_stay_usage_errors() {
         assert!(parse(&tokens(&["run", "--nope", "/bin/echo"])).is_err());
-        assert!(parse(&tokens(&["run", "--profile"])).is_err());
         assert!(parse(&tokens(&["run"])).is_err());
+    }
+
+    #[test]
+    fn run_valueless_trailing_options_report_missing_values() {
+        // A trailing option without its value must not be misreported as a
+        // missing executable.
+        assert_eq!(
+            parse(&tokens(&["run", "--profile"])).err().as_deref(),
+            Some("option requires a value for --profile")
+        );
+        assert_eq!(
+            parse(&tokens(&["run", "--cwd", "--", "/bin/true"]))
+                .err()
+                .as_deref(),
+            Some("option requires a nonempty value")
+        );
+        assert_eq!(
+            parse(&tokens(&["learn", "--output"])).err().as_deref(),
+            Some("option requires a value for --output")
+        );
     }
 
     #[test]
