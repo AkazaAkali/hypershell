@@ -275,28 +275,28 @@ fn check_output_failures_override_readiness_exit_codes() {
 
 #[test]
 fn help_works_for_every_subcommand_shape() {
-    for args in [
-        "check --help",
-        "check -h",
-        "profile list --help",
-        "profile show name --help",
-        "profile init name --help",
-        "policy check name --help",
-        "backend capabilities --help",
-        "run --profile x --help",
-        "serve --help",
-        "help",
-        "--help",
+    // A trailing --help routes to the owning subcommand's help; without a
+    // subcommand it stays global.
+    for (args, usage) in [
+        ("check --help", "Usage: hypershell check"),
+        ("check -h", "Usage: hypershell check"),
+        ("profile list --help", "Usage: hypershell profile"),
+        ("profile show name --help", "Usage: hypershell profile"),
+        ("profile init name --help", "Usage: hypershell profile"),
+        ("policy check name --help", "Usage: hypershell policy"),
+        ("backend capabilities --help", "Usage: hypershell backend"),
+        ("run --profile x --help", "Usage: hypershell run"),
+        ("serve --help", "Usage: hypershell serve"),
+        ("help", "Usage: hypershell COMMAND"),
+        ("--help", "Usage: hypershell COMMAND"),
     ] {
         let output = run(&args.split(' ').collect::<Vec<_>>());
         assert_eq!(output.status.code(), Some(0), "args: {args}");
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(text.contains("usage: hypershell run"), "args: {args}");
-        assert!(text.contains("hypershell --help"), "args: {args}");
+        assert!(text.contains(usage), "args: {args}");
         // --policy was removed in favor of --profile: the help text must
         // never point users at a flag that is now a usage error.
         assert!(!text.contains("--policy"), "args: {args}");
-        assert!(text.contains("--profile"), "args: {args}");
     }
 
     // `--` starts the payload: a later --help belongs to the workload, not the CLI.
