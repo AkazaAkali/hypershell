@@ -166,11 +166,18 @@ fn run_plan(
             .enforcement_report()
             .is_some_and(|report| report.network_mode == crate::capabilities::NetMode::None);
     let stdin = plan.stdin.clone();
+    // Passthrough hands the caller's real descriptors to the payload so
+    // long-running console output streams live instead of appearing when
+    // the job ends. It is refused when an output limit is declared (its
+    // bound is only enforceable while the parent captures) or stdio is an
+    // inherited socket capability (offline isolation needs managed stdio).
+    // The resource budget's retention cap is trivially satisfied by
+    // passthrough: nothing is retained.
+    let forced_capture = policy_limit.is_some() || isolate_network_stdio;
+    let capture = forced_capture
+        || (!control.passthrough && (control.capture || plan.resource_budget.is_some()));
     let mut output = OutputCapture::new(
-        control.capture
-            || policy_limit.is_some()
-            || plan.resource_budget.is_some()
-            || isolate_network_stdio,
+        capture,
         limit as u64,
         plan.resource_budget,
         plan.terminal.as_mut(),
@@ -1450,6 +1457,53 @@ mod tests {
         let result = Launcher::new().unwrap().execute(plan).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
+        assert_reaped(result.pid as libc::pid_t);
+    }
+
+    #[test]
+    fn passthrough_control_hands_real_stdio_to_confined_payload() {
+        // The payload records its fd 1 identity; under a passthrough control
+        // it must be this test process's own stdout (same open file), the
+        // budget must not re-force capture (nothing is retained), and the
+        // outcome must carry no collected output.
+        let dir = std::env::temp_dir().join(format!(
+            "hypershell-direct-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("stdio-record");
+        let code = "import os, sys\nstat = os.fstat(1)\n".to_owned()
+            + r#"open(sys.argv[1], "w").write(f"{stat.st_dev}:{stat.st_ino}")"#;
+        let record_path = record.to_str().unwrap().to_owned();
+        let argv: Vec<String> = vec![
+            "/usr/bin/python3".into(),
+            "-I".into(),
+            "-S".into(),
+            "-c".into(),
+            code,
+            record_path,
+        ];
+        let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let Some(plan) = real_confined_plan("/usr/bin/python3", &argv_ref, &dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let control = Arc::new(LaunchControl::direct());
+        let result = Launcher::new()
+            .unwrap()
+            .execute_controlled(plan, control)
+            .unwrap();
+        assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
+        assert!(result.stdout.is_empty(), "{:?}", result.stdout);
+        let recorded = std::fs::read_to_string(&record).unwrap();
+        let own = unsafe {
+            let mut stat: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(libc::STDOUT_FILENO, &mut stat), 0);
+            format!("{}:{}", stat.st_dev, stat.st_ino)
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recorded, own, "payload fd 1 is not the caller's stdout");
         assert_reaped(result.pid as libc::pid_t);
     }
 

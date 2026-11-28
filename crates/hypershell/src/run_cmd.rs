@@ -491,6 +491,11 @@ fn run_inner(
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
     job.stdin = stdin;
+    // An interactive terminal expects live output: hand our real stdio to
+    // the payload (pipes and files keep managed capture, and a declared
+    // output limit forces capture regardless — see the launcher).
+    job.direct_stdio = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+        && unsafe { libc::isatty(libc::STDERR_FILENO) == 1 };
     let result = run_job(&runtime, job, output, error_output, audit, &observation);
     runtime.shutdown().map_err(io::Error::other)?;
     result

@@ -239,8 +239,19 @@ impl NamespacePlan {
         plan.deny_mounts = deny_mounts;
         plan.isolation = isolation;
         plan.hostname = hostname;
-        plan.proc_staging = CString::new(format!("/tmp/hypershell-proc-{}", std::process::id()))
-            .map_err(|_| invalid("procfs staging path contains an interior NUL"))?;
+        // Unique per launch, not per process: one launcher process serves
+        // concurrent jobs (worker threads, parallel tests), and a shared
+        // staging path would race their bind/move pairs. The child path
+        // stays allocation-free: only the parent builds this.
+        static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        plan.proc_staging = CString::new(format!(
+            "/tmp/hypershell-proc-{}-{}",
+            std::process::id(),
+            sequence
+        ))
+        .map_err(|_| invalid("procfs staging path contains an interior NUL"))?;
         Ok(plan)
     }
 

@@ -46,6 +46,10 @@ pub struct JobSpec {
     pub pool: Option<String>,
     /// Optional finite stdin payload materialized as the child's fd 0.
     pub stdin: Option<Vec<u8>>,
+    /// Hand the caller's real stdio to the payload instead of capturing.
+    /// Only honored when no output limit is declared and stdio is not a
+    /// socket capability (the backend keeps managed capture there).
+    pub direct_stdio: bool,
 }
 
 impl JobSpec {
@@ -64,6 +68,7 @@ impl JobSpec {
             python: None,
             pool: None,
             stdin: None,
+            direct_stdio: false,
         }
     }
 }
@@ -263,6 +268,7 @@ pub struct PreparedJob {
     prepared: Instant,
     timeout: Option<Duration>,
     max_output_bytes: u64,
+    direct_stdio: bool,
 }
 
 impl PreparedJob {
@@ -581,6 +587,7 @@ impl ExecutionBackend for Runtime {
             prepared: Instant::now(),
             timeout,
             max_output_bytes,
+            direct_stdio: job.direct_stdio,
         })
     }
 
@@ -588,7 +595,11 @@ impl ExecutionBackend for Runtime {
         if job.owner != self.owner {
             return Err(ExecutionError::WrongBackend);
         }
-        let control = Arc::new(TaskControl::new(job.timeout, job.max_output_bytes as usize));
+        let control = Arc::new(TaskControl::new(
+            job.timeout,
+            job.max_output_bytes as usize,
+            job.direct_stdio,
+        ));
         let shared = Arc::new(JobShared {
             id: job.id,
             owner: self.owner,

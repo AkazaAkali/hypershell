@@ -205,16 +205,18 @@ pub enum TaskStop {
 pub struct TaskControl {
     timeout: Option<Duration>,
     output_limit: usize,
+    direct_stdio: bool,
     stop: AtomicU8,
     signals: AtomicU8,
     pid: AtomicU32,
 }
 
 impl TaskControl {
-    pub fn new(timeout: Option<Duration>, output_limit: usize) -> Self {
+    pub fn new(timeout: Option<Duration>, output_limit: usize, direct_stdio: bool) -> Self {
         Self {
             timeout,
             output_limit,
+            direct_stdio,
             stop: AtomicU8::new(0),
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
@@ -227,6 +229,11 @@ impl TaskControl {
 
     pub fn output_limit(&self) -> usize {
         self.output_limit
+    }
+
+    /// The caller asked for its real stdio to reach the payload directly.
+    pub fn direct_stdio(&self) -> bool {
+        self.direct_stdio
     }
 
     pub fn request_stop(&self, reason: TaskStop) {
