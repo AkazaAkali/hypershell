@@ -92,7 +92,7 @@ fn bundled_profiles_validate_complete_documents_without_kernel_probes() {
         "agent-base",
         "hermes",
         "openclaw",
-        "jiuwen-swarm",
+        "jiuwenswarm",
     ] {
         let entry = entries
             .as_array()
@@ -139,7 +139,7 @@ fn profile_show_exposes_complete_standalone_sources() {
         "agent-base",
         "hermes",
         "openclaw",
-        "jiuwen-swarm",
+        "jiuwenswarm",
     ] {
         let output = fixture.run(&["profile", "show", name, "--json"]);
         assert!(output.status.success());
@@ -498,7 +498,7 @@ fn profile_init_hermes_shadows_the_builtin_and_runs_under_its_own_name() {
 fn jiuwen_swarm_template_personalizes_with_state_root_and_project_venv() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(fixture.root.join("home/.jiuwenswarm")).unwrap();
-    let created = fixture.run(&["profile", "init", "jiuwen-swarm", "--json"]);
+    let created = fixture.run(&["profile", "init", "jiuwenswarm", "--json"]);
     assert!(
         created.status.success(),
         "{}",
@@ -518,7 +518,7 @@ fn jiuwen_swarm_template_personalizes_with_state_root_and_project_venv() {
     assert!(text.contains("${WORKSPACE}/.venv/bin"), "{text}");
     assert!(text.contains("script_launch = \"interpret\""), "{text}");
     assert!(text.contains("${WORKSPACE}"), "{text}");
-    assert!(fixture.validate("jiuwen-swarm").status.success());
+    assert!(fixture.validate("jiuwenswarm").status.success());
 }
 
 #[test]

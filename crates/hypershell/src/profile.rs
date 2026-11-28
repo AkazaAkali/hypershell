@@ -25,8 +25,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("hermes", include_str!("../../../profiles/hermes.toml")),
     ("openclaw", include_str!("../../../profiles/openclaw.toml")),
     (
-        "jiuwen-swarm",
-        include_str!("../../../profiles/jiuwen-swarm.toml"),
+        "jiuwenswarm",
+        include_str!("../../../profiles/jiuwenswarm.toml"),
     ),
 ];
 
@@ -83,14 +83,9 @@ pub struct Entry {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn warnings(name: &str) -> Vec<&'static str> {
     match name {
-        "hermes" => vec![
-            "Hermes CLI launch is measured (exec chain, --version, workspace binding); \
-full agent sessions, model APIs, network egress and tools remain unverified.",
-        ],
         "openclaw" => {
             vec!["Uncertified placeholder: Agent compatibility and private paths have not been measured."]
         }
-        "jiuwen-swarm" => vec!["JiuwenSwarm CLI launch is measured (exec chain, --help, config/logging startup, state-root and venv binding); full agent sessions, model APIs, network egress and tools remain unverified."],
         _ => vec![],
     }
 }

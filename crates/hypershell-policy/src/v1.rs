@@ -2162,8 +2162,8 @@ rules = []
                 Preset::AgentDefault,
             ),
             (
-                "jiuwen-swarm",
-                include_str!("../../../profiles/jiuwen-swarm.toml"),
+                "jiuwenswarm",
+                include_str!("../../../profiles/jiuwenswarm.toml"),
                 Preset::AgentDefault,
             ),
             (
