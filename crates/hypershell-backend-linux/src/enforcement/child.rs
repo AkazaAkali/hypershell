@@ -212,7 +212,35 @@ pub(super) unsafe fn run(
                                 Ok(())
                             })
                         }
-                        Stage::Capabilities => namespace.install_capabilities(),
+                        Stage::Capabilities => {
+                            // Enter the private pid namespace BEFORE the
+                            // capability drop: the workload branch is then a
+                            // namespace member and still holds installation
+                            // authority for the private procfs mount. Every
+                            // other branch drops its own copy inside enter.
+                            // Rearm first, while this task's parent is still
+                            // the launcher: the fork inside enter replaces
+                            // the workload's parent with the trusted init,
+                            // which arms the workload's death signal itself.
+                            if namespace.private_pid() {
+                                rearm_parent_death(
+                                    fds.error_write,
+                                    stage,
+                                    parent_pid,
+                                    parent_tid,
+                                    namespace.controller_signal_probe_allowed(),
+                                );
+                                if let Err(error) =
+                                    super::pid_namespace::enter(view.terminal, fds.error_write)
+                                {
+                                    fail(fds.error_write, stage, error);
+                                }
+                                if let Err(error) = namespace.mount_procfs(view.landlock_fd) {
+                                    fail(fds.error_write, stage, error);
+                                }
+                            }
+                            namespace.install_capabilities()
+                        }
                         _ => Err(libc::EINVAL),
                     };
                     if let Err(error) = result {
@@ -222,19 +250,19 @@ pub(super) unsafe fn run(
                     // explicitly changed UID cannot signal its old controller.
                     // It still checks its parent process and must get Go over
                     // the launcher thread's descriptor before entering code.
-                    rearm_parent_death(
-                        fds.error_write,
-                        stage,
-                        parent_pid,
-                        parent_tid,
-                        namespace.controller_signal_probe_allowed(),
-                    );
-                    if stage == Stage::Capabilities && namespace.private_pid() {
-                        if let Err(error) =
-                            super::pid_namespace::enter(view.terminal, fds.error_write)
-                        {
-                            fail(fds.error_write, Stage::Namespace, error);
-                        }
+                    // The pid-namespace fork inside the Capabilities arm
+                    // already rearmed in the pre-fork task: the workload's
+                    // parent is the trusted init from then on, and it arms
+                    // the workload's death signal itself.
+                    let armed_in_arm = stage == Stage::Capabilities && namespace.private_pid();
+                    if !armed_in_arm {
+                        rearm_parent_death(
+                            fds.error_write,
+                            stage,
+                            parent_pid,
+                            parent_tid,
+                            namespace.controller_signal_probe_allowed(),
+                        );
                     }
                 }
                 Stage::Chdir => {

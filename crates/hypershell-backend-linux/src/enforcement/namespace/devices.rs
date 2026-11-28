@@ -292,6 +292,12 @@ impl DevicePlan {
         self.mode != DevicesDefault::Deny
     }
 
+    /// Pre-create the procfs mountpoint in the scaffold. The mount itself
+    /// happens later, from the workload branch: see namespace.mount_procfs.
+    pub(super) fn create_proc_directory(&self, root: RawFd) -> Result<(), i32> {
+        unsafe { create_directory(root, c"proc") }
+    }
+
     pub(super) fn report(&self) -> serde_json::Value {
         fn display(paths: &[PathBuf]) -> Vec<std::borrow::Cow<'_, str>> {
             paths.iter().map(|path| path.to_string_lossy()).collect()
