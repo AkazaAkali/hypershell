@@ -252,9 +252,10 @@ pub fn init(
     output: &mut impl Write,
     name: &OsStr,
     from: Option<&OsStr>,
+    workspace: Option<&OsStr>,
     json: bool,
 ) -> io::Result<ExitCode> {
-    let report = match crate::profile::init(name, from) {
+    let report = match crate::profile::init(name, from, workspace) {
         Ok(report) => report,
         Err(error) => return reject(error),
     };
@@ -269,6 +270,13 @@ pub fn init(
             report.from,
             report.origin
         )?;
+        if let Some(path) = &report.workspace {
+            writeln!(
+                output,
+                "Bound ${{WORKSPACE}} placeholders to {}; the copy runs from any directory.",
+                path.display()
+            )?;
+        }
         writeln!(
             output,
             "Validate with `hypershell policy check {}`.",

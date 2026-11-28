@@ -256,6 +256,9 @@ pub struct InitReport {
     pub path: PathBuf,
     pub from: String,
     pub origin: &'static str,
+    /// Absolute path bound to the source's ${WORKSPACE} placeholders, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
     pub self_contained: bool,
 }
 
@@ -270,13 +273,28 @@ pub fn is_builtin(name: &str) -> bool {
 ///
 /// The file is created with `O_EXCL`: an existing profile is never overwritten,
 /// and built-in names are rejected because bundled profiles always win lookup.
-pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
+pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Result<InitReport, Error> {
     let name = safe_name(name)?.to_owned();
     if is_builtin(&name) {
         return Err(Error::Rejected(format!(
             "profile {name:?} is a reserved built-in name; choose another name"
         )));
     }
+    // Binding ${WORKSPACE} here is the declarer-of-trust moment for a
+    // registered profile: the literal path travels with the file instead of
+    // each caller's current directory.
+    let workspace = match workspace {
+        Some(path) => {
+            let path = std::path::Path::new(path);
+            if !path.is_absolute() {
+                return Err(Error::Rejected(
+                    "profile init --workspace requires an absolute path".into(),
+                ));
+            }
+            Some(path.to_path_buf())
+        }
+        None => None,
+    };
     let directory = user_directory().ok_or_else(|| {
         Error::Rejected(
             "cannot determine user config directory (set HOME or XDG_CONFIG_HOME)".into(),
@@ -287,6 +305,10 @@ pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
 
     let selector = from.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
     let (from_name, source, origin) = source(selector)?;
+    let source = match &workspace {
+        Some(path) => source.replace("${WORKSPACE}", &path.to_string_lossy()),
+        None => source,
+    };
     let (rendered, self_contained) = render_named_template(&source, &name)?;
 
     {
@@ -315,6 +337,7 @@ pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
         path: target,
         from: from_name,
         origin,
+        workspace,
         self_contained,
     })
 }

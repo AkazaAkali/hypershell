@@ -24,19 +24,15 @@
 # captured-output CLI; use non-interactive subcommands (serve, --version).
 #
 # To run from any directory with the habitual bare command
-# (`hypershell run --profile my-hermes -- hermes ...`), personalize a copy:
+# (`hypershell run --profile my-hermes -- hermes ...`), one command:
 #
-#   hypershell profile init my-hermes --from hermes
-#   # edit ~/.config/hypershell/profiles/my-hermes.toml:
-#   #   [filesystem] read_write = ["/home/YOU/.hermes", "${SANDBOX_TMP}"]
-#   #   [identity]   working_directory = "/home/YOU/.hermes"
-#   #   [identity.environment]
-#   #   PATH = "/home/YOU/.hermes/hermes-agent/.hermes/bin:/usr/bin:/bin"
-#   #   [execution]  script_launch = "interpret"
+#   hypershell profile init my-hermes --from hermes \
+#     --workspace /home/YOU/.hermes
 #
-# A registered user profile replaces ${WORKSPACE} with your literal agent
-# root, PATH resolves the bare `hermes` wrapper, and script_launch trusts
-# its shebang interpreter so the wrapper needs no explicit /bin/sh.
+# init binds the ${WORKSPACE} placeholders to your literal agent root; PATH
+# above already resolves the bare `hermes` wrapper, and script_launch trusts
+# its shebang interpreter so the wrapper needs no explicit /bin/sh. No manual
+# edits are needed.
 
 version = 1
 
@@ -61,7 +57,7 @@ umask = 0o077
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
-PATH = "/usr/local/bin:/usr/bin:/bin"
+PATH = "${WORKSPACE}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
@@ -101,6 +97,7 @@ stderr_max = "1MiB"
 
 [execution]
 process_model = "fresh"
+script_launch = "interpret"
 
 [workspace]
 mode = "none"

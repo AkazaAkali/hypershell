@@ -407,6 +407,52 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
 }
 
 #[test]
+fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
+    let fixture = Fixture::new();
+    let workspace = fixture.root.join("agent-root");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let created = fixture.run(&[
+        "profile",
+        "init",
+        "bound",
+        "--from",
+        "hermes",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${WORKSPACE}"), "{text}");
+    assert!(text.contains(workspace.to_str().unwrap()), "{text}");
+    // The hermes template opts into script interpretation and puts the
+    // wrapper's bin directory on PATH, so the copy is runnable as-is.
+    assert!(text.contains("script_launch = \"interpret\""), "{text}");
+    assert!(text.contains("hermes-agent/.hermes/bin"), "{text}");
+    assert!(fixture.validate("bound").status.success());
+
+    // A relative path is refused instead of silently producing a broken copy.
+    let refused = fixture.run(&[
+        "profile",
+        "init",
+        "relpath",
+        "--from",
+        "hermes",
+        "--workspace",
+        "relative/path",
+    ]);
+    assert_eq!(refused.status.code(), Some(126));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("absolute"), "{stderr}");
+}
+
+#[test]
 fn profile_init_parses_quoted_toml_and_rejects_overlong_names() {
     let fixture = Fixture::new();
     // Quoted keys are legal TOML; init must not append a duplicate `name` key
