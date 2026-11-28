@@ -592,7 +592,10 @@ fn run_job(
             }
         }
         audit.pump()?;
-        if terminal_io.is_live() {
+        // Pump unconditionally: the pump itself attaches the terminal handle
+        // once the worker publishes it (is_live gates nothing here — gating
+        // on it would never let the first attach happen).
+        if interactive {
             terminal_io.pump(&handle, output)?;
         }
         let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
@@ -656,8 +659,10 @@ fn run_job(
         }
     }
     // Terminal jobs stream their console live through the mirror; the
-    // captured copy would duplicate every byte.
-    let stdout_result = if terminal_io.is_live() {
+    // captured copy would duplicate every byte. A job that never attached a
+    // terminal (PTY allocation refused, output limit declared) keeps the
+    // captured end-of-job delivery.
+    let stdout_result = if interactive && terminal_io.is_live() {
         terminal_io.finish();
         Ok(())
     } else {
