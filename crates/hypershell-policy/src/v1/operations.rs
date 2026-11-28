@@ -60,6 +60,14 @@ impl CommonOperations {
 
 impl PolicyDocumentV1 {
     pub fn unsupported_operation(&self, backend: &str) -> Option<&'static str> {
+        if backend == "macos.seatbelt" {
+            if self.filesystem.devices_default != DevicesDefault::Deny {
+                return Some("filesystem.devices_default");
+            }
+            if !self.filesystem.devices_allow.is_empty() {
+                return Some("filesystem.devices_allow");
+            }
+        }
         if backend != "linux.process" {
             return None;
         }
