@@ -50,6 +50,9 @@ pub(crate) fn maybe_reexec(args: &[OsString]) {
         .arg("--scope")
         .arg("--collect")
         .arg("--same-dir")
+        // Suppress the "Running as unit: ..." notice: the CLI, not systemd,
+        // owns the terminal's stderr contract with the user.
+        .arg("--quiet")
         .arg(format!("--setenv={REEXEC_ENV}=1"))
         .arg("--")
         .arg(&executable)
