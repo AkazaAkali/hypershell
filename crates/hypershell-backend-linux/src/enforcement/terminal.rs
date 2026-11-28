@@ -167,6 +167,19 @@ impl TerminalIo {
     }
 }
 
+impl hypershell_core::backend::JobTerminal for TerminalIo {
+    fn write_input(&self, bytes: &[u8]) -> io::Result<usize> {
+        TerminalIo::write_input(self, bytes)
+    }
+    fn take_output(&self) -> Vec<u8> {
+        // Bounded by the runtime's cumulative output budget in the pump.
+        self.read_output(64 * 1024)
+    }
+    fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+        TerminalIo::resize(self, rows, cols)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TerminalLease {
     pub terminal: TerminalIo,

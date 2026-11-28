@@ -46,10 +46,12 @@ pub struct JobSpec {
     pub pool: Option<String>,
     /// Optional finite stdin payload materialized as the child's fd 0.
     pub stdin: Option<Vec<u8>>,
-    /// Hand the caller's real stdio to the payload instead of capturing.
+    /// Run the job on an interactive terminal: the backend allocates a
+    /// PTY, the payload owns it as its controlling terminal, and the
+    /// caller forwards input and mirrors output while the job runs.
     /// Only honored when no output limit is declared and stdio is not a
     /// socket capability (the backend keeps managed capture there).
-    pub direct_stdio: bool,
+    pub interactive_stdio: bool,
 }
 
 impl JobSpec {
@@ -68,7 +70,7 @@ impl JobSpec {
             python: None,
             pool: None,
             stdin: None,
-            direct_stdio: false,
+            interactive_stdio: false,
         }
     }
 }
@@ -268,7 +270,7 @@ pub struct PreparedJob {
     prepared: Instant,
     timeout: Option<Duration>,
     max_output_bytes: u64,
-    direct_stdio: bool,
+    interactive_stdio: bool,
 }
 
 impl PreparedJob {
@@ -338,6 +340,10 @@ impl JobHandle {
     }
     pub fn pid(&self) -> Option<u32> {
         self.shared.control.started_pid()
+    }
+    /// The interactive terminal the backend attached, if the job is one.
+    pub fn terminal(&self) -> Option<Arc<dyn super::backend::JobTerminal>> {
+        self.shared.control.terminal()
     }
     pub fn state(&self) -> JobState {
         let mut progress = lock(&self.shared.progress);
@@ -587,7 +593,7 @@ impl ExecutionBackend for Runtime {
             prepared: Instant::now(),
             timeout,
             max_output_bytes,
-            direct_stdio: job.direct_stdio,
+            interactive_stdio: job.interactive_stdio,
         })
     }
 
@@ -598,7 +604,7 @@ impl ExecutionBackend for Runtime {
         let control = Arc::new(TaskControl::new(
             job.timeout,
             job.max_output_bytes as usize,
-            job.direct_stdio,
+            job.interactive_stdio,
         ));
         let shared = Arc::new(JobShared {
             id: job.id,

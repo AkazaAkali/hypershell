@@ -166,18 +166,28 @@ fn run_plan(
             .enforcement_report()
             .is_some_and(|report| report.network_mode == crate::capabilities::NetMode::None);
     let stdin = plan.stdin.clone();
-    // Passthrough hands the caller's real descriptors to the payload so
-    // long-running console output streams live instead of appearing when
-    // the job ends. It is refused when an output limit is declared (its
-    // bound is only enforceable while the parent captures) or stdio is an
-    // inherited socket capability (offline isolation needs managed stdio).
-    // The resource budget's retention cap is trivially satisfied by
-    // passthrough: nothing is retained.
+    // Interactive jobs run on a PTY: the payload gets the slave as its
+    // controlling terminal (its own foreground process group, so tcsetattr
+    // and job control work), while the caller forwards input and mirrors
+    // output through the handle published on the task control. Refused when
+    // an output limit is declared (its bound is only enforceable while the
+    // parent captures) or stdio is an inherited socket capability (offline
+    // isolation needs managed stdio); a PTY allocation failure falls back to
+    // managed capture, never to raw descriptor passthrough (a background
+    // process group would SIGTTOU-stop the first tcsetattr).
     let forced_capture = policy_limit.is_some() || isolate_network_stdio;
-    let capture = forced_capture
-        || (!control.passthrough && (control.capture || plan.resource_budget.is_some()));
+    if control.interactive_stdio && !forced_capture && plan.terminal.is_none() {
+        if let Ok(terminal) = super::terminal::TerminalIo::new(24, 80) {
+            if let Ok(lease) = terminal.claim() {
+                if let Some(task) = &control.task {
+                    task.attach_terminal(Arc::new(terminal));
+                }
+                plan.terminal = Some(lease);
+            }
+        }
+    }
     let mut output = OutputCapture::new(
-        capture,
+        control.capture || plan.resource_budget.is_some() || plan.terminal.is_some(),
         limit as u64,
         plan.resource_budget,
         plan.terminal.as_mut(),
@@ -1461,20 +1471,22 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_control_hands_real_stdio_to_confined_payload() {
-        // The payload records its fd 1 identity; under a passthrough control
-        // it must be this test process's own stdout (same open file), the
-        // budget must not re-force capture (nothing is retained), and the
-        // outcome must carry no collected output.
+    fn interactive_control_runs_the_payload_on_a_controlling_pty() {
+        // The payload owns the PTY slave as its controlling terminal: it
+        // setsid itself (ProcessGroup stage), claims the ctty (Stdio stage),
+        // and reads /dev/tty — no background-group SIGTTOU stop, which is
+        // what silenced TUI payloads behind raw descriptor passthrough.
         let dir = std::env::temp_dir().join(format!(
-            "hypershell-direct-{}-{:?}",
+            "hypershell-interactive-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let record = dir.join("stdio-record");
-        let code = "import os, sys\nstat = os.fstat(1)\n".to_owned()
-            + r#"open(sys.argv[1], "w").write(f"{stat.st_dev}:{stat.st_ino}")"#;
+        let record = dir.join("ctty-record");
+        let code = "import os, sys\n".to_owned()
+            + r#"has_ctty = os.open("/dev/tty", os.O_RDWR) >= 0"#
+            + "\n"
+            + r#"open(sys.argv[1], "w").write("ctty=%s" % has_ctty)"#;
         let record_path = record.to_str().unwrap().to_owned();
         let argv: Vec<String> = vec![
             "/usr/bin/python3".into(),
@@ -1489,21 +1501,15 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        let control = Arc::new(LaunchControl::direct());
+        let control = Arc::new(LaunchControl::interactive());
         let result = Launcher::new()
             .unwrap()
             .execute_controlled(plan, control)
             .unwrap();
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
-        assert!(result.stdout.is_empty(), "{:?}", result.stdout);
         let recorded = std::fs::read_to_string(&record).unwrap();
-        let own = unsafe {
-            let mut stat: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(libc::STDOUT_FILENO, &mut stat), 0);
-            format!("{}:{}", stat.st_dev, stat.st_ino)
-        };
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(recorded, own, "payload fd 1 is not the caller's stdout");
+        assert_eq!(recorded, "ctty=True");
         assert_reaped(result.pid as libc::pid_t);
     }
 

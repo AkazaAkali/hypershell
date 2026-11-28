@@ -5,10 +5,11 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fmt::Debug,
+    fmt::{self, Debug},
+    io,
     sync::{
         atomic::{AtomicU32, AtomicU8, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -199,27 +200,53 @@ pub enum TaskStop {
     Revoked,
 }
 
+/// Parent-side handle to the job's interactive terminal. The backend
+/// allocates a PTY for terminal jobs, gives the payload its slave as a
+/// controlling terminal, and publishes this handle so the caller can
+/// forward keyboard input and mirror output while the job runs.
+pub trait JobTerminal: Send + Sync + fmt::Debug {
+    /// Forward caller keyboard input into the terminal.
+    fn write_input(&self, bytes: &[u8]) -> io::Result<usize>;
+    /// Drain output mirrored from the terminal since the last call.
+    fn take_output(&self) -> Vec<u8>;
+    /// Match the terminal window to the caller's window.
+    fn resize(&self, rows: u16, cols: u16) -> io::Result<()>;
+}
+
 /// Shared state for an opaque task, with semantic signals instead of native
 /// integers or descriptors. The backend publishes the PID after installation.
-#[derive(Debug)]
 pub struct TaskControl {
     timeout: Option<Duration>,
     output_limit: usize,
-    direct_stdio: bool,
+    interactive_stdio: bool,
     stop: AtomicU8,
     signals: AtomicU8,
     pid: AtomicU32,
+    terminal: Mutex<Option<Arc<dyn JobTerminal>>>,
+}
+
+impl fmt::Debug for TaskControl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TaskControl")
+            .field("timeout", &self.timeout)
+            .field("output_limit", &self.output_limit)
+            .field("interactive_stdio", &self.interactive_stdio)
+            .field("has_terminal", &self.terminal.lock().is_ok())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TaskControl {
-    pub fn new(timeout: Option<Duration>, output_limit: usize, direct_stdio: bool) -> Self {
+    pub fn new(timeout: Option<Duration>, output_limit: usize, interactive_stdio: bool) -> Self {
         Self {
             timeout,
             output_limit,
-            direct_stdio,
+            interactive_stdio,
             stop: AtomicU8::new(0),
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
+            terminal: Mutex::new(None),
         }
     }
 
@@ -231,9 +258,25 @@ impl TaskControl {
         self.output_limit
     }
 
-    /// The caller asked for its real stdio to reach the payload directly.
-    pub fn direct_stdio(&self) -> bool {
-        self.direct_stdio
+    /// The caller asked for an interactive terminal job.
+    pub fn interactive_stdio(&self) -> bool {
+        self.interactive_stdio
+    }
+
+    /// The backend installs the terminal handle once its PTY is claimed.
+    pub fn attach_terminal(&self, terminal: Arc<dyn JobTerminal>) {
+        *self
+            .terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(terminal);
+    }
+
+    /// The interactive terminal for this job, if the backend attached one.
+    pub fn terminal(&self) -> Option<Arc<dyn JobTerminal>> {
+        self.terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn request_stop(&self, reason: TaskStop) {

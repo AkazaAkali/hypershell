@@ -50,7 +50,7 @@ preferred_backends = []
 [identity]
 mode = "unprivileged"
 clear_environment = true
-inherit_environment = ["LANG", "LC_ALL", "HOME"]
+inherit_environment = ["LANG", "LC_ALL", "HOME", "TERM"]
 umask = 0o077
 working_directory = "${WORKSPACE}"
 
