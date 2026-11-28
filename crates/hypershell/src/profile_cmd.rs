@@ -115,7 +115,6 @@ pub fn policy_report(
         .copied()
         .filter(|name| match *name {
             "WORKSPACE" => options.workspace.is_none(),
-            "AGENT_STATE" => options.agent_state.is_none(),
             _ => false,
         })
         .collect();

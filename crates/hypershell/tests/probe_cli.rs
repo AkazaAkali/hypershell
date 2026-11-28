@@ -116,8 +116,11 @@ fn version_and_help_remain_available_without_probing() {
         let result = run(&[flag]);
         assert!(result.status.success());
         let text = String::from_utf8(result.stdout).unwrap();
-        assert!(text.contains("check --probe-only [--json]"));
-        assert!(text.contains("exit code 0 means diagnostics completed"));
+        assert!(text.contains("Commands:"));
+        assert!(
+            text.contains("Documentation:"),
+            "global help points at docs"
+        );
     }
 }
 

@@ -26,13 +26,24 @@ const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [-
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell backend capabilities --profile NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell serve --stdio [context options]\n\
-                    \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)] [--agent-state ABSOLUTE_PATH]\n\
+                    \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)]\n\
                     \x20      hypershell --version\n\
                     \x20      hypershell --help";
+
+enum HelpTopic {
+    Run,
+    Learn,
+    Check,
+    Profile,
+    Policy,
+    Backend,
+    Serve,
+}
 
 enum Command {
     Version,
     Help,
+    TopicHelp(HelpTopic),
     Learn {
         output: std::path::PathBuf,
         timeout: u32,
@@ -143,8 +154,6 @@ fn context_flag(
 ) -> Result<(), String> {
     if flag == "--workspace" && options.workspace.is_none() {
         options.workspace = Some(value(flags)?.into());
-    } else if flag == "--agent-state" && options.agent_state.is_none() {
-        options.agent_state = Some(value(flags)?.into());
     } else {
         return Err(format!(
             "unknown or duplicate argument {}",
@@ -172,7 +181,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         .last()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        return Ok(Command::Help);
+        return Ok(help_request(args.first()));
     }
     match args {
         [arg] if arg == "--version" || arg == "-V" => Ok(Command::Version),
@@ -214,7 +223,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             while let Some(flag) = flags.next() {
                 if flag == "--stdio" && !stdio {
                     stdio = true;
-                } else if flag == "--workspace" || flag == "--agent-state" {
+                } else if flag == "--workspace" {
                     context_flag(flag, &mut flags, &mut options)?;
                 } else {
                     return Err("unknown or duplicate serve option".into());
@@ -236,7 +245,6 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--drop-capability",
                 "--deny-syscall",
                 "--workspace",
-                "--agent-state",
             ];
             let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
             let argv = flags[payload_start..].to_vec();
@@ -322,11 +330,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     context_flag(flag, &mut flags, &mut options)?;
                 }
             }
-            if probe_only
-                && (profile.is_some()
-                    || options.workspace.is_some()
-                    || options.agent_state.is_some())
-            {
+            if probe_only && (profile.is_some() || options.workspace.is_some()) {
                 Err("--probe-only cannot select a profile or compilation context".into())
             } else if probe_only {
                 Ok(Command::Probe { json, audit_log })
@@ -478,26 +482,8 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
             );
         }
         Command::Version => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
-        Command::Help => writeln!(
-            output,
-            "Hypershell sandbox runtime and diagnostics\n\n{USAGE}\n\n\
-             run/check default to the platform default policy.\n\
-             run uses null stdin and bounded captured output.\n\
-             run forwards SIGINT/SIGTERM/SIGWINCH; noninteractive cancellation reaps before exit.\n\
-             run/check emit JSONL audit to stderr or append to --audit-log PATH.\n\
-             check prepares and discards execution resources without running a workload.\n\
-             profile validate compiles without requiring kernel capabilities or cgroup delegation.\n\
-             profile init scaffolds an editable user profile copied from an existing one.\n\
-             Select a complete trusted policy with --policy. Use policy check to validate a declaration.\n\
-             Ready/Degraded exit 0; FailClosed or invalid profile exits 126.\n\
-             Probe exit code 0 means diagnostics completed, even if capabilities are unavailable.\n\
-             Infrastructure failure exits 125; run preserves payload exit codes and uses 124 for timeout.\n\
-             Policy denial exits 126; missing executable exits 127; invalid arguments exit 2.\n\
-             serve provides proto=3 framed stdio owned by its caller.\n\
-             learn traces trusted host commands without sandboxing; it writes a manual-review draft only.\n\
-             learn needs /usr/bin/strace, refuses existing output, and never enables observed permissions.\n\
-             serve and the Python SDK use captured output."
-        )?,
+        Command::Help => writeln!(output, "{GLOBAL_HELP}")?,
+        Command::TopicHelp(topic) => writeln!(output, "{}", topic.help())?,
         Command::Probe { json, audit_log } => {
             drop(output);
             return check::probe_run(json, audit_log.as_deref());
@@ -707,3 +693,173 @@ mod cli_tests {
         assert_eq!(argv, tokens(&["/usr/bin/strace", "echo"]));
     }
 }
+
+/// The --help reflex shows the help of the subcommand that owns the option
+/// region; anything else (including no subcommand) shows the global help.
+fn help_request(command: Option<&OsString>) -> Command {
+    match command.and_then(|command| command.to_str()) {
+        Some("run") => Command::TopicHelp(HelpTopic::Run),
+        Some("learn") => Command::TopicHelp(HelpTopic::Learn),
+        Some("check") => Command::TopicHelp(HelpTopic::Check),
+        Some("profile") => Command::TopicHelp(HelpTopic::Profile),
+        Some("policy") => Command::TopicHelp(HelpTopic::Policy),
+        Some("backend") => Command::TopicHelp(HelpTopic::Backend),
+        Some("serve") => Command::TopicHelp(HelpTopic::Serve),
+        _ => Command::Help,
+    }
+}
+
+const GLOBAL_HELP: &str = concat!(
+    "Hypershell sandbox runtime and diagnostics\n",
+    "\n",
+    "Usage: hypershell COMMAND [options] [--help]\n",
+    "\n",
+    "Commands:\n",
+    "  run       Run a payload under a sandbox profile\n",
+    "  learn     Trace a trusted command and draft a policy for manual review\n",
+    "  check     Verify a profile by preparing resources without a workload\n",
+    "  profile   Manage user profiles (list, show, validate, init)\n",
+    "  policy    Inspect policy declarations (check, explain, inspect)\n",
+    "  backend   Report host enforcement capabilities for a profile\n",
+    "  serve     Serve the proto=3 stdio protocol for the Python SDK\n",
+    "\n",
+    "version and help:\n",
+    "  --version, -V    Print the version\n",
+    "  --help, -h       Show this help; `hypershell COMMAND --help` for one command\n",
+    "\n",
+    "Documentation: docs/ in the source repository (cli.md, audit.md,\n",
+    "cgroup-delegate.md).\n",
+);
+
+impl HelpTopic {
+    fn help(&self) -> &'static str {
+        match self {
+            HelpTopic::Run => RUN_HELP,
+            HelpTopic::Learn => LEARN_HELP,
+            HelpTopic::Check => CHECK_HELP,
+            HelpTopic::Profile => PROFILE_HELP,
+            HelpTopic::Policy => POLICY_HELP,
+            HelpTopic::Backend => BACKEND_HELP,
+            HelpTopic::Serve => SERVE_HELP,
+        }
+    }
+}
+
+const RUN_HELP: &str = concat!(
+    "Usage: hypershell run [OPTIONS] [--] CMD [ARG...]\n",
+    "\n",
+    "Run CMD under a sandbox profile. stdout and stderr are captured and bounded;\n",
+    "SIGINT/SIGTERM/SIGWINCH are forwarded; stdin stays closed unless --stdin.\n",
+    "The payload starts at the first argument that is not an option; arguments\n",
+    "after it, including flags, belong to the payload.\n",
+    "\n",
+    "Options:\n",
+    "      --profile NAME_OR_PATH   Builtin profile name, user registry name, or a\n",
+    "                               complete policy document path\n",
+    "                               (default: python-code)\n",
+    "      --workspace PATH         Trusted payload workspace directory\n",
+    "                               (default: current directory)\n",
+    "      --stdin                  Read the CLI's stdin to EOF (max 1 MiB) and\n",
+    "                               deliver it as the payload's fd 0\n",
+    "      --cwd PATH               Working directory inside the sandbox; absolute\n",
+    "                               path or trusted variable expression\n",
+    "      --timeout-ms N           Wall-clock budget; exceeding it kills the\n",
+    "                               payload and exits 124\n",
+    "      --max-output-bytes N     Budget for captured stdout and stderr; output\n",
+    "                               is truncated when exceeded\n",
+    "      --drop-capability NAME   Drop a capability beyond the policy (repeatable)\n",
+    "      --deny-syscall NAME      Deny a syscall beyond the policy (repeatable)\n",
+    "      --restrictions JSON      Job-local tightening: filesystem,\n",
+    "                               capability_drop, additional_deny\n",
+    "      --audit-log PATH         Append JSONL audit events to PATH\n",
+    "                               (stderr otherwise)\n",
+    "\n",
+    "Exit codes:\n",
+    "  0      the payload exited successfully\n",
+    "  124    the payload exceeded --timeout-ms\n",
+    "  125    sandbox infrastructure failed before the payload ran\n",
+    "  126    the profile was rejected or denied the workload\n",
+    "  127    the payload executable is missing\n",
+    "  other  codes pass through from the payload unchanged\n",
+    "\n",
+    "For a custom sandbox, write a complete policy document, pass its path with\n",
+    "--profile, and validate it with `policy check`.\n",
+    "\n",
+    "See also `hypershell --help` and docs/cli.md.\n",
+);
+
+const CHECK_HELP: &str = concat!(
+    "Usage: hypershell check [OPTIONS] [--profile NAME_OR_PATH]\n",
+    "       hypershell check --probe-only [OPTIONS]\n",
+    "\n",
+    "Compile a profile and prepare its execution resources, then discard them\n",
+    "without running a workload. --probe-only reports host enforcement\n",
+    "capabilities only.\n",
+    "\n",
+    "Options:\n",
+    "      --profile NAME_OR_PATH   Profile to verify (default: python-code)\n",
+    "      --workspace PATH         Trusted workspace binding\n",
+    "                               (default: current directory)\n",
+    "      --json                   Machine-readable report\n",
+    "      --audit-log PATH         Append JSONL audit events to PATH\n",
+    "      --probe-only             Report host enforcement capabilities only\n",
+    "\n",
+    "Exit codes:\n",
+    "  0      the host is Ready or Degraded for the profile\n",
+    "  125    infrastructure failure\n",
+    "  126    invalid or rejected profile\n",
+    "\n",
+    "See also `hypershell --help` and docs/cli.md.\n",
+);
+
+const LEARN_HELP: &str = concat!(
+    "Usage: hypershell learn --output DRAFT.toml [OPTIONS] [--] CMD [ARG...]\n",
+    "\n",
+    "Trace a trusted command on the host without sandboxing and draft a policy\n",
+    "for manual review. The draft never enables observed permissions. Requires\n",
+    "/usr/bin/strace; refuses an existing output file.\n",
+    "\n",
+    "Options:\n",
+    "      --output PATH            Draft destination; must not exist (required)\n",
+    "      --timeout SECONDS        Trace budget, 1..300 (default: 10)\n",
+    "\n",
+    "See docs/learn.md for the draft format and review workflow.\n",
+);
+
+const PROFILE_HELP: &str = concat!(
+    "Usage: hypershell profile list [--json]\n",
+    "       hypershell profile show NAME_OR_PATH [--json]\n",
+    "       hypershell profile validate NAME_OR_PATH [--json]\n",
+    "       hypershell profile init NAME [--from NAME_OR_PATH] [--json]\n",
+    "\n",
+    "Manage user profiles in the registry. validate compiles a profile without\n",
+    "kernel capabilities or cgroup delegation. init scaffolds an editable user\n",
+    "profile copied from an existing one. See docs/profiles.md.\n",
+);
+
+const POLICY_HELP: &str = concat!(
+    "Usage: hypershell policy check|explain|inspect NAME_OR_PATH [--json]\n",
+    "       [context options]\n",
+    "\n",
+    "Inspect policy declarations: check validates one, explain reports the\n",
+    "compiled semantics including alias and optional-path handling, inspect dumps\n",
+    "the compiled view. Context options supply the ${WORKSPACE} binding the\n",
+    "declaration references. See docs/policy.md.\n",
+);
+
+const BACKEND_HELP: &str = concat!(
+    "Usage: hypershell backend capabilities --profile NAME_OR_PATH [--json]\n",
+    "       [context options]\n",
+    "\n",
+    "Report what this host can enforce for a profile: isolation backend,\n",
+    "filesystem enforcement, capabilities, and resource controls.\n",
+);
+
+const SERVE_HELP: &str = concat!(
+    "Usage: hypershell serve --stdio [context options]\n",
+    "\n",
+    "Serve the proto=3 framed stdio protocol used by the Python SDK. The service\n",
+    "is owned by its caller: requests are serialized on its pipes and shutdown\n",
+    "follows the protocol. Context options select the bindings registered\n",
+    "policies compile against. See docs/protocol.md.\n",
+);

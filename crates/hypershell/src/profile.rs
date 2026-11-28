@@ -45,7 +45,6 @@ pub const BUILTINS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub struct Options {
     pub workspace: Option<PathBuf>,
-    pub agent_state: Option<PathBuf>,
     pub restrictions: JobRestrictions,
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<u64>,
@@ -201,7 +200,9 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
     let context = CompileContext {
         workspace: binding(&options.workspace, "--workspace")?,
         job_scratch: PathBuf::new(),
-        home: binding(&options.agent_state, "--agent-state")?,
+        // ${AGENT_STATE} stays CLI-unsupplied: the SDK passes it through the
+        // serve protocol, and CLI compilations fail closed on the binding.
+        home: PathBuf::new(),
         uid: unsafe { libc::geteuid() },
     };
     let mut compiler = PolicyCompiler::new(user_directory());
