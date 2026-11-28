@@ -26,7 +26,7 @@ const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [-
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell backend capabilities --profile NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell serve --stdio [context options]\n\
-                    \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)] [--agent-state ABSOLUTE_PATH]\n\
+                    \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)]\n\
                     \x20      hypershell --version\n\
                     \x20      hypershell --help";
 
@@ -154,8 +154,6 @@ fn context_flag(
 ) -> Result<(), String> {
     if flag == "--workspace" && options.workspace.is_none() {
         options.workspace = Some(value(flags)?.into());
-    } else if flag == "--agent-state" && options.agent_state.is_none() {
-        options.agent_state = Some(value(flags)?.into());
     } else {
         return Err(format!(
             "unknown or duplicate argument {}",
@@ -225,7 +223,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             while let Some(flag) = flags.next() {
                 if flag == "--stdio" && !stdio {
                     stdio = true;
-                } else if flag == "--workspace" || flag == "--agent-state" {
+                } else if flag == "--workspace" {
                     context_flag(flag, &mut flags, &mut options)?;
                 } else {
                     return Err("unknown or duplicate serve option".into());
@@ -247,7 +245,6 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--drop-capability",
                 "--deny-syscall",
                 "--workspace",
-                "--agent-state",
             ];
             let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
             let argv = flags[payload_start..].to_vec();
@@ -333,11 +330,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     context_flag(flag, &mut flags, &mut options)?;
                 }
             }
-            if probe_only
-                && (profile.is_some()
-                    || options.workspace.is_some()
-                    || options.agent_state.is_some())
-            {
+            if probe_only && (profile.is_some() || options.workspace.is_some()) {
                 Err("--probe-only cannot select a profile or compilation context".into())
             } else if probe_only {
                 Ok(Command::Probe { json, audit_log })
@@ -766,8 +759,6 @@ const RUN_HELP: &str = concat!(
     "                               (default: python-code)\n",
     "      --workspace PATH         Trusted payload workspace directory\n",
     "                               (default: current directory)\n",
-    "      --agent-state PATH       Trusted absolute directory bound as\n",
-    "                               ${AGENT_STATE}\n",
     "      --stdin                  Read the CLI's stdin to EOF (max 1 MiB) and\n",
     "                               deliver it as the payload's fd 0\n",
     "      --cwd PATH               Working directory inside the sandbox; absolute\n",
@@ -809,7 +800,6 @@ const CHECK_HELP: &str = concat!(
     "      --profile NAME_OR_PATH   Profile to verify (default: python-code)\n",
     "      --workspace PATH         Trusted workspace binding\n",
     "                               (default: current directory)\n",
-    "      --agent-state PATH       Trusted ${AGENT_STATE} binding\n",
     "      --json                   Machine-readable report\n",
     "      --audit-log PATH         Append JSONL audit events to PATH\n",
     "      --probe-only             Report host enforcement capabilities only\n",
@@ -853,8 +843,8 @@ const POLICY_HELP: &str = concat!(
     "\n",
     "Inspect policy declarations: check validates one, explain reports the\n",
     "compiled semantics including alias and optional-path handling, inspect dumps\n",
-    "the compiled view. Context options supply the ${WORKSPACE} and\n",
-    "${AGENT_STATE} bindings the declaration references. See docs/policy.md.\n",
+    "the compiled view. Context options supply the ${WORKSPACE} binding the\n",
+    "declaration references. See docs/policy.md.\n",
 );
 
 const BACKEND_HELP: &str = concat!(

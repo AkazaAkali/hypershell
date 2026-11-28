@@ -117,7 +117,10 @@ fn version_and_help_remain_available_without_probing() {
         assert!(result.status.success());
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(text.contains("Commands:"));
-        assert!(text.contains("Documentation:"), "global help points at docs");
+        assert!(
+            text.contains("Documentation:"),
+            "global help points at docs"
+        );
     }
 }
 

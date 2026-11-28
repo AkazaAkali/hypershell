@@ -19,7 +19,7 @@ hypershell backend capabilities --profile python-code --workspace "$work" --json
 ```bash
 hypershell run --profile python-code --workspace "$work" -- /bin/echo hello
 hypershell run /bin/echo hello
-hypershell run --profile ./my-policy.toml --workspace "$work" --agent-state /path/to/state \
+hypershell run --profile ./my-policy.toml --workspace "$work" \
   --timeout-ms 2000 --max-output-bytes 65536 -- python3 task.py
 ```
 
