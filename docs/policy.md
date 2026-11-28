@@ -11,7 +11,7 @@
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
 | `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。显式离线策略通过私有 network namespace 和 seccomp 执行。受控 DNS、出站白名单或 TLS/HTTP 检查在准备阶段拒绝 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
-| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作 |
+| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
 | `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
 | `backend.microvm` | 唯一登记的后端专用表，可省略。目前仅做声明校验 |
