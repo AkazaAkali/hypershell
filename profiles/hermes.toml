@@ -1,19 +1,22 @@
 # Verified launcher template for the Hermes agent CLI.
 #
-# The trusted workspace covers the agent install tree and state together:
+# Run from the Hermes root so the default workspace (the current
+# directory) is exactly the agent tree:
 #
-#   cd ~
+#   cd ~/.hermes
 #   hypershell run --profile hermes -- /bin/sh \
-#     .hermes/hermes-agent/.hermes/bin/hermes <args>
+#     hermes-agent/.hermes/bin/hermes <args>
 #
-# The workspace defaults to the current directory, so running from $HOME
-# binds ~/.hermes (install tree, venv, credentials, memory) as the only
-# writable area. The wrapper is a #!/bin/sh script: scripts under shared
-# directory grants cannot be launched directly (the host can swap the
-# directory entry between verification and interpreter execution), so the
-# interpreter is chosen explicitly. A shell alias keeps it one command:
+# The workspace grant makes ~/.hermes (install tree, venv, credentials,
+# memory) the only writable area. Everything outside the workspace is
+# invisible inside the sandbox: running from another directory needs
+# --workspace ~/.hermes or the wrapper path will not resolve. The
+# wrapper is a #!/bin/sh script: scripts under shared directory grants
+# cannot be launched directly (the host can swap the directory entry
+# between verification and interpreter execution), so the interpreter
+# is chosen explicitly. A shell alias keeps it one command:
 #
-#   alias hs-hermes='hypershell run --profile hermes -- /bin/sh .hermes/hermes-agent/.hermes/bin/hermes'
+#   alias hs-hermes='(cd ~/.hermes && hypershell run --profile hermes -- /bin/sh hermes-agent/.hermes/bin/hermes)'
 #
 # HOME is inherited because the Hermes bootstrap resolves its root from it;
 # filesystem grants still exclude everything outside the workspace.
