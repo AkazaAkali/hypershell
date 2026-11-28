@@ -453,6 +453,71 @@ fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
 }
 
 #[test]
+fn profile_init_binds_a_template_workspace_hint() {
+    let fixture = Fixture::new();
+    // The fixture HOME is root/home; the hermes hint ~/.hermes does not
+    // exist yet, so init keeps the placeholders and says so.
+    let unbound = fixture.run(&["profile", "init", "unbound", "--from", "hermes", "--json"]);
+    assert!(
+        unbound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unbound.stderr)
+    );
+    let report = json(&unbound);
+    assert!(report.get("workspace").is_none());
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("${WORKSPACE}"), "{text}");
+
+    // Once the conventional root exists, init binds it without any flag.
+    let agent_root = fixture.root.join("home/.hermes");
+    std::fs::create_dir_all(&agent_root).unwrap();
+    let bound = fixture.run(&["profile", "init", "hinted", "--from", "hermes", "--json"]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let report = json(&bound);
+    assert_eq!(
+        report["workspace"].as_str().unwrap(),
+        agent_root.to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${WORKSPACE}"), "{text}");
+    assert!(text.contains(agent_root.to_str().unwrap()), "{text}");
+    assert!(fixture.validate("hinted").status.success());
+
+    // An explicit --workspace always wins over the template hint.
+    let explicit = fixture.root.join("explicit-root");
+    std::fs::create_dir_all(&explicit).unwrap();
+    let forced = fixture.run(&[
+        "profile",
+        "init",
+        "forced",
+        "--from",
+        "hermes",
+        "--workspace",
+        explicit.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let report = json(&forced);
+    assert_eq!(
+        report["workspace"].as_str().unwrap(),
+        explicit.to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(agent_root.to_str().unwrap()), "{text}");
+}
+
+#[test]
 fn profile_init_parses_quoted_toml_and_rejects_overlong_names() {
     let fixture = Fixture::new();
     // Quoted keys are legal TOML; init must not append a duplicate `name` key

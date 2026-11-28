@@ -259,6 +259,10 @@ pub struct InitReport {
     /// Absolute path bound to the source's ${WORKSPACE} placeholders, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
+    /// Human-readable explanation of how the workspace binding (or its
+    /// absence) was decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_note: Option<String>,
     pub self_contained: bool,
 }
 
@@ -280,21 +284,6 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
             "profile {name:?} is a reserved built-in name; choose another name"
         )));
     }
-    // Binding ${WORKSPACE} here is the declarer-of-trust moment for a
-    // registered profile: the literal path travels with the file instead of
-    // each caller's current directory.
-    let workspace = match workspace {
-        Some(path) => {
-            let path = std::path::Path::new(path);
-            if !path.is_absolute() {
-                return Err(Error::Rejected(
-                    "profile init --workspace requires an absolute path".into(),
-                ));
-            }
-            Some(path.to_path_buf())
-        }
-        None => None,
-    };
     let directory = user_directory().ok_or_else(|| {
         Error::Rejected(
             "cannot determine user config directory (set HOME or XDG_CONFIG_HOME)".into(),
@@ -305,6 +294,59 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
 
     let selector = from.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
     let (from_name, source, origin) = source(selector)?;
+    // Binding ${WORKSPACE} is the declarer-of-trust moment for a registered
+    // profile: the literal path travels with the file instead of each
+    // caller's current directory. An explicit --workspace always wins; a
+    // template may offer a conventional root via metadata.workspace_hint,
+    // which is only consulted here (never at compile or run time) and only
+    // taken when it points at an existing directory.
+    let (workspace, workspace_note) = match workspace {
+        Some(path) => {
+            let path = bind_absolute(path)?;
+            (
+                Some(path.clone()),
+                Some(format!(
+                    "Bound ${{WORKSPACE}} placeholders to {}; the copy runs from any \
+                     directory.",
+                    path.display()
+                )),
+            )
+        }
+        None => match template_workspace_hint(&source) {
+            Some(hint) => match expand_home(&hint) {
+                Some(path) if path.is_absolute() => {
+                    if path.exists() {
+                        (
+                            Some(path.clone()),
+                            Some(format!(
+                                "Bound ${{WORKSPACE}} placeholders to the template \
+                                 workspace_hint {}; the copy runs from any directory. Pass \
+                                 --workspace to choose another root.",
+                                path.display()
+                            )),
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(format!(
+                                "Template workspace_hint {} does not exist; the copy keeps \
+                                 ${{WORKSPACE}} unbound. Pass --workspace to bind it.",
+                                path.display()
+                            )),
+                        )
+                    }
+                }
+                _ => (
+                    None,
+                    Some(format!(
+                        "Ignoring template workspace_hint {hint:?}: expected a `~/`-prefixed \
+                         absolute path."
+                    )),
+                ),
+            },
+            None => (None, None),
+        },
+    };
     let source = match &workspace {
         Some(path) => source.replace("${WORKSPACE}", &path.to_string_lossy()),
         None => source,
@@ -338,8 +380,39 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
         from: from_name,
         origin,
         workspace,
+        workspace_note,
         self_contained,
     })
+}
+
+fn bind_absolute(path: &OsStr) -> Result<std::path::PathBuf, Error> {
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return Err(Error::Rejected(
+            "profile init --workspace requires an absolute path".into(),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// The template's declared conventional `${WORKSPACE}` root, if any.
+fn template_workspace_hint(source: &str) -> Option<String> {
+    let value: toml::Value = toml::from_str(source).ok()?;
+    value
+        .get("metadata")?
+        .get("workspace_hint")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Expand a leading `~` or `~/` against the invoking user's home.
+fn expand_home(hint: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if hint == "~" {
+        return Some(std::path::PathBuf::from(home));
+    }
+    let rest = hint.strip_prefix("~/")?;
+    Some(std::path::PathBuf::from(home).join(rest))
 }
 
 fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Error> {

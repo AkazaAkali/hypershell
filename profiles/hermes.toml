@@ -26,13 +26,13 @@
 # To run from any directory with the habitual bare command
 # (`hypershell run --profile my-hermes -- hermes ...`), one command:
 #
-#   hypershell profile init my-hermes --from hermes \
-#     --workspace /home/YOU/.hermes
+#   hypershell profile init my-hermes --from hermes
 #
-# init binds the ${WORKSPACE} placeholders to your literal agent root; PATH
-# above already resolves the bare `hermes` wrapper, and script_launch trusts
-# its shebang interpreter so the wrapper needs no explicit /bin/sh. No manual
-# edits are needed.
+# init reads this template's workspace_hint (~/.hermes) and binds the
+# ${WORKSPACE} placeholders to your literal agent root when that directory
+# exists (--workspace overrides it). PATH above already resolves the bare
+# `hermes` wrapper, and script_launch trusts its shebang interpreter so the
+# wrapper needs no explicit /bin/sh. No manual edits are needed.
 
 version = 1
 
@@ -41,6 +41,7 @@ name = "hermes"
 description = "Linux isolation template for the Hermes agent CLI"
 labels = ["agent", "runtime", "hermes"]
 owner = "hypershell"
+workspace_hint = "~/.hermes"
 
 [runtime]
 backend = "linux.process"

@@ -270,12 +270,8 @@ pub fn init(
             report.from,
             report.origin
         )?;
-        if let Some(path) = &report.workspace {
-            writeln!(
-                output,
-                "Bound ${{WORKSPACE}} placeholders to {}; the copy runs from any directory.",
-                path.display()
-            )?;
+        if let Some(note) = &report.workspace_note {
+            writeln!(output, "{note}")?;
         }
         writeln!(
             output,

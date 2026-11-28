@@ -43,6 +43,12 @@ pub struct Metadata {
     pub description: String,
     pub labels: Vec<String>,
     pub owner: String,
+    /// Conventional `${WORKSPACE}` root for this template, used only by
+    /// `profile init` (a leading `~/` expands to the invoking user's home).
+    /// Never consulted at compile or run time: the binding that gets
+    /// enforced is whatever the generated profile says literally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -801,7 +807,11 @@ impl PolicyDocumentV1 {
 }
 
 fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
-    let t = root.child(v, "metadata", &["name", "description", "labels", "owner"]);
+    let t = root.child(
+        v,
+        "metadata",
+        &["name", "description", "labels", "owner", "workspace_hint"],
+    );
     Metadata {
         name: t.checked_string(v, "name", nonempty, "expected a nonempty Profile name"),
         description: t
@@ -810,6 +820,11 @@ fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
             .to_owned(),
         labels: t.strings(v, "labels", |_| true, ""),
         owner: t.checked_string(v, "owner", nonempty, "expected a nonempty policy owner"),
+        workspace_hint: t
+            .has("workspace_hint")
+            .then(|| t.string(v, "workspace_hint", None))
+            .flatten()
+            .map(str::to_owned),
     }
 }
 
