@@ -481,22 +481,34 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
         Command::Help => writeln!(
             output,
             "Hypershell sandbox runtime and diagnostics\n\n{USAGE}\n\n\
-             run/check default to the platform default policy.\n\
-             run uses null stdin and bounded captured output.\n\
-             run forwards SIGINT/SIGTERM/SIGWINCH; noninteractive cancellation reaps before exit.\n\
-             run/check emit JSONL audit to stderr or append to --audit-log PATH.\n\
-             check prepares and discards execution resources without running a workload.\n\
-             profile validate compiles without requiring kernel capabilities or cgroup delegation.\n\
-             profile init scaffolds an editable user profile copied from an existing one.\n\
-             Select a complete trusted policy with --policy. Use policy check to validate a declaration.\n\
-             Ready/Degraded exit 0; FailClosed or invalid profile exits 126.\n\
-             Probe exit code 0 means diagnostics completed, even if capabilities are unavailable.\n\
-             Infrastructure failure exits 125; run preserves payload exit codes and uses 124 for timeout.\n\
-             Policy denial exits 126; missing executable exits 127; invalid arguments exit 2.\n\
-             serve provides proto=3 framed stdio owned by its caller.\n\
-             learn traces trusted host commands without sandboxing; it writes a manual-review draft only.\n\
-             learn needs /usr/bin/strace, refuses existing output, and never enables observed permissions.\n\
-             serve and the Python SDK use captured output."
+             run and check select the built-in python-code profile unless --profile\n\
+             names a registered profile or a complete policy document.\n\n\
+             run:       payload stdin stays closed unless --stdin; stdout and stderr\n\
+                    \x20          are captured and bounded; SIGINT/SIGTERM/SIGWINCH are forwarded\n\
+                    \x20          and cancellation reaps before exit.\n\
+             check:     prepares and discards execution resources without running\n\
+                    \x20          a workload; reports Ready/Degraded or the refusal.\n\
+             profile:   validate compiles without kernel capabilities or cgroup\n\
+                    \x20          delegation; init scaffolds an editable user profile copied\n\
+                    \x20          from an existing one.\n\
+             policy:    check validates a declaration; explain and inspect report\n\
+                    \x20          the compiled semantics of one.\n\
+             backend:   capabilities reports what this host can enforce for a profile.\n\
+             serve:     proto=3 framed stdio owned by its caller; the Python SDK uses\n\
+                    \x20          captured output.\n\
+             learn:     traces trusted host commands without sandboxing; writes a\n\
+                    \x20          manual-review draft only; needs /usr/bin/strace, refuses\n\
+                    \x20          existing output, and never enables observed permissions.\n\n\
+             run/check emit JSONL audit events to stderr, or append to --audit-log PATH.\n\n\
+             exit codes: 0 success (check Ready/Degraded; probe completes even when\n\
+                    \x20          capabilities are unavailable)\n\
+                    \x20          2 invalid arguments    124 timeout    125 infrastructure failure\n\
+                    \x20          126 profile or policy rejection    127 missing executable\n\
+             run otherwise preserves the payload's exit code. For a custom sandbox\n\
+             write a complete policy document, pass its path with --profile, and\n\
+             validate it with `policy check`.\n\n\
+             Documentation: docs/ in the source repository (cli.md, audit.md,\n\
+             cgroup-delegate.md)."
         )?,
         Command::Probe { json, audit_log } => {
             drop(output);

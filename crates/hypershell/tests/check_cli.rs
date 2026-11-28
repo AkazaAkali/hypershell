@@ -293,6 +293,10 @@ fn help_works_for_every_subcommand_shape() {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains("usage: hypershell run"), "args: {args}");
         assert!(text.contains("hypershell --help"), "args: {args}");
+        // --policy was removed in favor of --profile: the help text must
+        // never point users at a flag that is now a usage error.
+        assert!(!text.contains("--policy"), "args: {args}");
+        assert!(text.contains("--profile"), "args: {args}");
     }
 
     // `--` starts the payload: a later --help belongs to the workload, not the CLI.
