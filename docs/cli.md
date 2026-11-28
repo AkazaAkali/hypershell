@@ -29,7 +29,7 @@ Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺�
 
 Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。
 
-Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup v2 用户委托。委托设置见 [cgroup 委托](cgroup-delegate.md)。Linux 载荷退出后，CLI 回放有界 stdout/stderr。终止信号交由 Runtime 转发和回收。 `--audit-log` 将控制面 JSONL 审计追加到单独的文件。
+Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup v2 用户委托。委托设置见 [cgroup 委托](cgroup-delegate.md)。Linux 载荷退出后，CLI 回放有界 stdout/stderr。终止信号交由 Runtime 转发和回收。 `--audit-log` 将控制面 JSONL 审计追加到单独的文件且不打印指针行；省略时审计写入系统临时目录下的私有 0600 文件，stderr 仅打印一行 `hypershell: audit: <path>` 指针，文件保留交给临时目录的常规清理策略。
 
 | 情况 | 退出码 |
 |---|---|

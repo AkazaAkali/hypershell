@@ -12,7 +12,7 @@ hypershell check --probe-only --json --audit-log /trusted/logs/probe.jsonl
 hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/true
 ```
 
-省略 `--audit-log` 时写 stderr；stdout 继续保留诊断报告或载荷字节。stderr 也可能包含警告、载荷 stderr、基础设施诊断和终止原因，整体不保证是纯 JSONL。显式文件只接收审计；交互 Guard 可用文件避免 JSON 干扰终端。`--audit-log` 必须在 run 的 `--` 之前；之后仍是载荷原始参数。缺值、空值、重复选项或在其它子命令使用返回 2。路径保留原生字节，不要求 UTF-8。
+省略 `--audit-log` 时写入系统临时目录下的私有 0600 文件，路径以一行 `hypershell: audit: <path>` 打印到 stderr，保留交给临时目录的常规清理策略。stdout 始终只保留诊断报告或载荷字节；stderr 只含指针行、警告、载荷 stderr、基础设施诊断和终止原因。显式文件只接收审计且不打印指针行。`--audit-log` 必须在 run 的 `--` 之前；之后仍是载荷原始参数。缺值、空值、重复选项或在其它子命令使用返回 2。路径保留原生字节，不要求 UTF-8。
 
 文件追加而不截断，父目录必须存在。新文件以 0600 创建（umask 可进一步收紧），不改既有文件权限。使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3；拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 不保证路径所有祖先都无 symlink；日志路径由调用者选择。单个调用内记录保持顺序；并发命令应各用独立日志，未实现跨进程 record 锁。既有内容应是以 LF 结束的有效 JSONL，不验证/修复已有历史。
 
@@ -57,6 +57,6 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ## 失败和完整性边界
 
-序列化、写入、flush 或目的地失败返回 125；执行前失败阻止 exec，执行中失败通过 Runtime shutdown 回收并恢复终端。对 stderr 的背压/取消保留 CLI 的 130/143 语义；优先回收，不能保证堵塞或已断开的审计端仍收到完整终态。check 的审计/报告输出可被信号中断，错误不会在恢复 handler 后回到普通阻塞 stderr 重试。FD 完全耗尽或 stderr 不可用时，125 的诊断可能无法输出。
+序列化、写入、flush 或目的地失败返回 125；执行前失败阻止 exec，执行中失败通过 Runtime shutdown 回收并恢复终端。CLI 自身 stderr 的背压/取消保留 130/143 语义；优先回收，不能保证堵塞或已断开的审计端仍收到完整终态。check 的审计/报告输出可被信号中断，错误不会在恢复 handler 后回到普通阻塞 stderr 重试。FD 完全耗尽或 stderr 不可用时，125 的诊断可能无法输出。
 
 core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。不提供 supervisor 的 SyscallDenied、broker 的 NestedBrokerRequest 或 Landlock ABI7 audit 扩展。
