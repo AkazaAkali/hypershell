@@ -253,9 +253,10 @@ pub fn init(
     name: &OsStr,
     from: Option<&OsStr>,
     workspace: Option<&OsStr>,
+    agent_root: Option<&OsStr>,
     json: bool,
 ) -> io::Result<ExitCode> {
-    let report = match crate::profile::init(name, from, workspace) {
+    let report = match crate::profile::init(name, from, workspace, agent_root) {
         Ok(report) => report,
         Err(error) => return reject(error),
     };
@@ -270,8 +271,10 @@ pub fn init(
             report.from,
             report.origin
         )?;
-        if let Some(note) = &report.workspace_note {
-            writeln!(output, "{note}")?;
+        if let Some(notes) = &report.binding_notes {
+            for note in notes {
+                writeln!(output, "{note}")?;
+            }
         }
         writeln!(
             output,

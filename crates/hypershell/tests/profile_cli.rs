@@ -453,10 +453,11 @@ fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
 }
 
 #[test]
-fn profile_init_binds_a_template_agent_root() {
+fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
     let fixture = Fixture::new();
-    // The fixture HOME is root/home; the hermes hint ~/.hermes does not
-    // exist yet, so init keeps the placeholders and says so.
+    // The fixture HOME is root/home; the hermes convention ~/.hermes does
+    // not exist yet, so init keeps ${AGENT_ROOT} unbound and says so.
+    // ${WORKSPACE} stays runtime-bound either way: it is the task directory.
     let unbound = fixture.run(&["profile", "init", "unbound", "--from", "hermes", "--json"]);
     assert!(
         unbound.status.success(),
@@ -464,12 +465,15 @@ fn profile_init_binds_a_template_agent_root() {
         String::from_utf8_lossy(&unbound.stderr)
     );
     let report = json(&unbound);
+    assert!(report.get("agent_root").is_none());
     assert!(report.get("workspace").is_none());
     let path = report["path"].as_str().unwrap().to_owned();
     let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("${AGENT_ROOT}"), "{text}");
     assert!(text.contains("${WORKSPACE}"), "{text}");
 
-    // Once the conventional root exists, init binds it without any flag.
+    // Once the conventional root exists, init binds ${AGENT_ROOT} to the
+    // literal while ${WORKSPACE} stays runtime-bound.
     let agent_root = fixture.root.join("home/.hermes");
     std::fs::create_dir_all(&agent_root).unwrap();
     let bound = fixture.run(&["profile", "init", "hinted", "--from", "hermes", "--json"]);
@@ -480,26 +484,28 @@ fn profile_init_binds_a_template_agent_root() {
     );
     let report = json(&bound);
     assert_eq!(
-        report["workspace"].as_str().unwrap(),
+        report["agent_root"].as_str().unwrap(),
         agent_root.to_str().unwrap()
     );
+    assert!(report.get("workspace").is_none());
     let path = report["path"].as_str().unwrap().to_owned();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("${WORKSPACE}"), "{text}");
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
     assert!(text.contains(agent_root.to_str().unwrap()), "{text}");
+    assert!(text.contains("${WORKSPACE}"), "{text}");
     assert!(fixture.validate("hinted").status.success());
 
-    // An explicit --workspace always wins over the template hint.
-    let explicit = fixture.root.join("explicit-root");
-    std::fs::create_dir_all(&explicit).unwrap();
+    // --agent-root overrides the template convention.
+    let custom = fixture.root.join("custom-agent");
+    std::fs::create_dir_all(&custom).unwrap();
     let forced = fixture.run(&[
         "profile",
         "init",
         "forced",
         "--from",
         "hermes",
-        "--workspace",
-        explicit.to_str().unwrap(),
+        "--agent-root",
+        custom.to_str().unwrap(),
         "--json",
     ]);
     assert!(
@@ -509,12 +515,41 @@ fn profile_init_binds_a_template_agent_root() {
     );
     let report = json(&forced);
     assert_eq!(
-        report["workspace"].as_str().unwrap(),
-        explicit.to_str().unwrap()
+        report["agent_root"].as_str().unwrap(),
+        custom.to_str().unwrap()
     );
     let path = report["path"].as_str().unwrap().to_owned();
     let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(custom.to_str().unwrap()), "{text}");
     assert!(!text.contains(agent_root.to_str().unwrap()), "{text}");
+
+    // --workspace still pins the task directory when the user wants it in
+    // the file instead of runtime-bound.
+    let pinned = fixture.root.join("pinned-workspace");
+    std::fs::create_dir_all(&pinned).unwrap();
+    let pinned_run = fixture.run(&[
+        "profile",
+        "init",
+        "pinned",
+        "--from",
+        "hermes",
+        "--workspace",
+        pinned.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        pinned_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned_run.stderr)
+    );
+    let report = json(&pinned_run);
+    assert_eq!(
+        report["workspace"].as_str().unwrap(),
+        pinned.to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${WORKSPACE}"), "{text}");
 }
 
 #[test]

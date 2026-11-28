@@ -157,6 +157,61 @@ fn run_arguments_require_a_separator_command_and_unique_known_options() {
 }
 
 #[test]
+fn agent_profile_grants_both_agent_root_and_the_launch_directory() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    // The agent shape: a read_write grant on a literal service tree plus
+    // the runtime ${WORKSPACE} (the launch directory), script_launch
+    // enabled, wrapper resolution via PATH. The payload proves both
+    // grants: it reads a file from the agent tree and writes into the
+    // workspace.
+    let agent_root = fixture.root.join("agent-home");
+    fs::create_dir_all(agent_root.join("bin")).unwrap();
+    fs::write(agent_root.join("bin/key"), b"agent-key\n").unwrap();
+    let source = fs::read_to_string(&fixture.policy)
+        .unwrap()
+        .replace(
+            "process_model = \"fresh\"",
+            "process_model = \"fresh\"\nscript_launch = \"interpret\"",
+        )
+        .replace(
+            "read_write = [\"${WORKSPACE}\", \"${SANDBOX_TMP}\"]",
+            "read_write = [\"PLACEHOLDER_AGENT\", \"${WORKSPACE}\", \"${SANDBOX_TMP}\"]",
+        );
+    fs::write(
+        &fixture.policy,
+        source.replace("PLACEHOLDER_AGENT", agent_root.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        &agent_root.join("bin/run.sh"),
+        b"#!/bin/sh\ncat \"$1\" > marker.txt\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        agent_root.join("bin/run.sh"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let output = fixture
+        .run_command()
+        .args([
+            "--",
+            &agent_root.join("bin/run.sh").to_string_lossy(),
+            &agent_root.join("bin/key").to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert!(fixture.workspace.join("marker.txt").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("marker.txt")).unwrap(),
+        "agent-key\n"
+    );
+}
+
+#[test]
 fn policy_interpret_launches_scripts_through_their_interpreter() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();

@@ -259,10 +259,13 @@ pub struct InitReport {
     /// Absolute path bound to the source's ${WORKSPACE} placeholders, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
-    /// Human-readable explanation of how the workspace binding (or its
-    /// absence) was decided.
+    /// Absolute path bound to the source's ${AGENT_ROOT} placeholders, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_note: Option<String>,
+    pub agent_root: Option<PathBuf>,
+    /// Human-readable explanation of how the bindings (or their absence)
+    /// were decided; one line each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_notes: Option<Vec<String>>,
     pub self_contained: bool,
 }
 
@@ -277,7 +280,12 @@ pub fn is_builtin(name: &str) -> bool {
 ///
 /// The file is created with `O_EXCL`: an existing profile is never overwritten,
 /// and built-in names are rejected because bundled profiles always win lookup.
-pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Result<InitReport, Error> {
+pub fn init(
+    name: &OsStr,
+    from: Option<&OsStr>,
+    workspace: Option<&OsStr>,
+    agent_root: Option<&OsStr>,
+) -> Result<InitReport, Error> {
     let name = safe_name(name)?.to_owned();
     if is_builtin(&name) {
         return Err(Error::Rejected(format!(
@@ -294,62 +302,79 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
 
     let selector = from.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
     let (from_name, source, origin) = source(selector)?;
-    // Binding ${WORKSPACE} is the declarer-of-trust moment for a registered
-    // profile: the literal path travels with the file instead of each
-    // caller's current directory. An explicit --workspace always wins; a
-    // template may offer a conventional root via metadata.agent_root,
-    // which is only consulted here (never at compile or run time) and only
-    // taken when it points at an existing directory.
-    let (workspace, workspace_note) = match workspace {
+    // Two bindings, two lives. ${WORKSPACE} is the task directory the payload
+    // works in: it stays runtime-bound (the launch directory, or an explicit
+    // --workspace) unless the user pins it to a literal at init. ${AGENT_ROOT}
+    // is the agent's service tree (binary, venv, state): the CLI never binds
+    // it at run time, so init materializes it — from --agent-root, or from
+    // the template's metadata.agent_root convention when that directory
+    // exists. Literal text in the generated file is the only thing the
+    // sandbox ever enforces.
+    let mut notes: Vec<String> = Vec::new();
+    let workspace = match workspace {
         Some(path) => {
-            let path = bind_absolute(path)?;
-            (
-                Some(path.clone()),
-                Some(format!(
-                    "Bound ${{WORKSPACE}} placeholders to {}; the copy runs from any \
-                     directory.",
-                    path.display()
-                )),
-            )
+            let path = bind_absolute(path, "--workspace")?;
+            notes.push(format!(
+                "Bound ${{WORKSPACE}} placeholders to {}; the profile no longer takes a \
+                 runtime workspace binding.",
+                path.display()
+            ));
+            Some(path)
+        }
+        None => None,
+    };
+    let agent_root = match agent_root {
+        Some(path) => {
+            let path = bind_absolute(path, "--agent-root")?;
+            notes.push(format!(
+                "Bound ${{AGENT_ROOT}} placeholders to the --agent-root path {}.",
+                path.display()
+            ));
+            Some(path)
         }
         None => match template_agent_root(&source) {
             Some(hint) => match expand_home(&hint) {
                 Some(path) if path.is_absolute() => {
                     if path.exists() {
-                        (
-                            Some(path.clone()),
-                            Some(format!(
-                                "Bound ${{WORKSPACE}} placeholders to the template \
-                                 agent_root {}; the copy runs from any directory. Pass \
-                                 --workspace to choose another root.",
-                                path.display()
-                            )),
-                        )
+                        notes.push(format!(
+                            "Bound ${{AGENT_ROOT}} placeholders to the template agent_root \
+                             {}; the copy keeps ${{WORKSPACE}} runtime-bound (the launch \
+                             directory, or --workspace). Pass --agent-root to choose another \
+                             root.",
+                            path.display()
+                        ));
+                        Some(path)
                     } else {
-                        (
-                            None,
-                            Some(format!(
-                                "Template agent_root {} does not exist; the copy keeps \
-                                 ${{WORKSPACE}} unbound. Pass --workspace to bind it.",
-                                path.display()
-                            )),
-                        )
+                        notes.push(format!(
+                            "Template agent_root {} does not exist; the copy keeps \
+                             ${{AGENT_ROOT}} unbound. Pass --agent-root to bind it.",
+                            path.display()
+                        ));
+                        None
                     }
                 }
-                _ => (
-                    None,
-                    Some(format!(
+                _ => {
+                    notes.push(format!(
                         "Ignoring template agent_root {hint:?}: expected a `~/`-prefixed \
                          absolute path."
-                    )),
-                ),
+                    ));
+                    None
+                }
             },
-            None => (None, None),
+            None => None,
         },
     };
-    let source = match &workspace {
-        Some(path) => source.replace("${WORKSPACE}", &path.to_string_lossy()),
-        None => source,
+    let source = match (&workspace, &agent_root) {
+        (workspace, agent_root) => {
+            let mut source = source.clone();
+            if let Some(path) = workspace {
+                source = source.replace("${WORKSPACE}", &path.to_string_lossy());
+            }
+            if let Some(path) = agent_root {
+                source = source.replace("${AGENT_ROOT}", &path.to_string_lossy());
+            }
+            source
+        }
     };
     let (rendered, self_contained) = render_named_template(&source, &name)?;
 
@@ -380,17 +405,18 @@ pub fn init(name: &OsStr, from: Option<&OsStr>, workspace: Option<&OsStr>) -> Re
         from: from_name,
         origin,
         workspace,
-        workspace_note,
+        agent_root,
+        binding_notes: (!notes.is_empty()).then_some(notes),
         self_contained,
     })
 }
 
-fn bind_absolute(path: &OsStr) -> Result<std::path::PathBuf, Error> {
+fn bind_absolute(path: &OsStr, flag: &str) -> Result<std::path::PathBuf, Error> {
     let path = std::path::Path::new(path);
     if !path.is_absolute() {
-        return Err(Error::Rejected(
-            "profile init --workspace requires an absolute path".into(),
-        ));
+        return Err(Error::Rejected(format!(
+            "profile init {flag} requires an absolute path"
+        )));
     }
     Ok(path.to_path_buf())
 }

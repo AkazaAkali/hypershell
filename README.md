@@ -36,14 +36,14 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).
 
-Run an AI agent: a verified launch template for the Hermes agent CLI is bundled. One command scaffolds a personalized profile — the template's `agent_root = "~/.hermes"` convention binds the agent tree as the trusted workspace — and then the agent's habitual command works from any directory:
+Run an AI agent: a verified launch template for the Hermes agent CLI is bundled. One command scaffolds a personalized profile — the template's `agent_root = "~/.hermes"` convention binds the agent's service tree — and the launch directory stays the agent's writable task workspace, so the habitual command works from any project directory:
 
 ```bash
 hypershell profile init my-hermes --from hermes
-hypershell run --profile my-hermes -- hermes --version
+cd /path/to/project && hypershell run --profile my-hermes -- hermes ...
 ```
 
-Inside the sandbox the agent tree is the only writable area: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --workspace /path/to/agent` and adjust the grants.
+Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
 
 Install the Python SDK and run a minimal sandbox:
 

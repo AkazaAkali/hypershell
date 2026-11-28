@@ -22,7 +22,8 @@ const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [-
                     \x20      hypershell profile list [--json]\n\
                     \x20      hypershell profile show NAME_OR_PATH [--json]\n\
                     \x20      hypershell profile validate NAME_OR_PATH [--json]\n\
-                    \x20      hypershell profile init NAME [--from NAME_OR_PATH] [--workspace ABSOLUTE_PATH] [--json]\n\
+                    \x20      hypershell profile init NAME [--from NAME_OR_PATH] [--workspace ABSOLUTE_PATH]\n\
+                    \x20                            [--agent-root ABSOLUTE_PATH] [--json]\n\
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell backend capabilities --profile NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell serve --stdio [context options]\n\
@@ -93,6 +94,7 @@ enum Command {
         name: OsString,
         from: Option<OsString>,
         workspace: Option<OsString>,
+        agent_root: Option<OsString>,
         json: bool,
     },
 }
@@ -359,6 +361,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             let mut json = false;
             let mut from = None;
             let mut workspace = None;
+            let mut agent_root = None;
             let mut flags = flags.iter();
             while let Some(flag) = flags.next() {
                 if flag == "--json" && !json {
@@ -367,6 +370,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     from = Some(value(&mut flags)?);
                 } else if flag == "--workspace" && workspace.is_none() {
                     workspace = Some(value(&mut flags)?);
+                } else if flag == "--agent-root" && agent_root.is_none() {
+                    agent_root = Some(value(&mut flags)?);
                 } else {
                     return Err(format!(
                         "unknown or duplicate argument {}",
@@ -378,6 +383,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 name: name.clone(),
                 from,
                 workspace,
+                agent_root,
                 json,
             })
         }
@@ -501,8 +507,15 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
         Command::ProfileShow { selector, json } => return profile_cmd::show(&mut output, &selector, json),
         Command::ProfileValidate { selector, json, options } => return profile_cmd::validate(&mut output, &selector, json, &options),
         Command::PolicyReport { selector, json, explain, options } => return profile_cmd::policy_report(&mut output, &selector, json, explain, &options),
-        Command::ProfileInit { name, from, workspace, json } => {
-            return profile_cmd::init(&mut output, &name, from.as_deref(), workspace.as_deref(), json)
+        Command::ProfileInit { name, from, workspace, agent_root, json } => {
+            return profile_cmd::init(
+                &mut output,
+                &name,
+                from.as_deref(),
+                workspace.as_deref(),
+                agent_root.as_deref(),
+                json,
+            )
         }
     }
     output.flush()?;
@@ -841,14 +854,16 @@ const PROFILE_HELP: &str = concat!(
     "       hypershell profile show NAME_OR_PATH [--json]\n",
     "       hypershell profile validate NAME_OR_PATH [--json]\n",
     "       hypershell profile init NAME [--from NAME_OR_PATH]\n",
-    "                     [--workspace ABSOLUTE_PATH] [--json]\n",
+    "                     [--workspace ABSOLUTE_PATH] [--agent-root ABSOLUTE_PATH]\n",
+    "                     [--json]\n",
     "\n",
     "Manage user profiles in the registry. validate compiles a profile without\n",
     "kernel capabilities or cgroup delegation. init scaffolds an editable user\n",
-    "profile copied from an existing one; --workspace replaces the source's\n",
-    "${WORKSPACE} placeholders with that absolute path, and a template's\n",
-    "metadata agent_root is bound instead when no path is given. See\n",
-    "docs/cli.md.\n",
+    "profile copied from an existing one; --workspace pins the source's\n",
+    "${WORKSPACE} (the task directory, otherwise runtime-bound to the launch\n",
+    "directory) and --agent-root pins ${AGENT_ROOT} (the agent's service\n",
+    "tree; a template's metadata agent_root is bound instead when no path is\n",
+    "given). See docs/cli.md.\n",
 );
 
 const POLICY_HELP: &str = concat!(

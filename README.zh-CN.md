@@ -36,14 +36,14 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
 
-运行 AI Agent：内置了 Hermes agent CLI 的验证启动模板。一条命令生成个性化 profile——模板的 `agent_root = "~/.hermes"` 惯例会把 agent 所在树绑定为可信 workspace——之后在任意目录用 agent 习惯的原生命令运行：
+运行 AI Agent：内置了 Hermes agent CLI 的验证启动模板。一条命令生成个性化 profile——模板的 `agent_root = "~/.hermes"` 惯例绑定 agent 的服务与配置树——启动目录则保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行：
 
 ```bash
 hypershell profile init my-hermes --from hermes
-hypershell run --profile my-hermes -- hermes --version
+cd /path/to/project && hypershell run --profile my-hermes -- hermes ...
 ```
 
-沙箱内 agent 树是唯一可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --workspace /path/to/agent` 起步再调整授权。
+沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
 
 安装 Python SDK 并运行最小沙箱：
 

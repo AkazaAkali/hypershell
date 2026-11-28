@@ -1,38 +1,34 @@
 # Verified launcher template for the Hermes agent CLI.
 #
-# Run from the Hermes root so the default workspace (the current
-# directory) is exactly the agent tree:
+# Two trusted directories, two roles:
 #
-#   cd ~/.hermes
-#   hypershell run --profile hermes -- /bin/sh \
-#     hermes-agent/.hermes/bin/hermes <args>
+#   ${AGENT_ROOT}  the agent's service tree: install, venv, credentials,
+#                  memory. The CLI never binds it at run time; `profile
+#                  init` materializes it from the metadata agent_root
+#                  convention below (~/.hermes) into a literal in your
+#                  personalized copy, or the SDK binds it per registration.
+#   ${WORKSPACE}   the task directory the agent works in: bound at run
+#                  time to the launch directory by default, or to an
+#                  explicit --workspace.
 #
-# The workspace grant makes ~/.hermes (install tree, venv, credentials,
-# memory) the only writable area. Everything outside the workspace is
-# invisible inside the sandbox: running from another directory needs
-# --workspace ~/.hermes or the wrapper path will not resolve. The
-# wrapper is a #!/bin/sh script: scripts under shared directory grants
-# cannot be launched directly (the host can swap the directory entry
-# between verification and interpreter execution), so the interpreter
-# is chosen explicitly. A shell alias keeps it one command:
-#
-#   alias hs-hermes='(cd ~/.hermes && hypershell run --profile hermes -- /bin/sh hermes-agent/.hermes/bin/hermes)'
-#
-# HOME is inherited because the Hermes bootstrap resolves its root from it;
-# filesystem grants still exclude everything outside the workspace.
-# Interactive TUI sessions need a terminal and are out of scope for the
-# captured-output CLI; use non-interactive subcommands (serve, --version).
-#
-# To run from any directory with the habitual bare command
-# (`hypershell run --profile my-hermes -- hermes ...`), one command:
+# Personalize with one command (no manual edits):
 #
 #   hypershell profile init my-hermes --from hermes
+#   cd /path/to/project
+#   hypershell run --profile my-hermes -- hermes ...
 #
-# init reads this template's agent_root (~/.hermes) and binds the
-# ${WORKSPACE} placeholders to your literal agent root when that directory
-# exists (--workspace overrides it). PATH above already resolves the bare
-# `hermes` wrapper, and script_launch trusts its shebang interpreter so the
-# wrapper needs no explicit /bin/sh. No manual edits are needed.
+# The copy binds ${AGENT_ROOT} to your literal agent root (when ~/.hermes
+# exists; --agent-root overrides it) and keeps ${WORKSPACE} runtime-bound,
+# so the agent starts in the project directory and can write there, while
+# everything outside the two grants is read-only or invisible. PATH above
+# resolves the bare `hermes` wrapper under ${AGENT_ROOT}, and script_launch
+# trusts its shebang interpreter so the wrapper needs no explicit /bin/sh.
+#
+# HOME is inherited because the Hermes bootstrap resolves its root from it;
+# filesystem grants still exclude everything outside ${AGENT_ROOT} and
+# ${WORKSPACE}. Interactive TUI sessions need a terminal and are out of
+# scope for the captured-output CLI; use non-interactive subcommands
+# (serve, --version).
 
 version = 1
 
@@ -58,13 +54,13 @@ umask = 0o077
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
-PATH = "${WORKSPACE}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
+PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
 read_only_if_exists = ["/lib64"]
-read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+read_write = ["${AGENT_ROOT}", "${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 devices_default = "allow"
 devices_allow = []
