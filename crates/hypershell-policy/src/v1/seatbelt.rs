@@ -72,9 +72,9 @@ mod tests {
     const PROFILE: &str = include_str!("../../../../profiles/macos/tool-execution.toml");
 
     #[test]
-    fn tool_profile_is_strict_and_backend_specific() {
+    fn agent_profile_is_strict_and_backend_specific() {
         let profile = PolicyDocumentV1::parse(PROFILE).unwrap();
-        assert_eq!(profile.preparation_entry(), "/usr/bin/wc");
+        assert_eq!(profile.preparation_entry(), "/usr/bin/true");
         assert_eq!(
             profile.syscalls.preset,
             crate::syscalls::Preset::AgentDefault
@@ -126,8 +126,8 @@ mod tests {
             .to_string()
             .contains(super::CONTROL));
         assert_eq!(profile.isolation.process_view, "inherit");
-        assert_eq!(profile.execution.allow_child_processes, Some(false));
-        assert_eq!(profile.execution.exec_paths.unwrap(), ["/usr/bin/wc"]);
+        assert_eq!(profile.execution.allow_child_processes, None);
+        assert_eq!(profile.execution.exec_paths, None);
         let legacy = PROFILE.replace("[backend.macos.seatbelt.process]", "[process]");
         assert!(PolicyDocumentV1::parse(&legacy)
             .unwrap_err()
@@ -135,12 +135,12 @@ mod tests {
             .contains("process"));
         for (before, after) in [
             (
-                "allow_child_processes = false",
-                "allow_child_proccesses = false",
+                "[execution]",
+                "[execution]\nallow_child_proccesses = false",
             ),
             (
-                "allow_child_processes = false",
-                "allow_child_processes = \"false\"",
+                "[execution]",
+                "[execution]\nallow_child_processes = \"false\"",
             ),
             (
                 "backend = \"macos.seatbelt\"",

@@ -50,6 +50,97 @@ fn json(output: &Output) -> Value {
 }
 
 #[test]
+fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
+    let fixture = Fixture::new();
+    let workspace = fixture.0.join("workspace");
+    let outside = fixture.0.join("outside");
+    let audit = fixture.0.join("audit.jsonl");
+    let output = fixture
+        .cli()
+        .args(["run", "--workspace"])
+        .arg(&workspace)
+        .arg("--audit-log")
+        .arg(&audit)
+        .args([
+            "--",
+            "bash",
+            "-c",
+            r#"set -e; printf abc | wc -c > count; /bin/cat count; if (printf denied > "$1"); then exit 1; fi"#,
+            "bash",
+        ])
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "3");
+    assert!(workspace.join("count").is_file());
+    assert!(!outside.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("runtime shutdown could not confirm cleanup"), "{stderr}");
+    let audit = fs::read_to_string(audit).unwrap();
+    assert!(
+        audit
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|event| event["event"] == "SandboxExited" && event["exit_code"] == 0),
+        "{audit}"
+    );
+}
+
+#[test]
+fn trusted_profile_can_grant_writes_outside_workspace_and_scratch() {
+    let fixture = Fixture::new();
+    let granted = fixture.0.join("granted");
+    let denied = fixture.0.join("denied");
+    fs::create_dir(&granted).unwrap();
+    fs::create_dir(&denied).unwrap();
+    let profile = fixture.0.join("agent.toml");
+    let source = include_str!("../../../profiles/macos/tool-execution.toml")
+        .replace(
+            r#"read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]"#,
+            &format!(
+                r#"read_write = ["${{WORKSPACE}}", "${{SANDBOX_TMP}}", {}]"#,
+                serde_json::to_string(&granted).unwrap()
+            ),
+        )
+        .replace("[execution]", "[execution]\nallow_child_processes = false");
+    fs::write(&profile, source).unwrap();
+    let writable = granted.join("written");
+    let forbidden = denied.join("written");
+    let output = fixture
+        .cli()
+        .args(["run", "--profile"])
+        .arg(&profile)
+        .args(["--workspace"])
+        .arg(fixture.0.join("workspace"))
+        .args([
+            "--", "/bin/bash", "-c",
+            r#"printf ok > "$1" || exit 1; if printf forbidden > "$2"; then exit 2; fi"#,
+            "bash",
+        ])
+        .args([&writable, &forbidden])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&writable).unwrap(), b"ok");
+    assert!(!forbidden.exists());
+
+    let restrictions = serde_json::json!({"filesystem": {"read_write": [denied]}});
+    let output = fixture
+        .cli()
+        .args(["run", "--profile"])
+        .arg(&profile)
+        .args(["--workspace"])
+        .arg(fixture.0.join("workspace"))
+        .args(["--restrictions", &restrictions.to_string(), "--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("job.filesystem cannot grant access"), "{stderr}");
+}
+
+#[test]
 fn native_seatbelt_probe_reports_its_own_control_scope() {
     let fixture = Fixture::new();
     let output = fixture
@@ -102,12 +193,15 @@ fn unsupported_private_views_refuse_before_payload_and_scratch_even_without_requ
     )
     .unwrap();
     let workspace = fixture.0.join("workspace");
+    let audit = fixture.0.join("audit.jsonl");
     let output = fixture
         .cli()
         .args(["run", "--profile"])
         .arg(&policy)
         .arg("--workspace")
         .arg(&workspace)
+        .arg("--audit-log")
+        .arg(&audit)
         .args(["--", "/bin/sh", "-c", "printf executed > marker"])
         .output()
         .unwrap();
@@ -119,5 +213,6 @@ fn unsupported_private_views_refuse_before_payload_and_scratch_even_without_requ
         "{reason}"
     );
     assert!(!workspace.join("marker").exists());
+    assert!(audit.is_file());
     assert_eq!(fs::read_dir(fixture.0.join("tmp")).unwrap().count(), 0);
 }

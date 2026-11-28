@@ -4,9 +4,11 @@ Seatbelt 对进程的具体操作实施内核级访问控制。按路径限制�
 
 ## 当前支持
 
-工具示例继承宿主网络，使用 `macos.seatbelt` 和 `fresh` 进程模式。工具继承宿主视图，Seatbelt 限制文件读写、可执行映射、程序执行、子进程创建、信号、进程信息查询、设备访问、Mach 服务查询及 sysctl 读取。普通文件的可写范围限于任务的 `${SANDBOX_TMP}`。[工具 profile](../profiles/macos/tool-execution.toml)
+macOS 默认 agent profile 使用 `macos.seatbelt` 和 `fresh`。每个任务从绑定的工作区启动，可运行 Bash、管道和外部工具。默认读取系统工具目录和存在的 Homebrew、Command Line Tools 安装目录，可写范围为工作区和任务 scratch，`HOME` 与 `TMPDIR` 指向 scratch。CLI 默认绑定当前目录，SDK 调用时用 `Sandbox(workspace=...)` 显式指定工作区。默认继承宿主网络。允许子进程意味着运行时只能确认进程组回收，无法确认完整后代回收时会保留 scratch，CLI 可在载荷成功后仍以 125 报告清理失败。[默认 agent profile](../profiles/macos/tool-execution.toml)
 
 启动器准备普通用户身份、环境、工作目录和 umask，并执行 `wall_time`、`stdout_max`、`stderr_max`。两路输出还受任务的合计捕获上限约束。
+
+可信 profile 的 `filesystem.read_write` 可显式授权其他路径。准备阶段解析已存在的路径，并拒绝指向宿主根目录的写授权。Job 只能收窄已有授权。标准设备节点另有默认规则，显式 `deny` 优先。
 
 ## Seatbelt 的能力边界
 
@@ -25,7 +27,7 @@ Seatbelt 对进程的具体操作实施内核级访问控制。按路径限制�
 | 文件元数据与可执行映射 | `[backend.macos.seatbelt.filesystem]` | `metadata_only` 按路径额外授权元数据读取。`executable_map_roots` 按路径授权可执行内存映射。 |
 | 进程操作范围 | `[backend.macos.seatbelt.process]` | `signal_scope` 和 `info_scope` 使用 Seatbelt 的 `same_sandbox` 目标匹配，或显式设为 `deny`。 |
 | POSIX 命名 IPC | 公共 `[ipc]` | `shm_read`、`shm_write`、`semaphore_names` 按对象名授权。共享内存写入授权包含读取、创建和删除。 |
-| Unix socket | 公共 `[ipc]` | `unix_connect_paths` 和 `unix_bind_paths` 按路径授权。绑定路径须位于可写 scratch 内，可用 `${SANDBOX_TMP}` 指定。显式空列表禁止该方向。 |
+| Unix socket | 公共 `[ipc]` | `unix_connect_paths` 和 `unix_bind_paths` 按路径授权。绑定路径须落在有效写授权内，可用 `${SANDBOX_TMP}` 指定。显式空列表禁止该方向。 |
 | 公共网络 | `[network]` | 显式配置时支持离线策略。macOS 26.6.2 的 SBPL 编译器拒绝 TCP remote 地址中的数值 IP，公共出站白名单当前在准备阶段拒绝。 |
 | macOS 回环 TCP | `[backend.macos.seatbelt.network]` | `localhost_tcp_connect_ports` 按端口授权发起 IPv4 和 IPv6 回环 TCP 连接。任务的 TCP 绑定和监听、UDP 以及发往其他 TCP 目的地址的连接均被拒绝。Unix socket 授权由 `[ipc]` 控制。 |
 
