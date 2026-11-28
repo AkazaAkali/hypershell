@@ -97,7 +97,7 @@ impl Fixture {
         let mut command = self.command();
         command
             .arg("run")
-            .arg("--policy")
+            .arg("--profile")
             .arg(&self.policy)
             .arg("--workspace")
             .arg(&self.workspace);
@@ -133,7 +133,8 @@ fn run_arguments_require_a_separator_command_and_unique_known_options() {
     for args in [
         vec!["run"],
         vec!["run", "--"],
-        vec!["run", "/bin/echo", "ok"],
+        // `run /bin/echo ok` is now valid: the payload starts at the first
+        // non-option token.
         vec!["run", "--profile"],
         vec!["run", "--cwd"],
         vec!["run", "--json", "--", "/bin/true"],
@@ -248,6 +249,79 @@ fn job_timeout_is_enforced() {
 }
 
 #[test]
+fn run_stdin_flag_pipes_the_own_stdin_into_the_payload() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = fixture.run_command();
+    command.args(["--stdin", "--", "/bin/cat"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped-payload")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"piped-payload");
+}
+
+#[test]
+fn run_without_stdin_flag_leaves_the_payload_stdin_closed() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = fixture.run_command();
+    command.args(["--", "/bin/cat"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"never-delivered")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn run_without_workspace_defaults_to_the_current_directory() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    // No --workspace: the trusted workspace binds to the current directory
+    // with identical validation, and the payload's working directory is that
+    // same binding.
+    let mut command = fixture.command();
+    command
+        .current_dir(&fixture.workspace)
+        .arg("run")
+        .arg("--profile")
+        .arg(&fixture.policy)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo written > marker.txt && cat marker.txt",
+        ]);
+    let output = command.output().unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"written\n");
+    assert!(fixture.workspace.join("marker.txt").is_file());
+}
+
+#[test]
 fn declared_stream_limit_truncates_output_and_reclaims() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
@@ -339,15 +413,19 @@ fn old_scratch_and_overlay_options_fail_before_execution() {
 }
 
 #[test]
-fn builtins_require_explicit_binding_and_fail_closed_when_the_host_is_unavailable() {
+fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
     let fixture = Fixture::new();
-    let unbound = fixture
+    // The workspace defaults to the current directory; a default the policy
+    // cannot accept (a read-only grant conflict on /usr) still fails closed
+    // before any payload runs.
+    let rejected = fixture
         .command()
+        .current_dir("/usr")
         .args(["run", "--", "/bin/true"])
         .output()
         .unwrap();
-    code(&unbound, 126);
-    assert!(String::from_utf8_lossy(&unbound.stderr).contains("WORKSPACE"));
+    code(&rejected, 126);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("profile rejected"));
 
     for selection in [None, Some("default"), Some("python-code")] {
         let mut command = fixture.command();
@@ -356,7 +434,7 @@ fn builtins_require_explicit_binding_and_fail_closed_when_the_host_is_unavailabl
             .arg("--workspace")
             .arg(&fixture.workspace);
         if let Some(name) = selection {
-            command.args(["--policy", name]);
+            command.args(["--profile", name]);
         }
         let output = command
             .args([
@@ -387,7 +465,7 @@ fn builtin_python_profile_executes_python_on_a_delegated_host() {
         Path::new("/usr/bin/python3").is_file(),
         "native delegated CLI test needs Python"
     );
-    let output = fixture.command().args(["run", "--policy", "python-code", "--workspace"])
+    let output = fixture.command().args(["run", "--profile", "python-code", "--workspace"])
         .arg(&fixture.workspace)
         .args(["--", "/usr/bin/python3", "-c",
             "import os,tempfile; p=tempfile.mkstemp()[1]; print('python-ok'); assert p.startswith(os.environ['TMPDIR'] + '/')"])
@@ -449,7 +527,7 @@ fn explicitly_selected_file_named_like_builtin_is_not_shadowed() {
     assert_eq!(shown.stdout, source.as_bytes());
     let output = fixture
         .command()
-        .args(["run", "--policy"])
+        .args(["run", "--profile"])
         .arg(&explicit)
         .arg("--workspace")
         .arg(&fixture.workspace)

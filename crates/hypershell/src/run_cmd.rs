@@ -380,6 +380,7 @@ pub fn run(
     selector: Option<&OsStr>,
     options: &profile::Options,
     cwd: Option<&Path>,
+    stdin: bool,
     argv: Vec<OsString>,
     audit_log: Option<&Path>,
 ) -> io::Result<ExitCode> {
@@ -406,6 +407,7 @@ pub fn run(
             selector,
             options,
             cwd,
+            stdin,
             argv,
             &mut output,
             &mut error_output,
@@ -433,6 +435,7 @@ fn run_inner(
     selector: Option<&OsStr>,
     options: &profile::Options,
     cwd: Option<&Path>,
+    stdin: bool,
     argv: Vec<OsString>,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
@@ -457,6 +460,11 @@ fn run_inner(
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
+    let stdin = if stdin {
+        Some(read_bounded_stdin()?)
+    } else {
+        None
+    };
     let (runtime, _, observation) = crate::platform::runtime()?;
     if let Some(status) = interrupt_status() {
         return Ok(status);
@@ -464,6 +472,7 @@ fn run_inner(
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
+    job.stdin = stdin;
     let result = run_job(&runtime, job, output, error_output, audit, &observation);
     runtime.shutdown().map_err(io::Error::other)?;
     result
@@ -686,4 +695,30 @@ fn interrupt_status() -> Option<ExitCode> {
 
 pub(crate) fn interrupted_signal() -> i32 {
     INTERRUPTED.load(Ordering::Relaxed)
+}
+
+/// Read the CLI's own stdin to EOF, bounded by the protocol job limit: the
+/// runtime materializes fd 0 from finite bytes and never streams.
+fn read_bounded_stdin() -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    const CAP: usize = hypershell_core::protocol::MAX_JOB_STDIN_BYTES;
+    let mut stdin = io::stdin().lock();
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match stdin.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            return Ok(data);
+        }
+        if data.len() + read > CAP {
+            return Err(io::Error::other(format!(
+                "stdin exceeds the {CAP} byte job limit"
+            )));
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
 }

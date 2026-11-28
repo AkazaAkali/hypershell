@@ -173,6 +173,16 @@ def test_exact_argv_binary_streams_and_nonzero_exit_are_results(unprivileged_exe
     assert_reaped(result)
 
 
+def test_stdin_bytes_are_delivered_to_the_payload(unprivileged_execution):
+    with Sandbox(workspace=unprivileged_execution["root"]) as sandbox:
+        result = sandbox.run(["/bin/cat"], stdin=b"sdk-piped-payload")
+        empty = sandbox.run(["/bin/cat"])
+    assert result.stdout == b"sdk-piped-payload"
+    assert result.reason == {"kind": "exited", "code": 0}
+    assert empty.stdout == b""
+    assert_reaped(result)
+
+
 def test_identity_environment_and_same_path_workspace_on_real_runtime(unprivileged_execution, monkeypatch):
     root = unprivileged_execution["root"]
     monkeypatch.setenv("HYPERSHELL_SDK_SECRET", "must-not-reach-payload")

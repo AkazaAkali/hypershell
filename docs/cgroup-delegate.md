@@ -14,7 +14,9 @@ cat /proc/self/cgroup
 
 默认 profile 应达到 `assessment.status = "Ready"`，且 `execution_enforcement.resource_limits_enforced = true`。查看 `probe.cgroup_writable`、`probe.cgroup_error` 和 `preparation_error` 可区分委托探测与实际资源准备失败。`check` 会创建并释放诊断/计划资源，不运行载荷。仅运行 `check --probe-only` 返回零，或只看到 `cgroup.controllers` 中的控制器名称，都不足以证明该 profile 可执行。
 
-当前实现要求 `/proc/self/cgroup` 的 `0::` 路径包含本用户的精确 `user@<uid>.service` 祖先。有些 SSH/CI shell 位于 `session-*.scope`，即使用户服务树的委托已配置正确，也不满足此条件；已在合法树内且检查成功的进程无需额外包裹。若 shell 不在该树内，可通过已有用户管理器启动：
+当前实现要求运行时进程位于本用户 `user@<uid>.service` 委托树内：内核只允许用户管理器自身的后代进入该树——迁移与 `CLONE_INTO_CGROUP` 都要求对源/目的 cgroup 公共祖先的 `cgroup.procs` 有写权限，交互 shell 所在的 `session-*.scope` 归 root 所有，永远不满足该条件。已在合法树内且检查成功的进程无需额外包裹。
+
+CLI 启动 run/check/serve/learn 时，若自身不在委托树内、且常规委托路径 `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service` 存在并属主为本用户，会自动经 `systemd-run --user --scope --collect --same-dir` 在用户管理器内重执行自身（`HYPERSHELL_USER_MANAGER_REEXEC` 环境变量防止循环）。`systemd-run` 缺失或用户管理器不可达时回落到原有的 fail-closed 报错。SDK 拉起的 serve 同样适用；直接链接库的调用方仍需自行处于委托树内。手动进入或调试重执行时，可用已有用户管理器启动：
 
 ```bash
 systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 -- \

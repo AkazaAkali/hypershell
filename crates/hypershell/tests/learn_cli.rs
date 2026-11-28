@@ -196,7 +196,8 @@ fn arguments_require_an_explicit_output_separator_command_and_bounded_unique_tim
     for args in [
         vec!["learn"],
         vec!["learn", "--", "/bin/true"],
-        vec!["learn", "--output", "draft.toml", "/bin/true"],
+        // `--output draft.toml /bin/true` is now valid: the payload starts
+        // at the first non-option token.
         vec!["learn", "--output", "draft.toml", "--"],
         vec![
             "learn",
