@@ -143,6 +143,12 @@ pub struct SyscallPlan {
     additional_deny: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     job_additional_deny: BTreeSet<String>,
+    /// Declared via [syscalls] session_control: the payload supervises
+    /// services and places its children in their own sessions, so the
+    /// unconditional setsid denial is lifted. Namespaces and the cgroup
+    /// still bound every descendant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    session_control: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -218,6 +224,7 @@ pub(crate) fn for_task(
         document.syscalls.action,
         document.syscalls.additional_deny.iter().cloned().collect(),
     );
+    plan.set_session_control(document.syscalls.session_control);
     plan.apply_job_additional_deny(
         &snapshot
             .job_restrictions()
@@ -238,7 +245,12 @@ impl SyscallPlan {
             action,
             additional_deny,
             job_additional_deny: BTreeSet::new(),
+            session_control: false,
         }
+    }
+
+    pub(crate) fn set_session_control(&mut self, enabled: bool) {
+        self.session_control = enabled;
     }
 
     pub fn apply_job_additional_deny(&mut self, names: &BTreeSet<String>) {
@@ -279,8 +291,13 @@ impl SyscallPlan {
 
     /// Resolve all unconditional ordinary denials once before filter lowering.
     pub(crate) fn denied_numbers(&self, abi: Abi) -> BTreeSet<u32> {
+        // session_control lifts only the unconditional setsid denial: the
+        // launcher already gave the payload its own session, so the syscall
+        // is a supervision primitive here, not a job-control escape.
+        let lifted = |name: &str| self.session_control && name == "setsid";
         abi.fixed_deny()
             .chain(self.preset_deny())
+            .filter(|name| !lifted(name))
             .map(|name| {
                 abi.number(name)
                     .expect("fixed syscall rules must bind on their ABI")
@@ -313,7 +330,12 @@ impl SyscallPlan {
             hash.update(name.as_bytes());
             hash.update(b"\0");
         }
-        for name in abi.fixed_deny().chain(self.preset_deny()) {
+        let lifted = |name: &str| self.session_control && name == "setsid";
+        for name in abi
+            .fixed_deny()
+            .chain(self.preset_deny())
+            .filter(|name| !lifted(name))
+        {
             hash.update(name.as_bytes());
             hash.update(b"\0");
         }
@@ -379,11 +401,18 @@ impl SyscallPlan {
             json!({"name": name, "number": abi.number(name), "source": source,
                 "action": action_name(self.action)})
         };
+        let lifted = |name: &str| self.session_control && name == "setsid";
         let mut rules = abi
             .fixed_deny()
+            .filter(|name| !lifted(name))
             .map(|name| ordinary(name, "backend"))
             .chain(self.preset_deny().map(|name| ordinary(name, "preset")))
             .collect::<Vec<_>>();
+        if self.session_control {
+            rules.push(json!({"name": "setsid", "number": abi.number("setsid"),
+                "source": "backend", "action": "ALLOWED",
+                "condition": "session_control"}));
+        }
         for (condition, names) in CONDITIONAL_RULES {
             rules.extend(names.iter().filter_map(|name| {
                 abi.number(name).map(|number| {

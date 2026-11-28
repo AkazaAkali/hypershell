@@ -120,6 +120,10 @@ pub struct Syscalls {
     pub additional_deny: Vec<String>,
     pub action: Action,
     pub notify: Vec<String>,
+    /// Declared by service-supervisor payloads: children may create their own
+    /// sessions (setsid). Off by default; job control otherwise cannot leave
+    /// the launcher's session.
+    pub session_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1192,13 +1196,20 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             additional_deny: Vec::new(),
             action: Action::Errno,
             notify: Vec::new(),
+            session_control: false,
         };
     }
 
     let t = root.child(
         v,
         "syscalls",
-        &["preset", "action", "additional_deny", "notify"],
+        &[
+            "preset",
+            "action",
+            "additional_deny",
+            "notify",
+            "session_control",
+        ],
     );
     let preset = match t
         .choice(
@@ -1234,6 +1245,10 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
         action,
         additional_deny: names(v, "additional_deny"),
         notify: names(v, "notify"),
+        session_control: t
+            .has("session_control")
+            .then(|| t.boolean(v, "session_control", "false"))
+            .unwrap_or(false),
     }
 }
 

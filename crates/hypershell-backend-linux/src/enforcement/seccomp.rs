@@ -173,7 +173,11 @@ fn build_with_plan(
     let mut ordinary_denials = plan.denied_numbers(abi);
     // An interactive payload already belongs to a private session. Kernel
     // setpgid checks prevent joining any group outside that session; setsid
-    // stays forbidden, so foreground/background job control cannot escape.
+    // stays forbidden, so foreground/background job control cannot escape —
+    // unless the policy declares [syscalls] session_control for a payload
+    // that supervises services in their own sessions (denied_numbers lifts
+    // the unconditional rule; pid namespaces and the cgroup still bound the
+    // descendants).
     if !interactive {
         ordinary_denials.insert(libc::SYS_setpgid as u32);
     }
@@ -1138,6 +1142,28 @@ mod tests {
             action(&program, libc::SYS_tgkill, [123, 124, 0, 0, 0, 0]),
             ALLOW
         );
+    }
+
+    #[test]
+    fn session_control_lifts_the_unconditional_setsid_denial() {
+        let mut plan = SyscallPlan::default();
+        plan.set_session_control(true);
+        let program = build_with_plan(
+            NetMode::Host,
+            UnixMode::Deny,
+            false,
+            4242,
+            4243,
+            false,
+            &plan,
+        );
+        let numbers = plan.denied_numbers(Abi::native().unwrap());
+        assert!(!numbers.contains(&(libc::SYS_setsid as u32)));
+        assert_eq!(action(&program, libc::SYS_setsid, [0; 6]), ALLOW);
+        // Only the setsid rule is lifted; the rest of the fixed boundary set
+        // stays denied.
+        assert!(numbers.contains(&(libc::SYS_setns as u32)));
+        assert_eq!(action(&program, libc::SYS_setns, [0; 6]), DENY);
     }
 
     #[test]
