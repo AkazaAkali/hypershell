@@ -90,7 +90,7 @@ full agent sessions, model APIs, network egress and tools remain unverified.",
         "openclaw" => {
             vec!["Uncertified placeholder: Agent compatibility and private paths have not been measured."]
         }
-        "jiuwen-swarm" => vec!["JiuwenSwarm --help only has been measured; non-production profile. Full sessions, model APIs and tools remain unverified."],
+        "jiuwen-swarm" => vec!["JiuwenSwarm CLI launch is measured (exec chain, --help, config/logging startup, state-root and venv binding); full agent sessions, model APIs, network egress and tools remain unverified."],
         _ => vec![],
     }
 }

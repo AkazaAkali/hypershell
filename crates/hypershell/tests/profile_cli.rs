@@ -495,6 +495,33 @@ fn profile_init_hermes_shadows_the_builtin_and_runs_under_its_own_name() {
 }
 
 #[test]
+fn jiuwen_swarm_template_personalizes_with_state_root_and_project_venv() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.root.join("home/.jiuwenswarm")).unwrap();
+    let created = fixture.run(&["profile", "init", "jiuwen-swarm", "--json"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        fixture.root.join("home/.jiuwenswarm").to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // State root bound literally; the task workspace stays runtime-bound and
+    // resolves the project venv through PATH; the wrapper launches through
+    // its shebang interpreter.
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(text.contains("${WORKSPACE}/.venv/bin"), "{text}");
+    assert!(text.contains("script_launch = \"interpret\""), "{text}");
+    assert!(text.contains("${WORKSPACE}"), "{text}");
+    assert!(fixture.validate("jiuwen-swarm").status.success());
+}
+
+#[test]
 fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
     let fixture = Fixture::new();
     // The fixture HOME is root/home; the hermes convention ~/.hermes does
