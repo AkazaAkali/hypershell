@@ -59,8 +59,10 @@ PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
 
 [filesystem]
-read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
-read_only_if_exists = ["/lib64"]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
+# /etc/resolv.conf commonly symlinks to the systemd-resolved stub; the
+# link target needs its own grant (see docs/network.md for the whole story).
+read_only_if_exists = ["/lib64", "/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf"]
 read_write = ["${AGENT_ROOT}", "${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 devices_default = "allow"
