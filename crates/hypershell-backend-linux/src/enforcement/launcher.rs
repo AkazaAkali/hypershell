@@ -293,6 +293,7 @@ fn run_plan_inner(
         cgroup_before_fork,
         executable: &plan.executable,
         task_executables: &plan.task_executables,
+        script_interpret: plan.script_interpret,
         worker_interpreter: plan
             .worker_packet
             .as_ref()

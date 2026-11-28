@@ -214,6 +214,10 @@ pub struct Execution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exec_paths: Option<Vec<String>>,
     pub process_model: String,
+    /// "refuse" (default) keeps the fail-closed ScriptPath refusal for #!
+    /// scripts under shared directory grants; "interpret" launches the shebang
+    /// interpreter with the script as an argument.
+    pub script_launch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_child_processes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1520,6 +1524,7 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
         "execution",
         &[
             "process_model",
+            "script_launch",
             "worker_pool",
             "allow_child_processes",
             "exec_paths",
@@ -1529,6 +1534,11 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
         .has("allow_child_processes")
         .then(|| t.boolean(v, "allow_child_processes", "false"));
     let process_model = t.choice(v, "process_model", &["fresh", "fork_cow"], "fresh");
+    let script_launch = if t.has("script_launch") {
+        t.choice(v, "script_launch", &["refuse", "interpret"], "refuse")
+    } else {
+        "refuse".to_string()
+    };
     let worker_pool = if process_model == "fork_cow" || t.has("worker_pool") {
         if process_model == "fresh" {
             v.error(
@@ -1554,6 +1564,7 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
     Execution {
         exec_paths: operations::list(&t, v, "exec_paths"),
         process_model,
+        script_launch,
         allow_child_processes,
         worker_pool,
     }
@@ -1844,6 +1855,34 @@ rules = []
             .into_iter()
             .map(|issue| issue.path)
             .collect()
+    }
+
+    #[test]
+    fn execution_script_launch_is_optional_and_validated() {
+        let base: Table = PYTHON.parse().unwrap();
+        let with = |value: Option<&str>| {
+            let mut policy = base.clone();
+            let mut execution = policy.get("execution").unwrap().clone();
+            let table = execution.as_table_mut().unwrap();
+            match value {
+                Some(value) => {
+                    table.insert("script_launch".into(), Value::String(value.into()));
+                }
+                None => {
+                    table.remove("script_launch");
+                }
+            }
+            policy.insert("execution".into(), execution);
+            toml::to_string(&policy).unwrap()
+        };
+        let document = PolicyDocumentV1::parse(&with(None)).unwrap();
+        assert_eq!(document.execution.script_launch, "refuse");
+        let document = PolicyDocumentV1::parse(&with(Some("interpret"))).unwrap();
+        assert_eq!(document.execution.script_launch, "interpret");
+        assert_eq!(
+            issue_paths(&with(Some("always"))),
+            ["execution.script_launch"]
+        );
     }
 
     fn policy_with_isolation(config: &str) -> String {

@@ -23,6 +23,8 @@ pub(super) struct ChildFds<'a> {
 pub(super) struct ChildView<'a> {
     pub executable: &'a CStr,
     pub task_executables: &'a [CString],
+    /// Policy opt-in: launch a #! script argv[0] through its interpreter.
+    pub script_interpret: bool,
     pub worker_interpreter: Option<crate::worker::InterpreterIdentity>,
     pub umask: Option<libc::mode_t>,
     pub open_files_max: Option<u64>,
@@ -81,6 +83,12 @@ pub(super) unsafe fn run(
     // SAFETY: the caller guarantees all prebuilt pointers and descriptors.
     // No child branch returns, so borrowed owners never run their destructors.
     unsafe {
+        // Script interpretation (policy opt-in) uses only stack storage:
+        // the child never allocates after the fork.
+        let mut interpreter_buf = [0_u8; 256];
+        let mut argument_buf = [0_u8; 256];
+        let mut interpreted_argv: [*const libc::c_char; 512] = [core::ptr::null(); 512];
+        let mut interpreted_len = 0_usize;
         let mut selected = None;
         for stage in SETUP_ORDER {
             if view
@@ -283,9 +291,26 @@ pub(super) unsafe fn run(
                                         .namespace
                                         .is_some_and(|ns| ns.pins_script_path(target.path))
                                 {
-                                    fail(fds.error_write, Stage::ScriptPath, libc::EOPNOTSUPP);
+                                    if !view.script_interpret {
+                                        fail(fds.error_write, Stage::ScriptPath, libc::EOPNOTSUPP);
+                                    }
+                                    // The policy explicitly trusts script
+                                    // interpretation: launch the shebang
+                                    // interpreter with the script as an
+                                    // argument, exactly like a caller-written
+                                    // "/bin/sh SCRIPT".
+                                    Some(interpret_script(
+                                        view,
+                                        target,
+                                        &fds,
+                                        &mut interpreter_buf,
+                                        &mut argument_buf,
+                                        &mut interpreted_argv,
+                                        &mut interpreted_len,
+                                    ))
+                                } else {
+                                    Some(target)
                                 }
-                                Some(target)
                             }
                             Err(error) => fail(fds.error_write, Stage::Exec, error),
                         };
@@ -345,11 +370,16 @@ pub(super) unsafe fn run(
                     }
                     let path = match selected {
                         Some(target) if !target.script => {
+                            let argv = if interpreted_len > 0 {
+                                interpreted_argv.as_ptr()
+                            } else {
+                                view.argv.as_ptr()
+                            };
                             libc::syscall(
                                 libc::SYS_execveat,
                                 target.fd,
                                 c"".as_ptr(),
-                                view.argv.as_ptr(),
+                                argv,
                                 view.envp.as_ptr(),
                                 libc::AT_EMPTY_PATH,
                             );
@@ -366,6 +396,114 @@ pub(super) unsafe fn run(
             }
         }
         fail(fds.error_write, Stage::Protocol, libc::EIO);
+    }
+}
+
+/// Launch a #! script through its shebang interpreter, as an explicit policy
+/// opt-in. The interpreter is opened and fd-verified like any native
+/// executable; the script itself is data the interpreter opens inside the
+/// sandbox — the same trust shape as a caller-written "/bin/sh SCRIPT".
+/// Everything lives on the stack: the child never allocates after the fork.
+unsafe fn interpret_script<'a>(
+    view: &ChildView<'_>,
+    target: Executable<'_>,
+    fds: &ChildFds<'_>,
+    interpreter_buf: &'a mut [u8; 256],
+    argument_buf: &'a mut [u8; 256],
+    argv_out: &mut [*const libc::c_char; 512],
+    argv_len: &mut usize,
+) -> Executable<'a> {
+    unsafe {
+        let line = match read_shebang(target.path) {
+            Ok(line) => line,
+            Err(error) => fail(fds.error_write, Stage::ScriptPath, error),
+        };
+        // Kernel shebang semantics: "#!" then the interpreter as one word
+        // (it must contain '/'), then optionally a single argument covering
+        // the rest of the line up to the newline.
+        let mut cursor = 2;
+        while line
+            .get(cursor)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            cursor += 1;
+        }
+        let start = cursor;
+        while line
+            .get(cursor)
+            .is_some_and(|byte| *byte != b' ' && *byte != b'\t' && *byte != b'\n')
+        {
+            cursor += 1;
+        }
+        let interpreter = &line[start..cursor];
+        if interpreter.is_empty() || !interpreter.contains(&b'/') {
+            fail(fds.error_write, Stage::ScriptPath, libc::EINVAL);
+        }
+        let mut end = cursor;
+        while line.get(end).is_some_and(|byte| *byte != b'\n') {
+            end += 1;
+        }
+        let argument = line[cursor..end].trim_ascii();
+        interpreter_buf[..interpreter.len()].copy_from_slice(interpreter);
+        let interpreter_cstr =
+            match CStr::from_bytes_with_nul(&interpreter_buf[..=interpreter.len()]) {
+                Ok(cstr) => cstr,
+                Err(_) => fail(fds.error_write, Stage::ScriptPath, libc::EINVAL),
+            };
+        let opened = match open_executable(interpreter_cstr) {
+            Ok(opened) => opened,
+            Err(error) => fail(fds.error_write, Stage::Exec, error),
+        };
+        if opened.script {
+            // Like the kernel: an interpreter that is itself a script is
+            // never recursed into.
+            fail(fds.error_write, Stage::ScriptPath, libc::ELOOP);
+        }
+        // argv becomes [interpreter, (shebang argument), script, argv[1..]].
+        let mut count = 0_usize;
+        argv_out[count] = interpreter_cstr.as_ptr().cast::<libc::c_char>();
+        count += 1;
+        if !argument.is_empty() {
+            argument_buf[..argument.len()].copy_from_slice(argument);
+            let argument_cstr = match CStr::from_bytes_with_nul(&argument_buf[..=argument.len()]) {
+                Ok(cstr) => cstr,
+                Err(_) => fail(fds.error_write, Stage::ScriptPath, libc::EINVAL),
+            };
+            argv_out[count] = argument_cstr.as_ptr().cast::<libc::c_char>();
+            count += 1;
+        }
+        argv_out[count] = target.path.as_ptr();
+        count += 1;
+        // view.argv is null-terminated: index 0 is the original program and
+        // the last entry is the null.
+        let original = view.argv.len() - 1;
+        if count + original > argv_out.len() - 1 {
+            fail(fds.error_write, Stage::Exec, libc::E2BIG);
+        }
+        for source in &view.argv[1..original] {
+            argv_out[count] = *source;
+            count += 1;
+        }
+        argv_out[count] = core::ptr::null();
+        *argv_len = count + 1;
+        opened
+    }
+}
+
+unsafe fn read_shebang(path: &CStr) -> Result<[u8; 256], i32> {
+    unsafe {
+        let fd = open_in_view(path, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)?;
+        let mut line = [0_u8; 256];
+        let count = libc::read(fd, line.as_mut_ptr().cast(), line.len());
+        let read_error = if count < 0 { errno() } else { 0 };
+        libc::close(fd);
+        if read_error != 0 {
+            return Err(read_error);
+        }
+        if count < 2 || line[0] != b'#' || line[1] != b'!' {
+            return Err(libc::EINVAL);
+        }
+        Ok(line)
     }
 }
 

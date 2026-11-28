@@ -144,6 +144,8 @@ pub struct LaunchPlan {
     pub(super) snapshot: Arc<PolicySnapshot>,
     pub(super) executable: CString,
     pub(super) task_executables: Vec<CString>,
+    /// Policy opt-in for launching a #! script through its interpreter.
+    pub(super) script_interpret: bool,
     pub(super) umask: Option<libc::mode_t>,
     pub(super) argv: Vec<CString>,
     pub(super) envp: Vec<CString>,
@@ -190,17 +192,23 @@ impl LaunchPlan {
                 "stdin cannot be combined with an interactive terminal",
             ));
         }
-        let (executable, task_executables, umask) = if let Some(policy) = snapshot.task_policy() {
-            let candidates = spec.prepare_task_command(policy)?;
-            let executable = candidates[0].clone();
-            let candidates = candidates
-                .iter()
-                .map(|path| cstring(path.as_os_str().as_bytes(), "executable contains NUL"))
-                .collect::<Result<_, _>>()?;
-            (executable, candidates, Some(policy.umask))
-        } else {
-            (spec.resolve_command(&snapshot)?, Vec::new(), None)
-        };
+        let (executable, task_executables, script_interpret, umask) =
+            if let Some(policy) = snapshot.task_policy() {
+                let candidates = spec.prepare_task_command(policy)?;
+                let executable = candidates[0].clone();
+                let candidates = candidates
+                    .iter()
+                    .map(|path| cstring(path.as_os_str().as_bytes(), "executable contains NUL"))
+                    .collect::<Result<_, _>>()?;
+                (
+                    executable,
+                    candidates,
+                    policy.interpret_scripts,
+                    Some(policy.umask),
+                )
+            } else {
+                (spec.resolve_command(&snapshot)?, Vec::new(), false, None)
+            };
         let cwd = spec.cwd.as_ref().unwrap();
         let env = &spec.env;
         let argv = spec
@@ -238,6 +246,7 @@ impl LaunchPlan {
             snapshot,
             executable: cstring(executable.as_os_str().as_bytes(), "executable contains NUL")?,
             task_executables,
+            script_interpret,
             umask,
             argv,
             envp,

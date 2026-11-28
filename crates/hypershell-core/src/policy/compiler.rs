@@ -170,6 +170,7 @@ impl PolicyCompiler {
             ipc_private: isolation.ipc_scope == "private",
             uts_private: isolation.hostname_scope == "private",
             hostname: isolation.hostname.clone(),
+            interpret_scripts: document.execution.script_launch == "interpret",
         })
     }
 }

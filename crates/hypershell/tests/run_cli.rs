@@ -157,6 +157,44 @@ fn run_arguments_require_a_separator_command_and_unique_known_options() {
 }
 
 #[test]
+fn policy_interpret_launches_scripts_through_their_interpreter() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    // [execution] script_launch = "interpret" opts in: a #! script as argv[0]
+    // launches through its fd-verified shebang interpreter with the script as
+    // an argument, matching a caller-written "/bin/sh SCRIPT".
+    let source = fs::read_to_string(&fixture.policy).unwrap().replace(
+        "process_model = \"fresh\"",
+        "process_model = \"fresh\"\nscript_launch = \"interpret\"",
+    );
+    fs::write(&fixture.policy, source).unwrap();
+    let script = fixture.workspace.join("task.sh");
+    fs::write(&script, b"#!/bin/sh\necho \"interpreted $1 $2\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = fixture
+        .run_command()
+        .args(["--", "./task.sh", "alpha", "beta"])
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert_eq!(output.stdout, b"interpreted alpha beta\n");
+    // The default stays fail-closed: the same script without the opt-in is
+    // still refused at the ScriptPath stage.
+    let source = fs::read_to_string(&fixture.policy)
+        .unwrap()
+        .replace("script_launch = \"interpret\"\n", "");
+    fs::write(&fixture.policy, source).unwrap();
+    let output = fixture
+        .run_command()
+        .args(["--", "./task.sh", "alpha"])
+        .output()
+        .unwrap();
+    code(&output, 126);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ScriptPath"));
+}
+
+#[test]
 fn command_arguments_after_separator_and_non_utf8_bytes_are_unchanged() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
