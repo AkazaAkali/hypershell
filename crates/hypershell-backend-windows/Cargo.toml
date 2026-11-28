@@ -1,0 +1,28 @@
+[package]
+name = "hypershell-backend-windows"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Keep the SDK's git dependency outside the Unix workspace resolver.
+[workspace]
+
+[[bin]]
+name = "hypershell"
+path = "../hypershell/src/main.rs"
+required-features = ["cli"]
+
+[features]
+cli = []
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+hypershell-core = { path = "../hypershell-core" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "c66201839d63cae2239db5e92f1f1d6076cf5181" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }

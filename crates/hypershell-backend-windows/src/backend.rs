@@ -1,0 +1,342 @@
+use super::{capabilities, job::Job, launcher, LaunchRequest};
+use hypershell_core::{
+    backend::{
+        Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
+        PreparedTask, TaskControl, TaskOutcome, TaskStop,
+    },
+    execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs, io,
+    io::Read,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const ID: &str = "windows.mxc";
+const SCOPE: CleanupScope = CleanupScope::ProcessTree;
+
+pub struct WindowsBackend;
+
+fn controls() -> BTreeMap<String, ControlSupport> {
+    ["identity", "filesystem", "network"]
+        .into_iter()
+        .map(|name| (name.into(), ControlSupport::Native))
+        .collect()
+}
+
+fn text(value: &OsStr) -> Result<String, ExecutionError> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ExecutionError::Rejected("MXC requires Unicode task inputs".into()))
+}
+
+impl Backend for WindowsBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: ID,
+            boundary: Boundary::Process,
+            cleanup_scope: SCOPE,
+        }
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        let native = capabilities();
+        Ok(BackendProbe {
+            controls: controls(),
+            blockers: (!native.psec)
+                .then(|| "MXC PSEC unavailable".into())
+                .into_iter()
+                .collect(),
+            details: json!({"psec_api_present": native.psec, "deny_paths": native.deny_paths, "policy_installation": "at_launch"}),
+        })
+    }
+
+    fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        let native = capabilities();
+        if !native.psec {
+            return Err(ExecutionError::Unsupported("MXC PSEC unavailable".into()));
+        }
+        let declaration = job.snapshot.declaration();
+        if job.pool.is_some()
+            || job.python.is_some()
+            || declaration.execution.process_model != "fresh"
+            || declaration.execution.exec_paths.is_some()
+            || declaration.execution.allow_child_processes.is_some()
+        {
+            return Err(ExecutionError::Unsupported(
+                "unsupported Windows execution control".into(),
+            ));
+        }
+        if !declaration
+            .network
+            .as_ref()
+            .is_some_and(|policy| policy.is_offline())
+        {
+            return Err(ExecutionError::Unsupported(
+                "MXC requires an offline policy".into(),
+            ));
+        }
+        if !declaration.identity.clear_environment {
+            return Err(ExecutionError::Unsupported(
+                "MXC requires identity.clear_environment".into(),
+            ));
+        }
+        let task = job
+            .snapshot
+            .task_policy()
+            .ok_or(ExecutionError::WrongBackend)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in task
+            .inherited_environment
+            .iter()
+            .chain(&task.environment)
+            .chain(&job.env)
+        {
+            env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
+        }
+        let fs = job.snapshot.fs();
+        if !native.deny_paths && (!fs.deny().is_empty() || !fs.missing_denies().is_empty()) {
+            return Err(ExecutionError::Unsupported(
+                "filesystem.deny requires native MXC deny-path support".into(),
+            ));
+        }
+        let paths = |entries: &[PathBuf]| {
+            entries
+                .iter()
+                .map(|path| text(path.as_os_str()))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let request = LaunchRequest {
+            argv: job
+                .argv
+                .iter()
+                .map(|arg| text(arg))
+                .collect::<Result<_, _>>()?,
+            cwd: text(job.cwd.as_deref().unwrap_or(&task.cwd).as_os_str())?,
+            environment: env.into_iter().collect(),
+            read_only: paths(fs.readonly())?,
+            read_write: paths(fs.writable())?,
+            deny: fs
+                .deny()
+                .iter()
+                .map(|rule| text(rule.declared.as_os_str()))
+                .chain(
+                    fs.missing_denies()
+                        .iter()
+                        .map(|path| text(path.as_os_str())),
+                )
+                .collect::<Result<_, _>>()?,
+        };
+        let scratch = job.snapshot.job_scratch_root().to_owned();
+        let report = PreparationReport {
+            backend: ID,
+            cleanup_scope: SCOPE,
+            controls: controls(),
+            details: json!({"policy_installation": "at_launch"}),
+        };
+        let effective = json!({"backend": ID, "network": "offline", "filesystem": {
+            "read_only": request.read_only, "read_write": request.read_write, "deny": request.deny
+        }});
+        if !scratch.as_os_str().is_empty() {
+            fs::create_dir(&scratch)?;
+        }
+        Ok(Box::new(Prepared {
+            request,
+            stdin: job.stdin.clone(),
+            stdout_max: declaration.resources.stdout_max,
+            stderr_max: declaration.resources.stderr_max,
+            scratch,
+            report,
+            effective,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Prepared {
+    request: LaunchRequest,
+    stdin: Option<Vec<u8>>,
+    stdout_max: u64,
+    stderr_max: u64,
+    scratch: PathBuf,
+    report: PreparationReport,
+    effective: Value,
+}
+
+fn remove_scratch(path: &std::path::Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        Ok(())
+    } else {
+        fs::remove_dir_all(path)
+    }
+}
+
+fn capture(
+    mut pipe: impl Read + Send + 'static,
+    limit: usize,
+    exceeded: Arc<AtomicBool>,
+    budget: Arc<AtomicUsize>,
+    handshake: Option<Arc<TaskControl>>,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        if let Some(control) = handshake {
+            let mut pid = [0; 4];
+            if let Err(error) = pipe.read_exact(&mut pid) {
+                return if error.kind() == io::ErrorKind::UnexpectedEof {
+                    Ok(Vec::new())
+                } else {
+                    Err(error)
+                };
+            }
+            control.mark_started(u32::from_le_bytes(pid));
+        }
+        let mut captured = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let n = pipe.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(captured);
+            }
+            let requested = n.min(limit.saturating_sub(captured.len()));
+            let mut remaining = budget.load(Ordering::Acquire);
+            loop {
+                match budget.compare_exchange_weak(
+                    remaining,
+                    remaining.saturating_sub(requested),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => remaining = current,
+                }
+            }
+            let keep = remaining.min(requested);
+            captured.extend_from_slice(&buffer[..keep]);
+            if keep < n {
+                exceeded.store(true, Ordering::Release);
+            }
+        }
+    })
+}
+
+impl PreparedTask for Prepared {
+    fn report(&self) -> &PreparationReport {
+        &self.report
+    }
+    fn effective_policy(&self) -> &Value {
+        &self.effective
+    }
+    fn discard(self: Box<Self>) -> Result<(), ExecutionError> {
+        Ok(remove_scratch(&self.scratch)?)
+    }
+
+    fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
+        let started = Instant::now();
+        let job = Job::new()?;
+        let mut child = launcher::start(&job, &self.request, &self.stdin)?;
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let stdout = child.stdout.take().expect("launcher stdout is piped");
+        let stderr = child.stderr.take().expect("launcher stderr is piped");
+        let budget = Arc::new(AtomicUsize::new(control.output_limit()));
+        let per_stream = |limit| usize::try_from(limit).unwrap_or(usize::MAX);
+        let stdout = capture(
+            stdout,
+            per_stream(self.stdout_max),
+            Arc::clone(&exceeded),
+            Arc::clone(&budget),
+            Some(Arc::clone(&control)),
+        );
+        let stderr = capture(
+            stderr,
+            per_stream(self.stderr_max),
+            Arc::clone(&exceeded),
+            budget,
+            None,
+        );
+        let mut reason = loop {
+            if let Some(stop) = control.stop_reason() {
+                break match stop {
+                    TaskStop::Killed => TerminationReason::Killed,
+                    TaskStop::Revoked => TerminationReason::Revoked,
+                };
+            }
+            if control.take_signals().any(|signal| {
+                !matches!(signal, hypershell_core::backend::TaskSignal::WindowChanged)
+            }) {
+                break TerminationReason::Killed;
+            }
+            if control
+                .timeout()
+                .is_some_and(|timeout| started.elapsed() >= timeout)
+            {
+                break TerminationReason::Timeout;
+            }
+            if exceeded.load(Ordering::Acquire) {
+                break TerminationReason::OutputLimit;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    break TerminationReason::Exited {
+                        code: status.code().unwrap_or(125),
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    break TerminationReason::RuntimeError {
+                        message: "MXC exit observation failed".into(),
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let drained = job.terminate_and_confirm(Duration::from_secs(5));
+        drop(job);
+        let collect = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
+            if drained.is_err() && !reader.is_finished() {
+                return Ok(Vec::new());
+            }
+            reader
+                .join()
+                .map_err(|_| io::Error::other("MXC pipe reader panicked"))?
+        };
+        let stdout = collect(stdout)?;
+        let stderr = collect(stderr)?;
+        let pid = control.started_pid();
+        if matches!(reason, TerminationReason::Exited { .. }) {
+            if pid.is_none() {
+                reason = TerminationReason::RuntimeError {
+                    message: "MXC launcher stopped before workload start".into(),
+                };
+            } else if exceeded.load(Ordering::Acquire) {
+                reason = TerminationReason::OutputLimit;
+            }
+        }
+        let cleanup_completed = drained.is_ok() && remove_scratch(&self.scratch).is_ok();
+        let exit_code = match reason {
+            TerminationReason::Exited { code } => code,
+            TerminationReason::Timeout => 124,
+            _ => 125,
+        };
+        Ok(TaskOutcome {
+            pid,
+            reason,
+            exit_code,
+            stdout,
+            stderr,
+            elapsed: started.elapsed(),
+            queue_duration: Duration::ZERO,
+            cleanup_completed,
+            details: json!({"job_drain_confirmed": drained.is_ok()}),
+        })
+    }
+}

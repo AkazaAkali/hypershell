@@ -30,6 +30,15 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(windows)]
+pub const BUILTINS: &[(&str, &str)] = &[
+    ("default", WINDOWS_PROFILE),
+    (DEFAULT_PROFILE, WINDOWS_PROFILE),
+];
+
+#[cfg(windows)]
+const WINDOWS_PROFILE: &str = include_str!("../../../profiles/windows/tool-execution.toml");
+
 #[cfg(target_os = "macos")]
 pub const BUILTINS: &[(&str, &str)] = &[
     (
@@ -55,6 +64,17 @@ pub enum Error {
     Rejected(String),
     Io(io::Error),
 }
+
+#[cfg(windows)]
+impl From<Error> for io::Error {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Io(error) => error,
+            Error::Rejected(message) => Self::new(io::ErrorKind::InvalidInput, message),
+        }
+    }
+}
+
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
@@ -206,7 +226,10 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
         // ${AGENT_ROOT} stays CLI-unsupplied: the SDK passes it through the
         // serve protocol, and CLI compilations fail closed on the binding.
         agent_root: PathBuf::new(),
+        #[cfg(unix)]
         uid: unsafe { libc::geteuid() },
+        #[cfg(windows)]
+        uid: 0,
     };
     let mut compiler = PolicyCompiler::new(user_directory());
     for (name, source) in BUILTINS {

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import selectors
+import queue
 import struct
 import subprocess
 import sys
@@ -48,7 +49,7 @@ REQUIRED_FEATURES = frozenset({"exec"} | (_RESPONSE_TYPES.keys() - {"hello", "po
 
 def bundled_runtime_path() -> Path:
     """Return the location of the runtime in a bundled SDK distribution."""
-    return Path(__file__).resolve().parent / "bin" / "hypershell"
+    return Path(__file__).resolve().parent / "bin" / ("hypershell.exe" if sys.platform == "win32" else "hypershell")
 
 
 def runtime_path() -> Path:
@@ -163,10 +164,13 @@ class Client:
         process = None
         try:
             with verified_runtime(path, VERSION, check_version=False, require_root=use_system_runtime) as runtime_fd:
+                launch = {} if sys.platform == "win32" else {
+                    "executable": str(path) if sys.platform == "darwin" else f"/proc/self/fd/{runtime_fd}",
+                    "pass_fds": (runtime_fd,),
+                }
                 process = subprocess.Popen(
                     [str(path), "serve", "--stdio"],
-                    executable=str(path) if sys.platform == "darwin" else f"/proc/self/fd/{runtime_fd}",
-                    pass_fds=(runtime_fd,),
+                    **launch,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -205,8 +209,9 @@ class Client:
         )
         try:
             self._stderr_thread.start()
-            os.set_blocking(self._input_fd, False)
-            os.set_blocking(self._output_fd, False)
+            if sys.platform != "win32":
+                os.set_blocking(self._input_fd, False)
+                os.set_blocking(self._output_fd, False)
             # The serving process supplies the version; no separate --version exec.
             hello = self.request("hello", proto=PROTOCOL_VERSION)
             if type(hello.get("proto")) is not int or hello["proto"] != PROTOCOL_VERSION:
@@ -241,6 +246,19 @@ class Client:
     def _drain_stderr(self) -> None:
         assert self._process.stderr is not None
         try:
+            if sys.platform == "win32":
+                with self._lifecycle:
+                    if self._stderr_stop.is_set():
+                        return
+                    fd = os.dup(self._process.stderr.fileno())
+                try:
+                    while not self._stderr_stop.is_set() and (chunk := os.read(fd, 16_384)):
+                        with self._stderr_lock:
+                            self._stderr_tail.extend(chunk)
+                            del self._stderr_tail[:-STDERR_TAIL_BYTES]
+                finally:
+                    os.close(fd)
+                return
             with selectors.DefaultSelector() as selector:
                 with self._lifecycle:
                     if self._stderr_stop.is_set():
@@ -291,7 +309,50 @@ class Client:
                 except InterruptedError:
                     continue
 
+    def _windows_pipe(self, fd: int, deadline: float, operation):
+        result = queue.Queue(maxsize=1)
+        with self._lifecycle:
+            self._ensure_open()
+            owned = os.dup(fd)
+
+        def work() -> None:
+            try:
+                value = operation(owned)
+            except Exception as error:
+                value = error
+            finally:
+                os.close(owned)
+            result.put_nowait(value)
+
+        try:
+            threading.Thread(target=work, daemon=True, name="hypershell-pipe").start()
+        except BaseException:
+            os.close(owned)
+            raise
+        while True:
+            self._ensure_open()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProtocolError("runtime request timed out; request was not retried")
+            try:
+                value = result.get(timeout=min(remaining, 0.05))
+            except queue.Empty:
+                continue
+            if isinstance(value, Exception):
+                raise value
+            return value
+
     def _read_exact(self, length: int, deadline: float) -> bytes:
+        if sys.platform == "win32":
+            def read(fd):
+                data = bytearray()
+                while len(data) < length:
+                    chunk = os.read(fd, min(length - len(data), 65_536))
+                    if not chunk:
+                        raise ProtocolError("runtime closed its response pipe before a complete frame")
+                    data.extend(chunk)
+                return bytes(data)
+            return self._windows_pipe(self._output_fd, deadline, read)
         result = bytearray()
         while len(result) < length:
             self._ready(self._output_fd, writing=False, deadline=deadline)
@@ -308,6 +369,16 @@ class Client:
 
     def _write_frame(self, body: bytes, deadline: float) -> None:
         frame = memoryview(struct.pack(">I", len(body)) + body)
+        if sys.platform == "win32":
+            def write(fd):
+                remaining = frame
+                while remaining:
+                    size = os.write(fd, remaining[:65_536])
+                    if size <= 0:
+                        raise ProtocolError("runtime request pipe made no progress")
+                    remaining = remaining[size:]
+            self._windows_pipe(self._input_fd, deadline, write)
+            return
         while frame:
             self._ready(self._input_fd, writing=True, deadline=deadline)
             try:
@@ -406,6 +477,11 @@ class Client:
                 original.add_note(str(cleanup))
 
     def _terminate_and_reap(self) -> None:
+        if sys.platform == "win32" and self._process.poll() is None:
+            self._close_error = CleanupError(
+                "runtime required forced termination; workload cleanup is not confirmed",
+                details={"stderr_tail": self.stderr_tail},
+            )
         if self._process.poll() is None:
             try:
                 self._process.terminate()

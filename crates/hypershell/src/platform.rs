@@ -4,7 +4,9 @@ use hypershell_core::{
     backend::{Backend, BackendDescriptor, BackendProbe, BackendRegistry},
     execution::Runtime,
 };
-use std::{ffi::CString, io, sync::Arc};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::{io, sync::Arc};
 
 #[cfg(target_os = "linux")]
 #[path = "learn.rs"]
@@ -13,7 +15,7 @@ mod collector;
 #[cfg(target_os = "linux")]
 pub use collector::run as learn;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub fn learn(
     _output: &std::path::Path,
     _timeout: u32,
@@ -37,6 +39,11 @@ fn native() -> io::Result<Arc<dyn Backend>> {
     MacosBackend::new()
         .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
         .map_err(io::Error::other)
+}
+
+#[cfg(windows)]
+fn native() -> io::Result<Arc<dyn Backend>> {
+    Ok(Arc::new(hypershell_backend_windows::WindowsBackend))
 }
 
 pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
@@ -91,4 +98,10 @@ pub fn handle_native_helper() -> Option<io::Result<()>> {
         "__seatbelt_probe" => Some(hypershell_backend_macos::probe_helper()),
         _ => None,
     }
+}
+
+#[cfg(windows)]
+pub fn handle_native_helper() -> Option<io::Result<()>> {
+    (std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--__hypershell-mxc")))
+        .then(|| hypershell_backend_windows::run_helper())
 }

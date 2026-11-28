@@ -360,6 +360,7 @@ pub const CONTROL_NAMES: &[&str] = &[
 pub const CONCRETE_BACKENDS: &[&str] = &[
     "linux.process",
     "macos.seatbelt",
+    "windows.mxc",
     "microvm.libkrun",
     "microvm.libkrucible",
 ];
@@ -758,20 +759,33 @@ impl PolicyDocumentV1 {
         let metadata = read_metadata(&scope, &mut v);
         let runtime = read_runtime(&scope, &mut v);
         let identity = read_identity(&scope, &mut v, &runtime.backend);
-        let macos = runtime.backend == "macos.seatbelt";
+        let windows = runtime.backend == "windows.mxc";
+        let process_backend = runtime.backend == "macos.seatbelt" || windows;
         let filesystem = read_filesystem(&scope, &mut v, &runtime.backend);
-        let isolation = read_isolation(&scope, &mut v);
+        let isolation = read_isolation(&scope, &mut v, windows);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
-        let network = read_network(&scope, &mut v, macos);
+        let network = read_network(&scope, &mut v, process_backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);
         let execution = read_execution(&scope, &mut v);
-        let workspace = read_workspace(&scope, &mut v, macos);
-        let secrets = read_secrets(&scope, &mut v, network.as_ref(), macos);
-        let audit = read_audit(&scope, &mut v, macos);
-        let updates = read_updates(&scope, &mut v, macos);
+        let workspace = read_workspace(&scope, &mut v, process_backend);
+        let secrets = read_secrets(&scope, &mut v, network.as_ref(), process_backend);
+        let audit = read_audit(&scope, &mut v, process_backend);
+        let updates = read_updates(&scope, &mut v, process_backend);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
         let operations = CommonOperations::read(&scope, &mut v);
+        if windows {
+            for key in ["capabilities", "syscalls", "ipc", "system"] {
+                scope.prohibit(&mut v, key, "cannot be enforced by windows.mxc");
+            }
+            if !network.as_ref().is_some_and(Network::is_offline) {
+                v.error(
+                    "network".into(),
+                    "windows.mxc requires an explicit offline policy",
+                );
+            }
+        }
+
         if runtime
             .required_controls
             .iter()
@@ -851,6 +865,7 @@ fn read_runtime(root: &Scope<'_>, v: &mut Validator) -> Runtime {
             "auto",
             "linux.process",
             "macos.seatbelt",
+            "windows.mxc",
             "microvm.libkrun",
             "microvm.libkrucible",
         ],
@@ -935,6 +950,25 @@ pub fn valid_path_expression(value: &str) -> bool {
             .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
+fn valid_backend_path(value: &str, backend: &str) -> bool {
+    if backend != "windows.mxc" {
+        return valid_path_expression(value);
+    }
+    let bytes = value.as_bytes();
+    if value.starts_with("${") {
+        return valid_path_expression(value) && !value.contains(['\\', ':']);
+    }
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+        && value[3..].split(['/', '\\']).all(|part| {
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part.contains([':', '\0', '*', '?', '<', '>', '|', '"', '$'])
+        })
+}
+
 fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity {
     let t = root.child(
         v,
@@ -956,30 +990,38 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
         &["unprivileged", "dedicated_user", "inherit"],
         "unprivileged",
     );
+    let windows = backend == "windows.mxc";
+    if windows && mode != "unprivileged" {
+        v.error(
+            t.field("mode"),
+            "windows.mxc requires unprivileged identity",
+        );
+    }
     let max_id = i64::from(u32::MAX - 1);
-    let (uid, gid) = if mode == "dedicated_user" && backend != "macos.seatbelt" {
-        let uid = t
-            .integer(v, "uid", 1..=max_id, None)
-            .map(|value| value as u32);
-        let gid = t
-            .integer(v, "gid", 0..=max_id, None)
-            .map(|value| value as u32);
-        (uid, gid)
-    } else {
-        if !mode.is_empty() {
-            t.prohibit(
-                v,
-                "uid",
-                "only applicable to dedicated_user on a Linux or Linux guest backend",
-            );
-            t.prohibit(
-                v,
-                "gid",
-                "only applicable to dedicated_user on a Linux or Linux guest backend",
-            );
-        }
-        (None, None)
-    };
+    let (uid, gid) =
+        if mode == "dedicated_user" && !matches!(backend, "macos.seatbelt" | "windows.mxc") {
+            let uid = t
+                .integer(v, "uid", 1..=max_id, None)
+                .map(|value| value as u32);
+            let gid = t
+                .integer(v, "gid", 0..=max_id, None)
+                .map(|value| value as u32);
+            (uid, gid)
+        } else {
+            if !mode.is_empty() {
+                t.prohibit(
+                    v,
+                    "uid",
+                    "only applicable to dedicated_user on a Linux or Linux guest backend",
+                );
+                t.prohibit(
+                    v,
+                    "gid",
+                    "only applicable to dedicated_user on a Linux or Linux guest backend",
+                );
+            }
+            (None, None)
+        };
     let clear_environment = t.boolean(v, "clear_environment", "true");
     let inherit_environment = sorted_strings(t.strings(
         v,
@@ -999,11 +1041,16 @@ fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity
             Some("[]"),
         );
     }
-    let umask = t.integer(v, "umask", 0..=0o777, Some("0o077")).unwrap_or(0) as u32;
+    let umask = if windows {
+        t.prohibit(v, "umask", "cannot be enforced by windows.mxc");
+        0
+    } else {
+        t.integer(v, "umask", 0..=0o777, Some("0o077")).unwrap_or(0) as u32
+    };
     let working_directory = t.checked_string(
         v,
         "working_directory",
-        valid_path_expression,
+        |value| valid_backend_path(value, backend),
         "expected a normalized absolute path or approved path variable",
     );
     let mut environment = BTreeMap::new();
@@ -1069,7 +1116,7 @@ pub fn valid_linux_device_path(value: &str, mode: DevicesDefault) -> bool {
 
 fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesystem {
     let linux = backend == "linux.process";
-    let macos = backend == "macos.seatbelt";
+    let macos = matches!(backend, "macos.seatbelt" | "windows.mxc");
     let t = root.child(
         v,
         "filesystem",
@@ -1083,7 +1130,8 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
         ],
     );
     let normal_path = |value: &str| {
-        valid_path_expression(value) && (!linux || (value != "/dev" && !value.starts_with("/dev/")))
+        valid_backend_path(value, backend)
+            && (!linux || (value != "/dev" && !value.starts_with("/dev/")))
     };
     let path_error = if linux {
         "expected a normalized absolute path or approved path variable outside /dev"
@@ -1113,10 +1161,16 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
         Vec::new()
     };
     if macos && devices_default != DevicesDefault::Deny {
-        v.error(t.field("devices_default"), "device view modes require Linux");
+        v.error(
+            t.field("devices_default"),
+            "device view modes require Linux",
+        );
     }
     if macos && !devices_allow.is_empty() {
-        v.error(t.field("devices_allow"), "additional device nodes require Linux");
+        v.error(
+            t.field("devices_allow"),
+            "additional device nodes require Linux",
+        );
     }
     if linux && devices_default == DevicesDefault::All && !devices_allow.is_empty() {
         v.error(
@@ -1138,7 +1192,20 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
     }
 }
 
-fn read_isolation(root: &Scope<'_>, v: &mut Validator) -> Isolation {
+fn read_isolation(root: &Scope<'_>, v: &mut Validator, windows: bool) -> Isolation {
+    if windows {
+        root.prohibit(
+            v,
+            "isolation",
+            "Unix views cannot be enforced by windows.mxc",
+        );
+        return Isolation {
+            process_view: "inherit".into(),
+            ipc_scope: "inherit".into(),
+            hostname_scope: "inherit".into(),
+            hostname: None,
+        };
+    }
     let t = root.child(
         v,
         "isolation",
@@ -1170,7 +1237,7 @@ fn read_isolation(root: &Scope<'_>, v: &mut Validator) -> Isolation {
 }
 
 fn read_capabilities(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Option<Capabilities> {
-    if !root.has("capabilities") && (backend == "macos.seatbelt" || backend.is_empty()) {
+    if !root.has("capabilities") && matches!(backend, "macos.seatbelt" | "windows.mxc" | "") {
         return None;
     }
     let capabilities = root.child(v, "capabilities", &["linux"]);
@@ -1206,7 +1273,7 @@ fn read_capabilities(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Opti
 }
 
 fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls {
-    if backend == "macos.seatbelt" && !root.has("syscalls") {
+    if matches!(backend, "macos.seatbelt" | "windows.mxc") && !root.has("syscalls") {
         return Syscalls {
             preset: Preset::AgentDefault,
             additional_deny: Vec::new(),
@@ -1530,7 +1597,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             "stderr_max",
         ],
     );
-    let mut resources = if backend == "macos.seatbelt" {
+    let mut resources = if matches!(backend, "macos.seatbelt" | "windows.mxc") {
         for field in [
             "cpu_max",
             "memory_max",
@@ -1539,7 +1606,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             "open_files_max",
             "disk_max",
         ] {
-            t.prohibit(v, field, "cannot be enforced by macos.seatbelt");
+            t.prohibit(v, field, &format!("cannot be enforced by {backend}"));
         }
         Resources::default()
     } else {
@@ -1894,6 +1961,20 @@ mode = "passthrough"
 rules = []
 "#;
 
+    #[test]
+    fn windows_profile_requires_offline_and_rejects_unix_identity() {
+        let profile = include_str!("../../../profiles/windows/tool-execution.toml");
+        let parsed = PolicyDocumentV1::parse(profile).unwrap();
+        assert_eq!(parsed.runtime.backend, "windows.mxc");
+        assert!(parsed.network.unwrap().is_offline());
+        assert!(!parsed.resources.platform_limits);
+
+        let online = profile.replace("dns = \"deny\"", "dns = \"controlled\"");
+        assert!(issue_paths(&online).contains(&"network".into()));
+        let unix = profile.replace("[identity]", "[identity]\numask = 63");
+        assert!(issue_paths(&unix).contains(&"identity.umask".into()));
+    }
+
     fn issue_paths(input: &str) -> Vec<String> {
         PolicyDocumentV1::parse(input)
             .unwrap_err()
@@ -2062,7 +2143,10 @@ rules = []
         assert!(filesystem.devices_allow.is_empty());
         assert_eq!(filesystem.read_only, ["/dev"]);
         assert_eq!(
-            PolicyDocumentV1::parse(MACOS).unwrap().filesystem.devices_default,
+            PolicyDocumentV1::parse(MACOS)
+                .unwrap()
+                .filesystem
+                .devices_default,
             DevicesDefault::Deny
         );
 

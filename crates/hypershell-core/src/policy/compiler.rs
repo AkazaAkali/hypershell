@@ -561,7 +561,7 @@ impl<'a> Bindings<'a> {
         if !path.is_absolute()
             || !path
                 .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+                .all(|part| matches!(part, Component::RootDir | Component::Prefix(_) | Component::Normal(_)))
         {
             return Err(invalid(format!(
                 "trusted binding {name} must be an absolute normalized directory"

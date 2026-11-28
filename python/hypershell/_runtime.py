@@ -97,7 +97,62 @@ def _native_elf_machine() -> int:
     return machine
 
 
+def _open_windows_runtime(path: Path) -> int:
+    if (not path.is_absolute() or ".." in path.parts or len(path.drive) != 2
+            or path.suffix.lower() != ".exe" or struct.calcsize("P") != 8
+            or platform.machine().lower() not in {"amd64", "x86_64"}):
+        raise RuntimeValidationError("runtime requires native little-endian LP64 Linux x86_64/AArch64, macOS arm64, or a local Windows x64 .exe")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RuntimeValidationError(f"runtime path contains a reparse point: {component}")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                          wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_file.restype = wintypes.HANDLE
+    # Allow the loader to read the image while denying write and delete sharing.
+    handle = open_file(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle(handle)
+        raise
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or _identity(info) != _identity(path.lstat()):
+        os.close(fd)
+        raise RuntimeValidationError("runtime pathname changed while opening")
+    return fd
+
+
+def validate_pe(fd: int) -> None:
+    """Check the AMD64 PE32+ executable headers without executing the image."""
+    header = os.read(fd, 64)
+    if len(header) != 64 or header[:2] != b"MZ":
+        raise RuntimeValidationError("runtime must be a Windows PE executable")
+    offset = struct.unpack_from("<I", header, 60)[0]
+    if offset < 64:
+        raise RuntimeValidationError("invalid PE header offset")
+    os.lseek(fd, offset, os.SEEK_SET)
+    pe = os.read(fd, 26)
+    os.lseek(fd, 0, os.SEEK_SET)
+    if (len(pe) != 26 or pe[:6] != b"PE\0\0\x64\x86"
+            or pe[24:26] != b"\x0b\x02"):
+        raise RuntimeValidationError("runtime must be an AMD64 PE32+ executable")
+    flags = struct.unpack_from("<H", pe, 22)[0]
+    if not flags & 2 or flags & 0x2000:
+        raise RuntimeValidationError("runtime PE image must be an executable, not a DLL")
+
+
 def _open_runtime(path: Path, *, require_root: bool = False) -> int:
+    if sys.platform == "win32":
+        return _open_windows_runtime(path)
     if sys.platform == "linux":
         _native_elf_machine()
     elif not (sys.platform == "darwin" and platform.machine().lower() == "arm64"
@@ -192,6 +247,16 @@ def validate_elf(fd: int, *, machine: int | None = None) -> None:
 
 
 def _version(fd: int, expected: str, path: Path) -> None:
+    if sys.platform == "win32":
+        # A temporary file avoids pipe backpressure if startup emits diagnostics.
+        import tempfile
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.run([str(path), "--version"], stdin=subprocess.DEVNULL,
+                                     stdout=output, stderr=subprocess.DEVNULL, timeout=3)
+            output.seek(0)
+            if process.returncode or output.read(257).strip() != f"hypershell {expected}".encode("ascii"):
+                raise RuntimeValidationError(f"runtime version does not match SDK: expected {expected!r}")
+        return
     # Passing the already checked fd prevents a pathname replacement between
     # inspection and exec. A second check below detects in-place file changes.
     process = subprocess.Popen([str(path), "--version"], executable=str(path) if sys.platform == "darwin" else f"/proc/self/fd/{fd}",
@@ -252,13 +317,15 @@ def verified_runtime(
         if sys.platform == "darwin":
             signature_key = (os.getpid(), str(path), before)
             validate_macho(fd, path, check_signature=signature_key != _signature_cache)
+        elif sys.platform == "win32":
+            validate_pe(fd)
         else:
             validate_elf(fd)
         if check_version:
             _version(fd, expected_runtime_version(sdk_version), path)
         if _identity(os.fstat(fd)) != before:
             raise RuntimeValidationError("runtime changed during validation")
-        if sys.platform == "darwin" and _identity(os.stat(path, follow_symlinks=False)) != before:
+        if sys.platform in {"darwin", "win32"} and _identity(os.stat(path, follow_symlinks=False)) != before:
             raise RuntimeValidationError("runtime pathname changed during validation")
         if sys.platform == "darwin":
             _signature_cache = signature_key

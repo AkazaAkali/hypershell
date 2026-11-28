@@ -1,0 +1,52 @@
+version = 1
+
+[metadata]
+name = "windows-tool-execution"
+description = "Offline execution in a Windows MXC sandbox"
+labels = ["windows", "agent"]
+owner = "hypershell"
+
+[runtime]
+backend = "windows.mxc"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "network"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["SystemRoot"]
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+TEMP = "${SANDBOX_TMP}"
+TMP = "${SANDBOX_TMP}"
+
+[filesystem]
+read_only = []
+read_only_if_exists = []
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+
+[network.egress]
+default = "deny"
+allow = []
+
+[network.tls]
+mode = "passthrough"
+
+[network.http]
+rules = []
+
+[resources]
+wall_time = "120s"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"

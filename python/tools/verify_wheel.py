@@ -6,6 +6,7 @@ import json
 from pathlib import Path, PurePosixPath
 import runpy
 import stat
+import sys
 import tempfile
 import zipfile
 
@@ -60,9 +61,10 @@ def verify_runtime(wheel, root, prefix, backend, version):
             raise RuntimeError(f"wheel must contain matching third-party notices: {notice}")
     validator = runpy.run_path(str(root / "hypershell/_runtime.py"))
     expected = validator["expected_runtime_version"](version)
-    member = wheel.getinfo("hypershell/bin/hypershell")
+    filename = backend["runtime_filename"]()
+    member = wheel.getinfo("hypershell/bin/" + filename)
     mode = member.external_attr >> 16
-    if not stat.S_ISREG(mode) or not mode & 0o111 or mode & 0o022:
+    if sys.platform != "win32" and (not stat.S_ISREG(mode) or not mode & 0o111 or mode & 0o022):
         raise RuntimeError("wheel runtime must be a regular executable without group/world write")
     runtime = wheel.read(member)
     origin = json.loads(wheel.read("hypershell/bin/runtime-origin.json"))
@@ -70,7 +72,7 @@ def verify_runtime(wheel, root, prefix, backend, version):
                   "runtime_version": expected, "sha256": hashlib.sha256(runtime).hexdigest()}:
         raise RuntimeError("wheel native release manifest/digest mismatch")
     with tempfile.TemporaryDirectory(prefix="hypershell-wheel-verify-") as directory:
-        executable = Path(directory).resolve() / "hypershell"
+        executable = Path(directory).resolve() / filename
         executable.write_bytes(runtime)
         executable.chmod(0o755)
         with validator["verified_runtime"](executable, version):

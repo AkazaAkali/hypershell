@@ -1,0 +1,189 @@
+"""Check the Windows MXC CLI with temporary, controller-owned fixtures."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+PAYLOAD = r"""
+$ErrorActionPreference = 'Stop'
+Set-Content -LiteralPath './result.txt' -Value 'workspace-write' -Encoding ASCII
+try {
+    Get-Content -LiteralPath '../private.txt' | Out-Null
+    exit 19
+} catch [System.UnauthorizedAccessException] {
+    Write-Output 'windows-mxc-smoke-passed'
+}
+"""
+
+
+def loopback_payload(port4, port6):
+    return f"""
+$ErrorActionPreference = 'Stop'
+foreach ($endpoint in @(@{{host='127.0.0.1'; port={port4}}}, @{{host='::1'; port={port6}}})) {{
+    $ip = [System.Net.IPAddress]::Parse($endpoint.host)
+    $client = New-Object System.Net.Sockets.TcpClient -ArgumentList $ip.AddressFamily
+    try {{
+        $connect = $client.BeginConnect($ip, [int]$endpoint.port, $null, $null)
+        if (!$connect.AsyncWaitHandle.WaitOne(1500)) {{ Write-Output 'blocked'; continue }}
+        $client.EndConnect($connect)
+        Write-Output 'connected'
+    }} catch [System.Net.Sockets.SocketException] {{
+        Write-Output 'blocked'
+    }} finally {{
+        $client.Dispose()
+    }}
+}}
+"""
+
+
+TREE_PAYLOAD = r"""
+$ErrorActionPreference = 'Stop'
+$p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+    '-NoProfile', '-NonInteractive', '-Command', '"Start-Sleep -Seconds 60"'
+) -PassThru
+Set-Content -LiteralPath 'descendant.pid' -Value $p.Id -Encoding ASCII
+Start-Sleep -Seconds 60
+"""
+
+
+def wait_job(client, job_id):
+    from hypershell.result import Result
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        response = client.request("job.wait", job_id=job_id, timeout_ms=1000)
+        if response["type"] == "job.done":
+            return Result.from_wire(response)
+    raise RuntimeError("job did not reach a terminal state")
+
+
+def start_tree(client, workspace, selector, shell):
+    fields = {"workspace": str(workspace)}
+    profile = Path(selector)
+    if profile.is_file():
+        fields["source"] = profile.read_text(encoding="utf-8")
+    else:
+        fields["profile"] = selector
+    policy = client.request("policy.register", **fields)
+    started = client.request(
+        "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
+        argv=[*shell, TREE_PAYLOAD], timeout_ms=30_000,
+    )
+    pid_file = workspace / "descendant.pid"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            pid = int(pid_file.read_text(encoding="ascii"))
+        except (FileNotFoundError, ValueError):
+            time.sleep(0.05)
+        else:
+            return started["job_id"], pid
+    raise RuntimeError("workload did not start a descendant")
+
+
+def verify_tree_cleanup(runtime, workspace, selector, shell, *, disconnect):
+    from ctypes import WinDLL, WinError, get_last_error, wintypes
+    from hypershell.client import Client
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    with Client(binary=runtime) as client:
+        job_id, pid = start_tree(client, workspace, selector, shell)
+        process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not process:
+            raise WinError(get_last_error())
+        try:
+            if kernel.WaitForSingleObject(process, 0) != 0x102:
+                raise RuntimeError("descendant was not alive before cleanup")
+            if disconnect:
+                client.close()
+            else:
+                client.request("job.kill", job_id=job_id)
+                result = wait_job(client, job_id)
+                if result.reason["kind"] != "killed" or not result.cleanup_completed:
+                    raise RuntimeError(f"cancel did not confirm process-tree cleanup: {result.reason}")
+            if kernel.WaitForSingleObject(process, 3000) != 0:
+                raise RuntimeError("descendant survived cleanup")
+        finally:
+            kernel.CloseHandle(process)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", required=True, type=Path)
+    parser.add_argument("--profile", default="windows-tool-execution")
+    parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
+    args = parser.parse_args()
+    if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
+        parser.exit(2, "UNVERIFIED: requires Windows x64 and a native MXC runtime\n")
+
+    runtime = args.runtime.resolve(strict=True)
+    powershell = (
+        Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell"
+        / "v1.0" / "powershell.exe"
+    ).resolve(strict=True)
+    shell = [str(powershell), "-NoProfile", "-NonInteractive", "-Command"]
+    profile = Path(args.profile)
+    selector = str(profile.resolve()) if profile.is_file() else args.profile
+    with tempfile.TemporaryDirectory(prefix="hypershell-mxc-") as root:
+        workspace = Path(root) / "workspace"
+        workspace.mkdir()
+        (workspace.parent / "private.txt").write_text("host fixture", encoding="ascii")
+        baseline = subprocess.run(shell + [PAYLOAD], cwd=workspace, timeout=30)
+        if baseline.returncode != 19:
+            parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
+        result = workspace / "result.txt"
+        result.unlink()
+        sandbox = subprocess.run(
+            [str(runtime), "run", "--profile", selector, "--workspace", str(workspace),
+             "--", *shell, PAYLOAD],
+            cwd=workspace, capture_output=True, timeout=150,
+        )
+        if (sandbox.returncode != 0
+                or b"windows-mxc-smoke-passed" not in sandbox.stdout.splitlines()
+                or not result.is_file()
+                or result.read_text(encoding="ascii").strip() != "workspace-write"):
+            sys.stderr.buffer.write(sandbox.stderr)
+            parser.exit(1, "FAIL: MXC launch or filesystem enforcement\n")
+        if args.sdk:
+            from hypershell import Sandbox
+
+            policy = (Sandbox.from_file(selector, workspace=workspace) if Path(selector).is_file()
+                      else Sandbox(profile=selector, workspace=workspace))
+            with policy as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
+                ipv4.bind(("127.0.0.1", 0))
+                ipv6.bind(("::1", 0))
+                ipv4.listen()
+                ipv6.listen()
+                payload = loopback_payload(ipv4.getsockname()[1], ipv6.getsockname()[1])
+                baseline = subprocess.run([*shell, payload], capture_output=True, timeout=15)
+                if baseline.returncode or baseline.stdout.splitlines() != [b"connected", b"connected"]:
+                    parser.exit(2, "UNVERIFIED: IPv4 and IPv6 host controls must connect\n")
+                offline = sdk.run([*shell, payload])
+                if offline.exit_code or offline.stdout.splitlines() != [b"blocked", b"blocked"]:
+                    raise RuntimeError("offline SDK workload did not deny both loopback connections")
+                timed = sdk.run([*shell, "Start-Sleep -Seconds 60"], timeout=3)
+                if timed.reason["kind"] != "timeout" or not timed.cleanup_completed:
+                    raise RuntimeError("SDK timeout did not confirm cleanup")
+            for disconnect in (False, True):
+                marker = workspace / "descendant.pid"
+                marker.unlink(missing_ok=True)
+                verify_tree_cleanup(runtime, workspace, selector, shell, disconnect=disconnect)
+            print("PASS: SDK IPv4/IPv6 offline, timeout, cancellation and disconnect cleanup")
+    print("PASS: workspace write and denial of a host-readable sibling file")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
