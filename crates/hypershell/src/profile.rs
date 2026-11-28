@@ -1,7 +1,7 @@
 //! CLI-owned selection of one complete trusted policy.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -121,9 +121,10 @@ fn safe_name(selector: &OsStr) -> Result<&str, Error> {
 }
 
 pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error> {
-    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
-        return Ok(((*name).into(), (*source).into(), "builtin"));
-    }
+    // The user registry wins over built-ins: `profile init NAME` personalizes
+    // a template under its own name, and the caller selected that copy. The
+    // built-in stays visible in `profile list` and in the audit's
+    // document_hash of what actually ran.
     if is_explicit_path(selector) {
         let path = Path::new(selector);
         let source = std::fs::read_to_string(path)?;
@@ -148,6 +149,9 @@ pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error>
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
+        return Ok(((*name).into(), (*source).into(), "builtin"));
     }
     Err(Error::Rejected(format!(
         "unknown profile {name:?}; choose a registered profile or an explicit path"
@@ -278,8 +282,9 @@ pub fn is_builtin(name: &str) -> bool {
 /// take a known-good baseline, change a few fields, and run it. The generated
 /// file is a normal registry profile (selectable via `--profile <name>`).
 ///
-/// The file is created with `O_EXCL`: an existing profile is never overwritten,
-/// and built-in names are rejected because bundled profiles always win lookup.
+/// The file is created with `O_EXCL`: an existing profile is never overwritten.
+/// A user copy may shadow a built-in under its own name (the user registry
+/// wins lookup); it must be copied from that same built-in.
 pub fn init(
     name: &OsStr,
     from: Option<&OsStr>,
@@ -287,9 +292,27 @@ pub fn init(
     agent_root: Option<&OsStr>,
 ) -> Result<InitReport, Error> {
     let name = safe_name(name)?.to_owned();
-    if is_builtin(&name) {
+    // A user copy may shadow a built-in, but only with that built-in's own
+    // content: `profile init hermes` personalizes the hermes template, while
+    // `profile init python-code --from hermes` would silently redefine what
+    // `--profile python-code` means and is refused.
+    let default_selector = || {
+        // `profile init NAME` with no --from personalizes NAME itself when
+        // that name resolves (built-in or registry); otherwise scaffold from
+        // the default profile.
+        if source(OsStr::new(&name)).is_ok() {
+            OsString::from(name.clone())
+        } else {
+            OsStr::new(DEFAULT_PROFILE).to_owned()
+        }
+    };
+    let selector = from
+        .map(OsString::from)
+        .unwrap_or_else(default_selector);
+    if is_builtin(&name) && selector.as_os_str() != OsStr::new(&name) {
         return Err(Error::Rejected(format!(
-            "profile {name:?} is a reserved built-in name; choose another name"
+            "profile {name:?} is a built-in name; copy it from itself to shadow it \
+             (profile init {name} --from {name})"
         )));
     }
     let directory = user_directory().ok_or_else(|| {
@@ -300,8 +323,7 @@ pub fn init(
     std::fs::create_dir_all(&directory)?;
     let target = directory.join(format!("{name}.toml"));
 
-    let selector = from.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
-    let (from_name, source, origin) = source(selector)?;
+    let (from_name, source, origin) = source(&selector)?;
     // Two bindings, two lives. ${WORKSPACE} is the task directory the payload
     // works in: it stays runtime-bound (the launch directory, or an explicit
     // --workspace) unless the user pins it to a literal at init. ${AGENT_ROOT}

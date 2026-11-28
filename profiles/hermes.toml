@@ -11,11 +11,12 @@
 #                  time to the launch directory by default, or to an
 #                  explicit --workspace.
 #
-# Personalize with one command (no manual edits):
+# Personalize with one command (no manual edits) — the copy shadows this
+# built-in under its own name, so the bare `--profile hermes` selects it:
 #
-#   hypershell profile init my-hermes --from hermes
+#   hypershell profile init hermes
 #   cd /path/to/project
-#   hypershell run --profile my-hermes -- hermes ...
+#   hypershell run --profile hermes -- hermes ...
 #
 # The copy binds ${AGENT_ROOT} to your literal agent root (when ~/.hermes
 # exists; --agent-root overrides it) and keeps ${WORKSPACE} runtime-bound,

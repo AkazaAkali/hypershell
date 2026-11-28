@@ -249,11 +249,19 @@ fn policy_check_rejects_the_removed_linux_backend_table() {
 }
 
 #[test]
-fn builtin_names_win_over_user_and_project_files_and_unknown_names_never_read_cwd() {
+fn user_profiles_shadow_builtins_and_unknown_names_never_read_cwd() {
     let fixture = Fixture::new();
-    fixture.write("config/hypershell/profiles/python-code.toml", "not TOML [");
-    fixture.write("python-code", "not TOML [");
-    assert!(fixture.validate("python-code").status.success());
+    // A user registry copy wins over the bundled profile of the same name:
+    // `profile init NAME` personalizes the template under its own name.
+    fixture.write(
+        "config/hypershell/profiles/python-code.toml",
+        &source("python-code-personal"),
+    );
+    let result = fixture.validate("python-code");
+    assert!(result.status.success());
+    assert_eq!(json(&result)["origin"], "user");
+    // Unknown names are still refused, and the working directory is never
+    // consulted for profile lookup.
     fixture.write("unknown", &source("impostor"));
     let result = fixture.validate("unknown");
     assert_eq!(result.status.code(), Some(126));
@@ -392,10 +400,14 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
     assert!(!text.contains("extends"), "{text}");
     assert!(fixture.validate("scaffold").status.success());
 
-    // Built-in names are reserved and existing files are never overwritten.
+    // A built-in name may be shadowed only by a copy of itself.
+    assert!(fixture
+        .run(&["profile", "init", "python-code"])
+        .status
+        .success());
     assert_eq!(
         fixture
-            .run(&["profile", "init", "python-code"])
+            .run(&["profile", "init", "python-code", "--from", "hermes"])
             .status
             .code(),
         Some(126)
@@ -450,6 +462,36 @@ fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
     assert_eq!(refused.status.code(), Some(126));
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("absolute"), "{stderr}");
+}
+
+#[test]
+fn profile_init_hermes_shadows_the_builtin_and_runs_under_its_own_name() {
+    let fixture = Fixture::new();
+    // The conventional root exists in the fixture HOME: init binds it.
+    std::fs::create_dir_all(fixture.root.join("home/.hermes")).unwrap();
+    let created = fixture.run(&["profile", "init", "hermes", "--json"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(report["profile"], "hermes");
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        fixture.root.join("home/.hermes").to_str().unwrap()
+    );
+    // The bare name now selects the personalized user copy, not the
+    // built-in template: the generated file carries the literal agent root.
+    let shown = json(&fixture.validate("hermes"));
+    assert_eq!(shown["origin"], "user");
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(
+        text.contains(fixture.root.join("home/.hermes").to_str().unwrap()),
+        "{text}"
+    );
 }
 
 #[test]

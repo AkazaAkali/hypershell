@@ -39,9 +39,11 @@ x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEM
 运行 AI Agent：内置了 Hermes agent CLI 的验证启动模板。一条命令生成个性化 profile——模板的 `agent_root = "~/.hermes"` 惯例绑定 agent 的服务与配置树——启动目录则保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行：
 
 ```bash
-hypershell profile init my-hermes --from hermes
-cd /path/to/project && hypershell run --profile my-hermes -- hermes ...
+hypershell profile init hermes
+cd /path/to/project && hypershell run --profile hermes -- hermes ...
 ```
+
+个性化副本以同名遮蔽内置模板；`profile list` 可见两者来源。
 
 沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
 
