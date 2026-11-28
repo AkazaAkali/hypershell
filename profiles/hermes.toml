@@ -1,10 +1,30 @@
-# Hermes application compatibility has not been verified.
+# Verified launcher template for the Hermes agent CLI.
+#
+# The trusted workspace covers the agent install tree and state together:
+#
+#   cd ~
+#   hypershell run --profile hermes -- /bin/sh \
+#     .hermes/hermes-agent/.hermes/bin/hermes <args>
+#
+# The workspace defaults to the current directory, so running from $HOME
+# binds ~/.hermes (install tree, venv, credentials, memory) as the only
+# writable area. The wrapper is a #!/bin/sh script: scripts under shared
+# directory grants cannot be launched directly (the host can swap the
+# directory entry between verification and interpreter execution), so the
+# interpreter is chosen explicitly. A shell alias keeps it one command:
+#
+#   alias hs-hermes='hypershell run --profile hermes -- /bin/sh .hermes/hermes-agent/.hermes/bin/hermes'
+#
+# HOME is inherited because the Hermes bootstrap resolves its root from it;
+# filesystem grants still exclude everything outside the workspace.
+# Interactive TUI sessions need a terminal and are out of scope for the
+# captured-output CLI; use non-interactive subcommands (serve, --version).
 
 version = 1
 
 [metadata]
 name = "hermes"
-description = "Linux isolation template for Hermes"
+description = "Linux isolation template for the Hermes agent CLI"
 labels = ["agent", "runtime", "hermes"]
 owner = "hypershell"
 
@@ -18,7 +38,7 @@ preferred_backends = []
 [identity]
 mode = "unprivileged"
 clear_environment = true
-inherit_environment = ["LANG", "LC_ALL"]
+inherit_environment = ["LANG", "LC_ALL", "HOME"]
 umask = 0o077
 working_directory = "${WORKSPACE}"
 
@@ -57,7 +77,7 @@ swap_max = "0B"
 pids_max = 128
 open_files_max = 256
 disk_max = "2GiB"
-wall_time = "5m"
+wall_time = "24h"
 stdout_max = "1MiB"
 stderr_max = "1MiB"
 
