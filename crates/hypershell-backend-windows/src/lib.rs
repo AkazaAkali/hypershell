@@ -36,7 +36,7 @@ fn capabilities() -> Capabilities {
     }
 }
 
-fn spawn(request: LaunchRequest) -> io::Result<v1::MxcProcess> {
+fn native_request(request: &LaunchRequest) -> io::Result<v1::ContainerRequest> {
     if request.argv.is_empty() || request.environment.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -50,12 +50,12 @@ fn spawn(request: LaunchRequest) -> io::Result<v1::MxcProcess> {
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid MXC command line"))?;
     let mut native = v1::ContainerRequest::new(command);
     native.containment = v1::Containment::ProcessContainer(Default::default());
-    native.working_directory = Some(request.cwd);
-    native.environment = Some(request.environment);
+    native.working_directory = Some(request.cwd.clone());
+    native.environment = Some(request.environment.clone());
     native.filesystem = Some(v1::FilesystemPolicy {
-        readonly_paths: request.read_only,
-        readwrite_paths: request.read_write,
-        denied_paths: request.deny,
+        readonly_paths: request.read_only.clone(),
+        readwrite_paths: request.read_write.clone(),
+        denied_paths: request.deny.clone(),
         ..Default::default()
     });
     native.network = Some(v1::NetworkPolicy {
@@ -69,6 +69,26 @@ fn spawn(request: LaunchRequest) -> io::Result<v1::MxcProcess> {
         }),
         ..Default::default()
     });
-    v1::spawn_with_extended_options(native, v1::SpawnExtendedOptions::default())
-        .map_err(|_| io::Error::other("MXC process creation failed"))
+    Ok(native)
+}
+
+fn probe_request(request: &LaunchRequest) -> io::Result<()> {
+    let native = native_request(request)?;
+    let report = v1::probe(Some(&native))
+        .map_err(|_| io::Error::other("MXC request capability probe failed"))?;
+    if report.error.is_some() || !report.probes.base_container_api_present {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native MXC cannot serve the request",
+        ));
+    }
+    Ok(())
+}
+
+fn spawn(request: &LaunchRequest) -> io::Result<v1::MxcProcess> {
+    v1::spawn_with_extended_options(
+        native_request(request)?,
+        v1::SpawnExtendedOptions::default(),
+    )
+    .map_err(|_| io::Error::other("MXC process creation failed"))
 }

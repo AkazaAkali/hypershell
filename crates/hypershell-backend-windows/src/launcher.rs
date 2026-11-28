@@ -64,7 +64,7 @@ pub fn run_helper() -> io::Result<()> {
     }
     let request: Request = serde_json::from_slice(&data)?;
     drop(data);
-    let mut child = spawn(request.launch)?;
+    let mut child = spawn(&request.launch)?;
     let mut stdout = child
         .take_stdout()
         .ok_or_else(|| io::Error::other("missing workload stdout"))?;

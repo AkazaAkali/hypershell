@@ -1,4 +1,4 @@
-use super::{capabilities, job::Job, launcher, LaunchRequest};
+use super::{capabilities, job::Job, launcher, probe_request, LaunchRequest};
 use hypershell_core::{
     backend::{
         Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
@@ -109,6 +109,23 @@ impl Backend for WindowsBackend {
             return Err(ExecutionError::Unsupported("MXC PSEC unavailable".into()));
         }
         let declaration = job.snapshot.declaration();
+        let restrictions = job.snapshot.job_restrictions();
+        for (field, declared) in [
+            (
+                "job.capability_drop",
+                !restrictions.capability_drop.is_empty(),
+            ),
+            (
+                "job.additional_deny",
+                !restrictions.additional_deny.is_empty(),
+            ),
+        ] {
+            if declared {
+                return Err(ExecutionError::Unsupported(format!(
+                    "{field} cannot be enforced by windows.mxc"
+                )));
+            }
+        }
         if job.pool.is_some()
             || job.python.is_some()
             || declaration.execution.process_model != "fresh"
@@ -188,11 +205,13 @@ impl Backend for WindowsBackend {
         if !scratch.as_os_str().is_empty() {
             local_path("scratch", &scratch, false)?;
         }
+        probe_request(&request).map_err(|error| ExecutionError::Unsupported(error.to_string()))?;
+        let job_object = Job::new()?;
         let report = PreparationReport {
             backend: ID,
             cleanup_scope: SCOPE,
             controls: controls(),
-            details: json!({"policy_installation": "at_launch"}),
+            details: json!({"request_capability_probe": "passed", "job_object": "created", "policy_installation": "at_launch"}),
         };
         let effective = json!({"backend": ID, "network": "offline", "filesystem": {
             "read_only": request.read_only, "read_write": request.read_write, "deny": request.deny
@@ -202,6 +221,7 @@ impl Backend for WindowsBackend {
         }
         Ok(Box::new(Prepared {
             request,
+            job: job_object,
             stdin: job.stdin.clone(),
             stdout_max: declaration.resources.stdout_max,
             stderr_max: declaration.resources.stderr_max,
@@ -215,6 +235,7 @@ impl Backend for WindowsBackend {
 #[derive(Debug)]
 struct Prepared {
     request: LaunchRequest,
+    job: Job,
     stdin: Option<Vec<u8>>,
     stdout_max: u64,
     stderr_max: u64,
@@ -292,8 +313,27 @@ impl PreparedTask for Prepared {
 
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
         let started = Instant::now();
-        let job = Job::new()?;
-        let mut child = launcher::start(&job, &self.request, &self.stdin)?;
+        let job = self.job;
+        let mut child = match launcher::start(&job, &self.request, &self.stdin) {
+            Ok(child) => child,
+            Err(error) => {
+                let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
+                let cleanup_completed = drained && remove_scratch(&self.scratch).is_ok();
+                return Ok(TaskOutcome {
+                    pid: None,
+                    reason: TerminationReason::RuntimeError {
+                        message: error.to_string(),
+                    },
+                    exit_code: 125,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    elapsed: started.elapsed(),
+                    queue_duration: Duration::ZERO,
+                    cleanup_completed,
+                    details: json!({"job_drain_confirmed": drained}),
+                });
+            }
+        };
         let exceeded = Arc::new(AtomicBool::new(false));
         let stdout = child.stdout.take().expect("launcher stdout is piped");
         let stderr = child.stderr.take().expect("launcher stderr is piped");
