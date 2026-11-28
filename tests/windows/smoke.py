@@ -49,7 +49,17 @@ $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList 
     '-NoProfile', '-NonInteractive', '-Command', '"Start-Sleep -Seconds 60"'
 ) -PassThru
 Set-Content -LiteralPath 'descendant.pid' -Value $p.Id -Encoding ASCII
-Start-Sleep -Seconds 60
+while (!(Test-Path -LiteralPath 'foreground.exit')) {
+    Start-Sleep -Milliseconds 50
+}
+"""
+
+BINARY_PAYLOAD = r"""
+$ErrorActionPreference = 'Stop'
+$stdin = [Console]::OpenStandardInput()
+$stdout = [Console]::OpenStandardOutput()
+$stdin.CopyTo($stdout)
+$stdout.Flush()
 """
 
 
@@ -88,7 +98,7 @@ def start_tree(client, workspace, selector, shell):
     raise RuntimeError("workload did not start a descendant")
 
 
-def verify_tree_cleanup(runtime, workspace, selector, shell, *, disconnect):
+def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
     from ctypes import WinDLL, WinError, get_last_error, wintypes
     from hypershell.client import Client
 
@@ -106,13 +116,17 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, *, disconnect):
         try:
             if kernel.WaitForSingleObject(process, 0) != 0x102:
                 raise RuntimeError("descendant was not alive before cleanup")
-            if disconnect:
+            if mode == "disconnect":
                 client.close()
             else:
-                client.request("job.kill", job_id=job_id)
+                if mode == "cancel":
+                    client.request("job.kill", job_id=job_id)
+                else:
+                    (workspace / "foreground.exit").touch()
                 result = wait_job(client, job_id)
-                if result.reason["kind"] != "killed" or not result.cleanup_completed:
-                    raise RuntimeError(f"cancel did not confirm process-tree cleanup: {result.reason}")
+                expected = "killed" if mode == "cancel" else "exited"
+                if result.reason["kind"] != expected or not result.cleanup_completed:
+                    raise RuntimeError(f"{mode} did not confirm process-tree cleanup: {result.reason}")
             if kernel.WaitForSingleObject(process, 3000) != 0:
                 raise RuntimeError("descendant survived cleanup")
         finally:
@@ -176,11 +190,15 @@ def main() -> int:
                 timed = sdk.run([*shell, "Start-Sleep -Seconds 60"], timeout=3)
                 if timed.reason["kind"] != "timeout" or not timed.cleanup_completed:
                     raise RuntimeError("SDK timeout did not confirm cleanup")
-            for disconnect in (False, True):
-                marker = workspace / "descendant.pid"
-                marker.unlink(missing_ok=True)
-                verify_tree_cleanup(runtime, workspace, selector, shell, disconnect=disconnect)
-            print("PASS: SDK IPv4/IPv6 offline, timeout, cancellation and disconnect cleanup")
+                data = bytes(range(256)) * 1024
+                echoed = sdk.run([*shell, BINARY_PAYLOAD], cwd=workspace, stdin=data)
+                if echoed.exit_code or echoed.stdout != data or not echoed.cleanup_completed:
+                    raise RuntimeError("SDK binary stdio round-trip failed")
+            for mode in ("cancel", "disconnect", "foreground exit"):
+                for marker in ("descendant.pid", "foreground.exit"):
+                    (workspace / marker).unlink(missing_ok=True)
+                verify_tree_cleanup(runtime, workspace, selector, shell, mode)
+            print("PASS: SDK IPv4/IPv6 offline, binary stdio and task cleanup")
     print("PASS: workspace write and denial of a host-readable sibling file")
     return 0
 

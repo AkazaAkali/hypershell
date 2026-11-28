@@ -17,8 +17,9 @@ py tests/windows/smoke.py --runtime $runtime --sdk
 Use a clean Python environment for the wheel installation. The CLI test
 verifies workspace writes and denial of a file the host can read. The SDK
 test runs against the installed bundle and checks IPv4 and IPv6 loopback
-denial against reachable host listeners. The timeout, cancellation and
-disconnect cases exercise task cleanup. Cancellation and disconnect also
+denial against reachable host listeners and round-trips binary data over
+stdin and stdout. The timeout, cancellation, disconnect and foreground-exit
+cases exercise task cleanup. Cancellation, disconnect and foreground exit
 hold a Windows synchronization handle to a live descendant to confirm exit.
 Exit status 2 marks an unavailable prerequisite. Release acceptance also
 requires the remaining native filesystem and network policy scenarios.
