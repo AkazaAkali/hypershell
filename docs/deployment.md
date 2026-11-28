@@ -97,7 +97,7 @@ the SDK with no package index:
 umask 0022
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index /absolute/path/to/hypershell-0.1.0-py3-none-any.whl
+python -m pip install --no-index /absolute/path/to/hypershell_runtime-0.1.0-py3-none-any.whl
 ```
 
 Replace the example filename with the actual release wheel. On macOS, use the
@@ -166,7 +166,7 @@ target distribution and architecture as for an online installation.
 
 ## Native macOS build
 
-On a native arm64 macOS host, build for `aarch64-apple-darwin` without the Linux linker setup. The macOS backend embeds a Seatbelt probe compiled on that host and checks the kernel build when the probe runs. After an OS upgrade, run `cargo clean -p hypershell-backend-macos` and rebuild.
+On a native arm64 macOS host, build for `aarch64-apple-darwin` without the Linux linker setup. The fixed Seatbelt probe uses its embedded compiled profile on the matching kernel build. On other builds, the probe helper uses the embedded profile source with the destination's Seatbelt library.
 
 ```bash
 cargo build --release -p hypershell --target aarch64-apple-darwin
@@ -178,6 +178,19 @@ PYTHONPATH=python python3 -B tests/macos/test_seatbelt.py -v
 The native acceptance suite checks the probe and isolated helper using disposable payloads. It also checks v1 declaration validation, protocol v3 registration, and CLI and SDK refusal before executing payloads whose private isolation requirements exceed Seatbelt's controls. Cross-target `cargo check` verifies Rust compilation and carries no native probe artifact. Run the acceptance suite on a native macOS host to verify Seatbelt behavior.
 
 See [macOS support gaps](macos-support-gaps.md) for the implementation and validation still pending on that platform.
+
+For release downloads, run the shared release builder on Apple Silicon from
+the release revision with native Python 3.11+ and the Rust `rust-docs`
+component installed. Use a clean output directory for each release.
+
+```bash
+python -m pip install build
+python tools/build_release.py --artifacts tar wheel --output dist/macos
+(cd dist/macos && shasum -a 256 ./*.tar.gz ./*.whl > SHA256SUMS)
+```
+
+The builder compiles the Runtime once for the standalone CLI archive and the
+PyPI-ready macOS wheel.
 
 ## Packaging and verification
 
@@ -192,12 +205,13 @@ python tools/build_release.py --artifacts deb --arch amd64 --output dist/ubuntu
 python tools/build_release.py --artifacts wheel --output dist/sdk
 ```
 
-`--artifacts` accepts one or more of `rpm`, `deb`, and `wheel`. For native
+`--artifacts` accepts one or more of `rpm`, `deb`, `tar`, and `wheel`. For native
 Linux packages `--arch` defaults to the host architecture. Build output defaults
 to `dist/`. The script builds the Linux ELF once per invocation, packages the
 selected formats, verifies the packages, and prints SHA-256 digests. Use
 `--no-isolation` for a prepared Python build environment. On native arm64 macOS,
-`--artifacts wheel` builds and verifies the bundled Seatbelt Runtime wheel.
+`--artifacts tar wheel` builds a standalone archive and verifies the bundled
+Seatbelt Runtime wheel.
 
 Install the same release of the system package and SDK. These commands use
 x86-64 packages from release `0.1.0`. Substitute the filenames printed by your build.
@@ -211,7 +225,7 @@ sudo apt install ./dist/hypershell_0.1.0-1_amd64.deb
 sudo apt install ./dist/hypershell-apparmor_0.1.0-1_all.deb
 
 # SDK virtualenv, on either Linux distribution
-python -m pip install ./dist/hypershell-0.1.0-py3-none-any.whl
+python -m pip install ./dist/hypershell_runtime-0.1.0-py3-none-any.whl
 ```
 
 The Ubuntu companion is opt-in. It attaches to `/usr/bin/hypershell` and is

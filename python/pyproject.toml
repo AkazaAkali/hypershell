@@ -4,7 +4,7 @@ build-backend = "_build_backend"
 backend-path = ["tools"]
 
 [project]
-name = "hypershell"
+name = "hypershell-runtime"
 dynamic = ["version"]
 description = "Python client for the Hypershell out-of-process runtime"
 readme = "README.md"

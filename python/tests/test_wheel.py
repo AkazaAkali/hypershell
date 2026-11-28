@@ -19,7 +19,7 @@ def test_sdk_wheel_release_gate(tmp_path, failure):
     inspector = runpy.run_path(str(root / "tools/verify_wheel.py"))["verify"]
     tag = "py3-none-linux_x86_64" if failure == "tag" else "py3-none-any"
     purelib = "false" if failure == "platlib" else "true"
-    prefix = "hypershell-0.1.0.dist-info/"
+    prefix = "hypershell_runtime-0.1.0.dist-info/"
     contents = {
         prefix + "WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: {purelib}\nTag: {tag}\n".encode(),
         prefix + "METADATA": b"Metadata-Version: 2.4\nName: hypershell\nVersion: 0.1.0\n",
@@ -38,7 +38,7 @@ def test_sdk_wheel_release_gate(tmp_path, failure):
     if failure in stale_members:
         contents[stale_members[failure]] = b"stale build artifact"
     file_tag = "foreign_platform" if failure == "filename" else "any"
-    path = tmp_path / f"hypershell-0.1.0-py3-none-{file_tag}.whl"
+    path = tmp_path / f"hypershell_runtime-0.1.0-py3-none-{file_tag}.whl"
     with zipfile.ZipFile(path, "w") as wheel:
         for name, data in contents.items():
             wheel.writestr(name, data)
@@ -62,7 +62,7 @@ def test_macos_wheel_release_gate(tmp_path, failure):
     if failure == "origin-target":
         target = "foreign-apple-darwin"
     tag = f"py3-none-{platform_tag}" if failure != "tag" else "py3-none-any"
-    prefix = "hypershell-0.1.0.dist-info/"
+    prefix = "hypershell_runtime-0.1.0.dist-info/"
     contents = {
         prefix + "WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: {tag}\n".encode(),
         prefix + "METADATA": b"Metadata-Version: 2.4\nName: hypershell\nVersion: 0.1.0\n",
@@ -91,7 +91,7 @@ def test_macos_wheel_release_gate(tmp_path, failure):
     if failure == "traversal":
         contents["../outside"] = b"invalid"
     file_tag = "foreign_platform" if failure == "filename" else platform_tag
-    path = tmp_path / f"hypershell-0.1.0-py3-none-{file_tag}.whl"
+    path = tmp_path / f"hypershell_runtime-0.1.0-py3-none-{file_tag}.whl"
     with zipfile.ZipFile(path, "w") as wheel:
         for name, data in contents.items():
             member = zipfile.ZipInfo(name)

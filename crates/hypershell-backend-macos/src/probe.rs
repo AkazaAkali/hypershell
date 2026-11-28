@@ -107,7 +107,15 @@ fn apply_compiled(profile: &[u8], kernel: &[u8]) -> io::Result<()> {
 // Fixed internal command, invoked in a fresh, clean-environment process.
 pub fn probe_helper() -> io::Result<()> {
     close_inherited_fds(2)?;
-    apply_compiled(PROFILE, KERNEL)?;
+    if !PROFILE.is_empty() && super::compiled::kernel_build()? == KERNEL {
+        apply_compiled(PROFILE, KERNEL)?;
+    } else {
+        let source = std::ffi::CStr::from_bytes_with_nul(
+            concat!(include_str!("probe.sb"), "\0").as_bytes(),
+        )
+        .map_err(io::Error::other)?;
+        super::seatbelt::apply(source)?;
+    }
     match std::fs::File::open("/etc/hosts") {
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {}
         _ => return Err(io::Error::other("Seatbelt probe did not deny hosts read")),
@@ -118,11 +126,6 @@ pub fn probe_helper() -> io::Result<()> {
 
 /// The calling Runtime image must dispatch the fixed `probe_helper` entry point.
 pub(super) fn verify() -> io::Result<()> {
-    if PROFILE.is_empty() {
-        return Err(io::Error::other(
-            "native macOS build required to compile the Seatbelt probe",
-        ));
-    }
     // Prove the host can open the same file before attributing EPERM to Seatbelt.
     let _ = std::fs::File::open("/etc/hosts")?;
     let (status, error) = run_probe(

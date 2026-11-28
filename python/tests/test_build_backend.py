@@ -279,7 +279,7 @@ def test_linux_sdk_build_ignores_stale_native_bundle_without_cargo(tmp_path):
         file = package / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(b"old build artifact")
-    manifest = package / "hypershell.egg-info/SOURCES.txt"
+    manifest = package / "hypershell_runtime.egg-info/SOURCES.txt"
     manifest.parent.mkdir()
     manifest.write_text("\n".join(stale_paths) + "\n")
     out = tmp_path / "dist"
@@ -287,10 +287,10 @@ def test_linux_sdk_build_ignores_stale_native_bundle_without_cargo(tmp_path):
     build = [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(out)]
     subprocess.run([*build, str(package)], env=env, check=True)
     version = (package / "VERSION").read_text().strip()
-    wheel = out / f"hypershell-{version}-py3-none-any.whl"
+    wheel = out / f"hypershell_runtime-{version}-py3-none-any.whl"
     with zipfile.ZipFile(wheel) as archive:
         assert all(not name.endswith(stale_paths) for name in archive.namelist())
-    with tarfile.open(out / f"hypershell-{version}.tar.gz") as archive:
+    with tarfile.open(out / f"hypershell_runtime-{version}.tar.gz") as archive:
         assert all(not name.endswith(stale_paths) for name in archive.getnames())
     # Building a wheel directly from a checkout also ignores stale build/lib.
     subprocess.run([*build, "--wheel", str(package)], env=env, check=True)

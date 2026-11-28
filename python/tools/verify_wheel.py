@@ -14,10 +14,10 @@ def verify(path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     version = runpy.run_path(str(root / "hypershell/_version.py"))["VERSION"]
     backend = runpy.run_path(str(root / "tools/_build_backend.py"))
-    sdk_name = f"hypershell-{version}-py3-none-any.whl"
+    sdk_name = f"hypershell_runtime-{version}-py3-none-any.whl"
     bundle_runtime = path.name != sdk_name and backend["bundles_native_runtime"]()
     required_tag = "py3-none-" + (backend["native_wheel_platform"]() if bundle_runtime else "any")
-    expected_name = f"hypershell-{version}-{required_tag}.whl"
+    expected_name = f"hypershell_runtime-{version}-{required_tag}.whl"
     if path.name != expected_name:
         raise RuntimeError(f"expected wheel {expected_name}, got {path.name}")
     with zipfile.ZipFile(path) as wheel:
@@ -30,7 +30,7 @@ def verify(path: Path) -> None:
         actual_modules = {name for name in names if name.startswith("hypershell/") and name.endswith(".py")}
         if actual_modules != expected_modules:
             raise RuntimeError("wheel Python modules differ from source; clean stale build output and rebuild")
-        prefix = f"hypershell-{version}.dist-info/"
+        prefix = f"hypershell_runtime-{version}.dist-info/"
         metadata = wheel.read(prefix + "WHEEL").decode()
         tags = [line.removeprefix("Tag: ") for line in metadata.splitlines() if line.startswith("Tag: ")]
         purelib = "false" if bundle_runtime else "true"

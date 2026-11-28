@@ -3,12 +3,14 @@
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 from pathlib import Path
 import runpy
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 
@@ -54,9 +56,21 @@ def build_wheel(output, no_isolation):
         wheel.replace(output / wheel.name)
 
 
+def build_macos_archive(runtime, version, notices, output):
+    report = subprocess.check_output(
+        [runtime, "check", "--probe-only", "--json"], cwd=ROOT, text=True)
+    if json.loads(report)["probe"]["details"].get("seatbelt") is not True:
+        raise RuntimeError("native Seatbelt probe failed")
+
+    name = f"hypershell-{version}-macos-arm64"
+    with tarfile.open(output / f"{name}.tar.gz", "w:gz") as archive:
+        for source in (runtime, ROOT / "LICENSE", *sorted(notices.iterdir())):
+            archive.add(source, arcname=f"{name}/{source.name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", choices=("rpm", "deb", "wheel"), nargs="+", required=True,
+    parser.add_argument("--artifacts", choices=("rpm", "deb", "tar", "wheel"), nargs="+", required=True,
                         help="packages to build. DEB includes the optional Ubuntu AppArmor package")
     parser.add_argument("--arch", choices=ARCHES, help="Linux native-package architecture (default: host)")
     parser.add_argument("--output", type=Path, default=ROOT / "dist",
@@ -66,10 +80,13 @@ def main():
     args = parser.parse_args()
     native = [kind for kind in ("rpm", "deb") if kind in args.artifacts]
     macos = sys.platform == "darwin"
+    macos_archive = "tar" in args.artifacts
     if native and sys.platform != "linux":
         parser.error("RPM and DEB builds require a Linux build host")
     if sys.platform != "linux" and not (macos and platform.machine() == "arm64"):
         parser.error("build on Linux or native arm64 macOS")
+    if macos_archive and not macos:
+        parser.error("the CLI tar archive requires native arm64 macOS")
     if args.arch and not native:
         parser.error("--arch applies to Linux native packages; the Linux SDK wheel is architecture-independent")
     arch = ARCHES.get(args.arch or platform.machine().lower())
@@ -84,17 +101,20 @@ def main():
             work = Path(directory)
             packages = work / "packages"
             packages.mkdir()
-            if native:
-                runtime = build_runtime(f"{arch}-unknown-linux-musl")
+            if native or macos_archive:
+                target = "aarch64-apple-darwin" if macos_archive else f"{arch}-unknown-linux-musl"
+                runtime = build_runtime(target)
                 notices = work / "notices"
                 stage = runpy.run_path(str(PYTHON / "tools/stage_notices.py"))["stage"]
                 stage(PYTHON, notices)
+                if macos_archive:
+                    build_macos_archive(runtime, version, notices, packages)
                 for kind in native:
                     command(sys.executable, ROOT / "packaging/build_native.py", "--format", kind,
                             "--runtime", runtime, "--notices", notices, "--output", packages,
                             "--version", version, "--arch", arch)
             if "wheel" in args.artifacts:
-                if macos:
+                if macos and not macos_archive:
                     build_runtime("aarch64-apple-darwin")
                 build_wheel(packages, args.no_isolation)
             for package in sorted(packages.iterdir()):
