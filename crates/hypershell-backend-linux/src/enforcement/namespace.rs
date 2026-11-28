@@ -1502,7 +1502,7 @@ mod tests {
         let context = CompileContext {
             workspace: root.join("workspace"),
             job_scratch: root.join("scratch"),
-            home: root.join("home"),
+            agent_root: root.join("home"),
             uid: unsafe { libc::getuid() },
         };
         let source = super::super::plan::test_policy_source(
@@ -1554,7 +1554,7 @@ mod tests {
                 &CompileContext {
                     workspace: root.join("workspace"),
                     job_scratch: root.clone(),
-                    home: root.join("home"),
+                    agent_root: root.join("home"),
                     uid: unsafe { libc::geteuid() },
                 },
                 None,

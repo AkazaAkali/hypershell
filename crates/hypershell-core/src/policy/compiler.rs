@@ -549,7 +549,7 @@ impl<'a> Bindings<'a> {
     fn binding(&self, name: &str) -> Result<&Path, PolicyError> {
         let path = match name {
             "WORKSPACE" => &self.context.workspace,
-            "AGENT_STATE" => &self.context.home,
+            "AGENT_ROOT" => &self.context.agent_root,
             "SANDBOX_TMP" => &self.scratch,
             _ => return Err(invalid(format!("unknown trusted binding {name}"))),
         };

@@ -37,7 +37,7 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
 pub struct CompileContext {
     pub workspace: PathBuf,
     pub job_scratch: PathBuf,
-    pub home: PathBuf,
+    pub agent_root: PathBuf,
     pub uid: u32,
 }
 

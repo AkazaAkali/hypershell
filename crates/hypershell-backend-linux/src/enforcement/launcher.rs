@@ -1419,7 +1419,7 @@ mod tests {
                 &CompileContext {
                     workspace: "/".into(),
                     job_scratch: writable.into(),
-                    home: "/tmp".into(),
+                    agent_root: "/tmp".into(),
                     uid: unsafe { libc::getuid() },
                 },
                 None,

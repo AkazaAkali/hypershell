@@ -767,7 +767,7 @@ pub(super) fn test_plan(executable: &str, argv: &[&str]) -> LaunchPlan {
             &CompileContext {
                 workspace: "/".into(),
                 job_scratch: "/tmp/hypershell-launch-test".into(),
-                home: "/tmp".into(),
+                agent_root: "/tmp".into(),
                 uid: 1000,
             },
             1,

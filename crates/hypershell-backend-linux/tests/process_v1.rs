@@ -85,7 +85,7 @@ impl Fixture {
         let context = CompileContext {
             workspace: self.workspace.clone(),
             job_scratch: self.root.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: unsafe { libc::geteuid() },
         };
         PolicyCompiler::new(None)
@@ -398,7 +398,7 @@ fn validates_all_path_entries_and_preserves_fixed_job_environment() {
             &CompileContext {
                 workspace: fixture.workspace.clone(),
                 job_scratch: fixture.root.clone(),
-                home: PathBuf::new(),
+                agent_root: PathBuf::new(),
                 uid: unsafe { libc::geteuid() },
             },
             None,

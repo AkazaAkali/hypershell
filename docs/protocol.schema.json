@@ -98,7 +98,7 @@
         "workspace": {
           "$ref": "#/$defs/optionalString"
         },
-        "agent_state": {
+        "agent_root": {
           "$ref": "#/$defs/optionalString"
         }
       },
@@ -106,7 +106,7 @@
         "id",
         "type"
       ],
-      "description": "Select one trusted registry profile or supply the complete v1 TOML source. Omitting both selects python-code. workspace and agent_state explicitly bind the corresponding path variables and must be absolute paths.",
+      "description": "Select one trusted registry profile or supply the complete v1 TOML source. Omitting both selects python-code. workspace and agent_root explicitly bind the corresponding path variables and must be absolute paths.",
       "not": {
         "required": [
           "profile",

@@ -204,9 +204,9 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
     let context = CompileContext {
         workspace: binding(&options.workspace, "--workspace")?,
         job_scratch: PathBuf::new(),
-        // ${AGENT_STATE} stays CLI-unsupplied: the SDK passes it through the
+        // ${AGENT_ROOT} stays CLI-unsupplied: the SDK passes it through the
         // serve protocol, and CLI compilations fail closed on the binding.
-        home: PathBuf::new(),
+        agent_root: PathBuf::new(),
         uid: unsafe { libc::geteuid() },
     };
     let mut compiler = PolicyCompiler::new(user_directory());

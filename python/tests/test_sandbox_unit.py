@@ -162,7 +162,7 @@ def test_context_owns_one_service_and_preserves_argv():
 
 
 def test_bindings_and_job_input_are_sent_separately(tmp_path):
-    with Sandbox(profile="agent-base", workspace=tmp_path, agent_state=tmp_path / "state") as sandbox:
+    with Sandbox(profile="agent-base", workspace=tmp_path, agent_root=tmp_path / "state") as sandbox:
         result = sandbox.run(
             ["/bin/true"],
             filesystem={"read_only": [], "deny": [tmp_path / "private"]},
@@ -171,7 +171,7 @@ def test_bindings_and_job_input_are_sent_separately(tmp_path):
         )
         calls = FakeClient.instances[0].calls
     assert calls[0] == ("policy.register", {
-        "profile": "agent-base", "workspace": str(tmp_path), "agent_state": str(tmp_path / "state"),
+        "profile": "agent-base", "workspace": str(tmp_path), "agent_root": str(tmp_path / "state"),
     })
     assert calls[1][1]["restrictions"] == {
         "filesystem": {"read_only": [], "deny": [str(tmp_path / "private")]},
@@ -192,7 +192,7 @@ def test_explicit_profile_file_is_sent_as_complete_source(tmp_path):
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"workspace": "relative"}, {"agent_state": ""}, {"profile": ""},
+    {"workspace": "relative"}, {"agent_root": ""}, {"profile": ""},
     {"fs_writable": []}, {"network": "none"}, {"project": "legacy"},
 ])
 def test_invalid_bindings_and_removed_constructor_fields(kwargs):
@@ -505,7 +505,7 @@ def test_nested_result_policy_hash_must_match_envelope():
 
 
 @pytest.mark.parametrize("cwd", [
-    "${WORKSPACE}", "${WORKSPACE}/project", "${AGENT_STATE}/subdir", "${SANDBOX_TMP}",
+    "${WORKSPACE}", "${WORKSPACE}/project", "${AGENT_ROOT}/subdir", "${SANDBOX_TMP}",
 ])
 def test_job_cwd_preserves_trusted_expression_for_rust_resolution(cwd):
     with Sandbox() as sandbox:

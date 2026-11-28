@@ -35,7 +35,7 @@ impl Fixture {
         let context = CompileContext {
             workspace: root.clone(),
             job_scratch: root.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: unsafe { libc::geteuid() },
         };
         let source = include_str!("../../../profiles/default.toml");

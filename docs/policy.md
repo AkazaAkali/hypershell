@@ -44,7 +44,7 @@ hostname = "agent-runner"
 
 ## 任务绑定与收紧
 
-- `${WORKSPACE}` 和 `${AGENT_STATE}` 来自可信调用方显式传入的绝对目录。
+- `${WORKSPACE}` 和 `${AGENT_ROOT}` 来自可信调用方显式传入的绝对目录。
 - `${SANDBOX_TMP}` 是每个引用它的任务独占目录。授权列表决定该目录在沙箱中可见。策略可显式使用 `TMPDIR` 等环境键。
 - Job 通过文件系统授权替换或 deny、capability drop、syscall additional deny 收紧策略。Job env 可以设置普通键，策略显式的固定值受到保护。Job cwd 在最终授权视图中校验。
 - `identity.working_directory` 和 Job cwd 支持可信路径变量。应用以用户实际身份验证可达目录和可执行对象。裸命令只从最终 `PATH` 查找。

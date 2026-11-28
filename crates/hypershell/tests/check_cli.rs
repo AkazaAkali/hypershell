@@ -184,15 +184,15 @@ fn reasons_and_empty_hash_are_observable_when_no_backend_meets_guest_kernel_boun
 fn schema_and_missing_binding_errors_precede_runtime_preparation() {
     let fixture = Fixture::new();
     // WORKSPACE now defaults to the current directory, so the missing-binding
-    // leg uses an AGENT_STATE reference without --agent-state.
+    // leg uses an AGENT_ROOT reference without --agent-state.
     let source = fs::read_to_string(&fixture.policy)
         .unwrap()
-        .replace("${WORKSPACE}", "${AGENT_STATE}");
+        .replace("${WORKSPACE}", "${AGENT_ROOT}");
     fs::write(&fixture.policy, source).unwrap();
     let result = fixture.check(fixture.policy.to_str());
     assert_eq!(result.status.code(), Some(126), "{result:?}");
     assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("AGENT_STATE"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("AGENT_ROOT"));
     fs::write(&fixture.policy, PROFILE).unwrap();
     for source in [
         PROFILE.replace("version = 1", "version = 2"),

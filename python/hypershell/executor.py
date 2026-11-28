@@ -66,12 +66,12 @@ def _payload(*, code=None, path=None, fn=None, args=None):
 class Executor:
     """Run Python inputs in independently prepared one-use workers."""
 
-    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_state=None, workers=2):
+    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_root=None, workers=2):
         if type(workers) is not int:
             raise TypeError("workers must be an integer")
         if not 1 <= workers <= 32:
             raise ValueError("workers must be between 1 and 32")
-        self._sandbox = Sandbox(profile=profile, workspace=workspace, agent_state=agent_state)
+        self._sandbox = Sandbox(profile=profile, workspace=workspace, agent_root=agent_root)
         self.profile = profile
         self.workers = workers
         self._threads = None
@@ -81,10 +81,10 @@ class Executor:
         self._closing = threading.local()
 
     @classmethod
-    def from_file(cls, path, *, workspace=None, agent_state=None, workers=2):
+    def from_file(cls, path, *, workspace=None, agent_root=None, workers=2):
         """Select one complete v1 TOML policy file."""
         executor = cls(workers=workers)
-        executor._sandbox = Sandbox.from_file(path, workspace=workspace, agent_state=agent_state)
+        executor._sandbox = Sandbox.from_file(path, workspace=workspace, agent_root=agent_root)
         executor.profile = os.fspath(path)
         return executor
 

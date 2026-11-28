@@ -42,7 +42,7 @@ impl Fixture {
         CompileContext {
             workspace: fs::canonicalize(self.0.join("work")).unwrap(),
             job_scratch: self.0.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: 0,
         }
     }
@@ -116,11 +116,11 @@ fn linux_device_paths_are_compiled_separately_from_file_grants() {
 fn linux_device_tree_is_reserved_after_binding_and_alias_resolution() {
     let fixture = Fixture::new();
     let mut context = fixture.context();
-    context.home = PathBuf::from("/dev");
+    context.agent_root = PathBuf::from("/dev");
     std::os::unix::fs::symlink("/dev", context.workspace.join("alias")).unwrap();
     let compiler = PolicyCompiler::new(None);
 
-    for path in ["${AGENT_STATE}/null", "${WORKSPACE}/alias/null"] {
+    for path in ["${AGENT_ROOT}/null", "${WORKSPACE}/alias/null"] {
         let source = Fixture::optional_readonly(&[path]);
         let declaration = PolicyDeclaration::parse(&source).unwrap();
         let error = compiler
@@ -174,7 +174,7 @@ fn unused_default_cwd_requires_no_binding_and_task_expression_is_expanded() {
     let fixture = Fixture::new();
     let source = Fixture::source().replace(
         "working_directory = \"${WORKSPACE}\"",
-        "working_directory = \"${AGENT_STATE}\"",
+        "working_directory = \"${AGENT_ROOT}\"",
     );
     let declaration = PolicyDeclaration::parse(&source).unwrap();
     let context = fixture.context();
@@ -234,23 +234,23 @@ fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
 fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
     let fixture = Fixture::new();
     let mut context = fixture.context();
-    context.home = fixture.0.join("outside");
-    let present = context.home.join("present");
+    context.agent_root = fixture.0.join("outside");
+    let present = context.agent_root.join("present");
     let child = present.join("file");
-    let missing = context.home.join("missing");
-    let denied = context.home.join("denied");
+    let missing = context.agent_root.join("missing");
+    let denied = context.agent_root.join("denied");
     fs::create_dir(&present).unwrap();
     fs::write(&child, b"data").unwrap();
     fs::create_dir(&denied).unwrap();
 
     let source = Fixture::optional_readonly(&[
-        "${AGENT_STATE}/present",
-        "${AGENT_STATE}/missing",
-        "${AGENT_STATE}/denied",
+        "${AGENT_ROOT}/present",
+        "${AGENT_ROOT}/missing",
+        "${AGENT_ROOT}/denied",
     ])
     .replace("\ndeny = []", &format!("\ndeny = [{denied:?}]"));
     let declaration = PolicyDeclaration::parse(&source).unwrap();
-    assert!(declaration.active_bindings().contains(&"AGENT_STATE"));
+    assert!(declaration.active_bindings().contains(&"AGENT_ROOT"));
     let compiler = PolicyCompiler::new(None);
     let snapshot = compiler
         .prepare(
@@ -288,7 +288,13 @@ fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
     assert_eq!(snapshot.fs().active_readonly_if_exists(), [child]);
     assert_eq!(snapshot.fs().missing_readonly_if_exists(), [missing]);
     assert!(matches!(
-        compiler.prepare("test", &declaration, &context, 0, &job(&[&context.home])),
+        compiler.prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &job(&[&context.agent_root])
+        ),
         Err(PolicyError::Invalid(_))
     ));
 }
