@@ -501,9 +501,9 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
                     \x20          existing output, and never enables observed permissions.\n\n\
              run/check emit JSONL audit events to stderr, or append to --audit-log PATH.\n\n\
              exit codes: 0 success (check Ready/Degraded; probe completes even when\n\
-                    \x20          capabilities are unavailable)\n\
-                    \x20          2 invalid arguments    124 timeout    125 infrastructure failure\n\
-                    \x20          126 profile or policy rejection    127 missing executable\n\
+                    \x20           capabilities are unavailable)\n\
+                    \x20           2 invalid arguments    124 timeout    125 infrastructure failure\n\
+                    \x20           126 profile or policy rejection    127 missing executable\n\
              run otherwise preserves the payload's exit code. For a custom sandbox\n\
              write a complete policy document, pass its path with --profile, and\n\
              validate it with `policy check`.\n\n\
