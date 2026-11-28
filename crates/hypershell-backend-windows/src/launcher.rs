@@ -3,9 +3,11 @@ use mxc_sdk::v1::WaitResult;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
+    os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     thread,
 };
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const REQUEST_MAX: u64 = 8 * 1024 * 1024;
 
@@ -36,6 +38,7 @@ pub(crate) fn start(
     }
     let mut helper = Command::new(std::env::current_exe()?)
         .arg("--__hypershell-mxc")
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

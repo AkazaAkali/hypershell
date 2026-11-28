@@ -1,15 +1,24 @@
 //! Windows foreground execution through the shared runtime.
 
 use crate::{audit::Audit, platform, profile};
-use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec};
+use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
     path::Path,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
+use windows_sys::Win32::{
+    Foundation::ERROR_INVALID_HANDLE,
+    System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct InterruptibleWriter(Box<dyn Write>);
 
@@ -35,17 +44,49 @@ impl Write for InterruptibleWriter {
     }
 }
 
-pub(crate) struct SignalHandlers;
+unsafe extern "system" fn console_interrupt(event: u32) -> i32 {
+    if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        INTERRUPTED.store(true, Ordering::Release);
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) struct SignalHandlers(bool);
 impl SignalHandlers {
     pub(crate) fn install() -> io::Result<Self> {
-        Ok(Self)
+        INTERRUPTED.store(false, Ordering::Release);
+        // SAFETY: the static callback only touches an atomic.
+        if unsafe { SetConsoleCtrlHandler(Some(console_interrupt), 1) } != 0 {
+            return Ok(Self(true));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) {
+            return Ok(Self(false));
+        }
+        Err(error)
     }
     pub(crate) fn restore(&mut self) -> io::Result<()> {
+        // SAFETY: remove the same callback installed above.
+        if self.0 && unsafe { SetConsoleCtrlHandler(Some(console_interrupt), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.0 = false;
         Ok(())
     }
 }
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
 pub(crate) fn interrupted_signal() -> i32 {
-    0
+    if INTERRUPTED.load(Ordering::Acquire) {
+        2
+    } else {
+        0
+    }
 }
 
 pub fn run(
@@ -74,6 +115,7 @@ pub fn run(
         }
         job.stdin = Some(bytes);
     }
+    let mut signals = SignalHandlers::install()?;
     let mut audit = Audit::new(audit_log)?;
     let (runtime, _, probe) = platform::runtime()?;
     let result = (|| {
@@ -99,8 +141,19 @@ pub fn run(
             prepared.discard().map_err(io::Error::other)?;
             return Err(error);
         }
+        if interrupted_signal() != 0 {
+            prepared.discard().map_err(io::Error::other)?;
+            return Ok(ExitCode::from(130));
+        }
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
+        let mut cancellation_requested = false;
         let result = loop {
+            if !cancellation_requested && interrupted_signal() != 0 {
+                runtime
+                    .terminate(handle.id(), TerminationReason::Killed)
+                    .map_err(io::Error::other)?;
+                cancellation_requested = true;
+            }
             match runtime.wait(&handle, Duration::from_millis(50)) {
                 Err(ExecutionError::WaitTimeout) => continue,
                 outcome => break outcome.map_err(io::Error::other)?,
@@ -109,8 +162,14 @@ pub fn run(
         audit.exited(&job.snapshot, &result)?;
         io::stdout().write_all(&result.stdout)?;
         io::stderr().write_all(&result.stderr)?;
-        Ok(ExitCode::from(result.exit_code as u8))
+        let code = if cancellation_requested {
+            130
+        } else {
+            result.exit_code as u8
+        };
+        Ok(ExitCode::from(code))
     })();
     runtime.shutdown().map_err(io::Error::other)?;
+    signals.restore()?;
     result
 }
