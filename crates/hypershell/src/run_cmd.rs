@@ -910,6 +910,14 @@ impl TtyGuard {
             }
             let mut cbreak = saved;
             cbreak.c_lflag &= !(libc::ICANON | libc::ECHO);
+            // Raw-key passthrough the payload expects: CR stays CR (ICRNL
+            // would turn Enter into LF, which raw-mode TUIs do not bind as
+            // submit), output stays byte-exact (OPOST/ONLCR would double
+            // the CR of every mirrored TUI newline), and ^S/^Q reach the
+            // payload instead of pausing the caller's tty. ISIG stays on:
+            // Ctrl-C keeps its launcher cancellation semantics.
+            cbreak.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR | libc::IXON);
+            cbreak.c_oflag &= !libc::OPOST;
             cbreak.c_cc[libc::VMIN as usize] = 1;
             cbreak.c_cc[libc::VTIME as usize] = 0;
             if libc::tcsetattr(fd, libc::TCSANOW, &cbreak) != 0 {
