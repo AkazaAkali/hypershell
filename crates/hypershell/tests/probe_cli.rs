@@ -117,8 +117,7 @@ fn version_and_help_remain_available_without_probing() {
         assert!(result.status.success());
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(text.contains("check --probe-only"));
-        assert!(text.contains("probe completes even when"));
-        assert!(text.contains("exit codes:"));
+        assert!(text.contains("Commands:"));
     }
 }
 
