@@ -171,11 +171,25 @@ def main() -> int:
             sys.stderr.buffer.write(sandbox.stderr)
             parser.exit(1, "FAIL: MXC launch or filesystem enforcement\n")
         if args.sdk:
-            from hypershell import Sandbox
+            from hypershell import Executor, Sandbox
 
             policy = (Sandbox.from_file(selector, workspace=workspace) if Path(selector).is_file()
                       else Sandbox(profile=selector, workspace=workspace))
             with policy as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
+                for name in (".git", ".agents", ".codex"):
+                    directory = workspace / name
+                    directory.mkdir()
+                    marker = directory / "protected.txt"
+                    marker.write_text("host-only write", encoding="ascii")
+                    checked = sdk.run([*shell, (
+                        "$ErrorActionPreference='Stop'; "
+                        f"Get-Content -LiteralPath '{name}/protected.txt'; "
+                        f"try {{ Set-Content -LiteralPath '{name}/protected.txt' -Value 'changed'; exit 19 }} "
+                        "catch [System.UnauthorizedAccessException] { exit 0 }"
+                    )])
+                    if (checked.exit_code or checked.stdout.strip() != b"host-only write"
+                            or marker.read_text(encoding="ascii") != "host-only write"):
+                        raise RuntimeError(f"{name} was not readable and write-protected")
                 ipv4.bind(("127.0.0.1", 0))
                 ipv6.bind(("::1", 0))
                 ipv4.listen()
@@ -194,6 +208,21 @@ def main() -> int:
                 echoed = sdk.run([*shell, BINARY_PAYLOAD], cwd=workspace, stdin=data)
                 if echoed.exit_code or echoed.stdout != data or not echoed.cleanup_completed:
                     raise RuntimeError("SDK binary stdio round-trip failed")
+            script = workspace / "executor fixture.py"
+            script.write_text("print('executor path')", encoding="utf-8")
+            (workspace / "executor_fixture.py").write_text(
+                "def double(value):\n    return value * 2\n", encoding="utf-8",
+            )
+            worker = (Executor.from_file(selector, workspace=workspace) if Path(selector).is_file()
+                      else Executor(profile=selector, workspace=workspace))
+            with worker as executor:
+                for run, expected in [
+                    (executor.run(code="print('executor code')"), b"executor code"),
+                    (executor.run(path=script), b"executor path"),
+                    (executor.call("executor_fixture:double", {"value": 7}), b"14"),
+                ]:
+                    if run.exit_code or run.stdout.strip() != expected or not run.cleanup_completed:
+                        raise RuntimeError(f"Executor failed: {run.reason}; {run.stderr!r}")
             for mode in ("cancel", "disconnect", "foreground exit"):
                 for marker in ("descendant.pid", "foreground.exit"):
                     (workspace / marker).unlink(missing_ok=True)

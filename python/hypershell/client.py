@@ -164,7 +164,9 @@ class Client:
         process = None
         try:
             with verified_runtime(path, VERSION, check_version=False, require_root=use_system_runtime) as runtime_fd:
-                launch = {} if sys.platform == "win32" else {
+                launch = {
+                    "env": {**os.environ, "HYPERSHELL_WINDOWS_PYTHON": sys._base_executable},
+                } if sys.platform == "win32" else {
                     "executable": str(path) if sys.platform == "darwin" else f"/proc/self/fd/{runtime_fd}",
                     "pass_fds": (runtime_fd,),
                 }

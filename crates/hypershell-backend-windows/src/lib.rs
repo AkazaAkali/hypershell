@@ -7,6 +7,7 @@ use std::io;
 mod backend;
 mod job;
 mod launcher;
+mod python;
 pub use backend::WindowsBackend;
 pub use launcher::run_helper;
 

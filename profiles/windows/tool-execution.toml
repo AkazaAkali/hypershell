@@ -25,7 +25,11 @@ TMP = "${SANDBOX_TMP}"
 
 [filesystem]
 read_only = []
-read_only_if_exists = []
+read_only_if_exists = [
+    "${WORKSPACE}/.git",
+    "${WORKSPACE}/.agents",
+    "${WORKSPACE}/.codex",
+]
 read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 

@@ -40,7 +40,11 @@ fn text(value: &OsStr) -> Result<String, ExecutionError> {
         .ok_or_else(|| ExecutionError::Rejected("MXC requires Unicode task inputs".into()))
 }
 
-fn local_path(field: &str, path: &Path, allow_root: bool) -> Result<String, ExecutionError> {
+pub(crate) fn local_path(
+    field: &str,
+    path: &Path,
+    allow_root: bool,
+) -> Result<String, ExecutionError> {
     let rejected =
         || ExecutionError::Unsupported(format!("{field} requires a local Windows drive path"));
     let mut parts = path.components();
@@ -127,7 +131,6 @@ impl Backend for WindowsBackend {
             }
         }
         if job.pool.is_some()
-            || job.python.is_some()
             || declaration.execution.process_model != "fresh"
             || declaration.execution.exec_paths.is_some()
             || declaration.execution.allow_child_processes.is_some()
@@ -183,7 +186,7 @@ impl Backend for WindowsBackend {
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
-        let request = LaunchRequest {
+        let mut request = LaunchRequest {
             argv: job
                 .argv
                 .iter()
@@ -200,6 +203,21 @@ impl Backend for WindowsBackend {
                 .chain(fs.missing_denies())
                 .map(|path| local_path("filesystem.deny", path, false))
                 .collect::<Result<_, _>>()?,
+        };
+        let stdin = match &job.python {
+            Some(python) => {
+                let (argv, runtime_root, input) = crate::python::prepare(
+                    python,
+                    job.snapshot.workspace_root(),
+                    job.stdin.as_deref(),
+                )?;
+                request.argv = argv;
+                request.read_only.push(runtime_root);
+                request.read_only.sort_unstable();
+                request.read_only.dedup();
+                Some(input)
+            }
+            None => job.stdin.clone(),
         };
         let scratch = job.snapshot.job_scratch_root().to_owned();
         if !scratch.as_os_str().is_empty() {
@@ -222,7 +240,7 @@ impl Backend for WindowsBackend {
         Ok(Box::new(Prepared {
             request,
             job: job_object,
-            stdin: job.stdin.clone(),
+            stdin,
             stdout_max: declaration.resources.stdout_max,
             stderr_max: declaration.resources.stderr_max,
             scratch,

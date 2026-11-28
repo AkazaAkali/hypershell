@@ -1,6 +1,5 @@
 use crate::{job::Job, spawn, LaunchRequest};
 use mxc_sdk::v1::WaitResult;
-use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     os::windows::process::CommandExt,
@@ -11,25 +10,12 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const REQUEST_MAX: u64 = 8 * 1024 * 1024;
 
-#[derive(Serialize)]
-struct RequestRef<'a> {
-    launch: &'a LaunchRequest,
-    stdin: &'a Option<Vec<u8>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    launch: LaunchRequest,
-    stdin: Option<Vec<u8>>,
-}
-
 pub(crate) fn start(
     job: &Job,
     launch: &LaunchRequest,
     stdin: &Option<Vec<u8>>,
 ) -> io::Result<Child> {
-    let payload = serde_json::to_vec(&RequestRef { launch, stdin })?;
+    let payload = serde_json::to_vec(launch)?;
     if payload.len() as u64 >= REQUEST_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -48,26 +34,46 @@ pub(crate) fn start(
         let _ = helper.wait();
         return Err(error);
     }
-    // The helper waits for the entire request and EOF before creating a process.
+    // The helper waits for the framed request, task input and EOF before launch.
     let mut input = helper.stdin.take().expect("launcher stdin is piped");
+    let stdin = stdin.clone();
     thread::spawn(move || {
-        let _ = input.write_all(&payload);
+        let result = input
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .and_then(|()| input.write_all(&payload));
+        if result.is_ok() {
+            if let Some(stdin) = stdin {
+                let _ = input.write_all(&stdin);
+            }
+        }
     });
     Ok(helper)
 }
 
 pub fn run_helper() -> io::Result<()> {
-    let mut data = Vec::new();
-    io::stdin().take(REQUEST_MAX + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > REQUEST_MAX {
+    let mut input = io::stdin().lock();
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length);
+    if u64::from(length) >= REQUEST_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MXC launch request is too large",
         ));
     }
-    let request: Request = serde_json::from_slice(&data)?;
-    drop(data);
-    let mut child = spawn(&request.launch)?;
+    let mut data = vec![0; length as usize];
+    input.read_exact(&mut data)?;
+    let request: LaunchRequest = serde_json::from_slice(&data)?;
+    let mut payload = Vec::new();
+    const INPUT_MAX: u64 = 10 * 1024 * 1024;
+    input.take(INPUT_MAX + 1).read_to_end(&mut payload)?;
+    if payload.len() as u64 > INPUT_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MXC stdin is too large",
+        ));
+    }
+    let mut child = spawn(&request)?;
     let mut stdout = child
         .take_stdout()
         .ok_or_else(|| io::Error::other("missing workload stdout"))?;
@@ -81,7 +87,7 @@ pub fn run_helper() -> io::Result<()> {
     }
     let stdout = thread::spawn(move || io::copy(&mut stdout, &mut io::stdout()));
     let stderr = thread::spawn(move || io::copy(&mut stderr, &mut io::stderr()));
-    if let (Some(mut pipe), Some(payload)) = (child.take_stdin(), request.stdin) {
+    if let Some(mut pipe) = child.take_stdin() {
         thread::spawn(move || {
             let _ = pipe.write_all(&payload);
         });
