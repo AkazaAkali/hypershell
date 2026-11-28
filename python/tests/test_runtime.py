@@ -309,6 +309,35 @@ Executor().close()
     assert process.returncode == 0, process.stderr.decode(errors="replace")
 
 
+def test_macos_missing_bundle_guides_wheel_reinstall_at_import(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "hypershell"
+    shutil.copytree(source, tmp_path / "hypershell", ignore=shutil.ignore_patterns("bin", "__pycache__"))
+    command = '''
+import platform, subprocess, sys, traceback
+
+sys.path.insert(0, sys.argv[1])
+sys.platform = "darwin"
+platform.machine = lambda: "arm64"
+try:
+    import hypershell
+except Exception as error:
+    assert isinstance(error, sys.modules["hypershell.errors"].RuntimeUnavailable)
+    assert error.code == "runtime_missing"
+    traceback.print_exc()
+else:
+    raise AssertionError("import unexpectedly succeeded without the bundled runtime")
+'''
+    process = subprocess.run([sys.executable, "-I", "-c", command, str(tmp_path)],
+                             capture_output=True, text=True, timeout=5)
+    assert process.returncode == 0, process.stderr
+    wheel = f"hypershell_runtime-{VERSION}-py3-none-macosx_26_0_arm64.whl"
+    assert "https://gitcode.com/openeuler/hypershell/releases" in process.stderr
+    assert wheel in process.stderr
+    assert f"python -m pip install --force-reinstall ./{wheel}" in process.stderr
+    assert "stage_runtime.py" not in process.stderr
+    assert ".tar.gz" not in process.stderr
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS still checks the bundle at import")
 @pytest.mark.parametrize("failure", ["missing", "permissions", "dynamic", "version", "symlink"])
 def test_macos_import_checks_bundle_and_never_uses_path(tmp_path, failure):

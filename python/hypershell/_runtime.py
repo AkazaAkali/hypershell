@@ -113,11 +113,7 @@ def _open_runtime(path: Path, *, require_root: bool = False) -> int:
     try:
         os.stat(path, follow_symlinks=False)
     except FileNotFoundError as exc:
-        raise RuntimeValidationError(
-            f"native runtime {path} is missing: build the native release "
-            "(`cargo build --release --target <native-target>`) and stage it with "
-            "`python3 python/tools/stage_runtime.py --build` from the repository, "
-            "or install the platform wheel") from exc
+        raise RuntimeMissingError(f"native runtime {path} is missing") from exc
     ancestor = Path("/")
     directory = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:

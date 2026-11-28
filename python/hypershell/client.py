@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from .errors import CleanupError, HypershellError, ProtocolError, RuntimeUnavailable
+from ._platform import native_identity
 from ._runtime import (
     RuntimeMissingError, RuntimePermissionError, RuntimeValidationError,
     expected_runtime_version, verified_runtime,
@@ -28,6 +29,7 @@ MAX_WAIT_MS = 1000
 STDERR_TAIL_BYTES = 65_536
 MAX_REQUEST_ID = (1 << 64) - 1
 EXPECTED_RUNTIME_VERSION = expected_runtime_version(VERSION)
+_RELEASES_URL = "https://gitcode.com/openeuler/hypershell/releases"
 _RESPONSE_TYPES = {
     "hello": {"hello_ok"},
     "policy.register": {"policy_ok"},
@@ -65,14 +67,24 @@ def _linux_install_hint() -> str:
     if distribution & {"ubuntu", "debian"}:
         arch = "arm64" if linux_arch in {"aarch64", "arm64"} else "amd64"
         artifact = f"hypershell_{package_version}-1_{arch}.deb"
-        return ("Install with `sudo apt install hypershell` from a configured repository, "
-                f"or `sudo apt install ./{artifact}` from the release files.")
-    if distribution & {"openeuler", "rhel", "fedora", "centos"}:
+        package_manager = "apt"
+    elif distribution & {"openeuler", "rhel", "fedora", "centos"}:
         arch = "aarch64" if linux_arch in {"aarch64", "arm64"} else "x86_64"
         artifact = f"hypershell-{package_version}-1.{arch}.rpm"
-        return ("Install with `sudo dnf install hypershell` from a configured repository, "
-                f"or `sudo dnf install ./{artifact}` from the release files.")
-    return "Install the matching Hypershell system package for this distribution."
+        package_manager = "dnf"
+    else:
+        return (f"For RPM- and DEB-based distributions, download the matching package from the Hypershell "
+                f"releases at {_RELEASES_URL} once it is published, then install it with your package manager.")
+    return (f"Download `{artifact}` from the Hypershell releases at {_RELEASES_URL} once it is published, "
+            f"then install it with `sudo {package_manager} install ./{artifact}` from the download directory.")
+
+
+def macos_install_hint() -> str:
+    _, wheel_platform = native_identity()
+    wheel = f"hypershell_runtime-{VERSION}-py3-none-{wheel_platform}.whl"
+    return (f"Download `{wheel}` from the Hypershell releases at {_RELEASES_URL} once it is published, "
+            f"then run `python -m pip install --force-reinstall ./{wheel}` in your SDK environment "
+            "from the download directory.")
 
 
 def _reject_constant(value: str) -> None:
@@ -177,7 +189,10 @@ class Client:
                                           or isinstance(exc.__cause__, PermissionError))
                     code = "runtime_permission" if permission_failure else "runtime_invalid"
                     raise RuntimeUnavailable(f"cannot start verified runtime {path}: {exc}", code=code) from exc
-                raise RuntimeUnavailable(f"cannot start verified runtime {path}: {exc}") from exc
+                message = f"cannot start verified runtime {path}: {exc}"
+                if binary is None and sys.platform == "darwin" and isinstance(exc, RuntimeMissingError):
+                    message += f". {macos_install_hint()}"
+                raise RuntimeUnavailable(message) from exc
             raise
         self._process = process
         assert self._process.stdin is not None

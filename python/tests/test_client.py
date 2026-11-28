@@ -102,23 +102,47 @@ class ClientTests(unittest.TestCase):
     def test_missing_system_runtime_reports_install_hint_and_never_searches_path(self) -> None:
         executable = self.runtime("receive()")
         executable.rename(executable.with_name("hypershell"))
-        for release, command in (
-            ({"ID": "ubuntu", "ID_LIKE": "debian"}, "sudo apt install hypershell"),
-            ({"ID": "openeuler"}, "sudo dnf install hypershell"),
-            ({"ID": "example", "ID_LIKE": "rhel fedora"}, "sudo dnf install hypershell"),
-            ({}, "Install the matching Hypershell system package for this distribution"),
+        system_path = Path(self.temp.name) / "system" / "hypershell"
+        system_path.parent.mkdir()
+        self.assertEqual(runtime_path(), Path("/usr/bin/hypershell"))
+        releases_url = "https://gitcode.com/openeuler/hypershell/releases"
+        package_version = EXPECTED_RUNTIME_VERSION.replace("-", "~")
+        deb = f"hypershell_{package_version}-1_arm64.deb"
+        rpm = f"hypershell-{package_version}-1.aarch64.rpm"
+        for release, package, command in (
+            ({"ID": "ubuntu", "ID_LIKE": "debian"}, deb, f"sudo apt install ./{deb}"),
+            ({"ID": "openeuler"}, rpm, f"sudo dnf install ./{rpm}"),
+            ({"ID": "example", "ID_LIKE": "rhel fedora"}, rpm, f"sudo dnf install ./{rpm}"),
+            ({}, None, None),
         ):
             with self.subTest(release=release), \
-                    patch("hypershell.client.verified_runtime", side_effect=RuntimeMissingError("missing")) as verify, \
+                    patch("hypershell.client.runtime_path", return_value=system_path), \
+                    patch("hypershell.client.verified_runtime", wraps=verified_runtime) as verify, \
                     patch("hypershell.client.platform.freedesktop_os_release", return_value=release), \
+                    patch("hypershell.client.platform.machine", return_value="aarch64"), \
                     patch.dict(os.environ, {"PATH": str(executable.parent)}):
                 with self.assertRaises(RuntimeUnavailable) as error:
                     Client()
                 verify.assert_called_once()
-                self.assertEqual(verify.call_args.args[0], Path("/usr/bin/hypershell"))
+                self.assertEqual(verify.call_args.args[0], system_path)
                 self.assertEqual(verify.call_args.kwargs, {"check_version": False, "require_root": True})
-                self.assertIn("/usr/bin/hypershell", str(error.exception))
-                self.assertIn(command, str(error.exception))
+                message = str(error.exception)
+                self.assertIn(str(system_path), message)
+                self.assertIn(f"from the Hypershell releases at {releases_url}", message)
+                self.assertIn("once it is published", message)
+                if command is not None:
+                    self.assertIn(f"Download `{package}`", message)
+                    self.assertIn(f"then install it with `{command}`", message)
+                else:
+                    self.assertIn("For RPM- and DEB-based distributions", message)
+                    self.assertIn("install it with your package manager", message)
+                self.assertNotIn("sudo apt install hypershell", message)
+                self.assertNotIn("sudo dnf install hypershell", message)
+                cause = error.exception.__cause__
+                self.assertIsInstance(cause, RuntimeMissingError)
+                for detail in (message, str(cause)):
+                    self.assertNotIn("stage_runtime.py", detail)
+                    self.assertNotIn("platform wheel", detail)
                 self.assertEqual(error.exception.code, "runtime_missing")
                 self.assertEqual(error.exception.exit_code, 125)
 
