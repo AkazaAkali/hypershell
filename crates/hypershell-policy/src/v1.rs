@@ -950,7 +950,7 @@ pub fn valid_path_expression(value: &str) -> bool {
             .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
-fn valid_backend_path(value: &str, backend: &str) -> bool {
+pub fn valid_backend_path(value: &str, backend: &str) -> bool {
     if backend != "windows.mxc" {
         return valid_path_expression(value);
     }

@@ -211,6 +211,20 @@ impl Backend for WindowsBackend {
                     job.snapshot.workspace_root(),
                     job.stdin.as_deref(),
                 )?;
+                if restrictions
+                    .filesystem
+                    .as_ref()
+                    .and_then(|fs| fs.read_only.as_ref())
+                    .is_some()
+                    && !fs.readonly().iter().any(|path| {
+                        fs::canonicalize(path)
+                            .is_ok_and(|allowed| Path::new(&runtime_root).starts_with(allowed))
+                    })
+                {
+                    return Err(ExecutionError::Rejected(
+                        "job.filesystem.read_only excludes the Python runtime installation".into(),
+                    ));
+                }
                 request.argv = argv;
                 request.read_only.push(runtime_root);
                 request.read_only.sort_unstable();

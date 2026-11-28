@@ -171,7 +171,7 @@ def main() -> int:
             sys.stderr.buffer.write(sandbox.stderr)
             parser.exit(1, "FAIL: MXC launch or filesystem enforcement\n")
         if args.sdk:
-            from hypershell import Executor, Sandbox
+            from hypershell import Executor, HypershellError, Sandbox
 
             policy = (Sandbox.from_file(selector, workspace=workspace) if Path(selector).is_file()
                       else Sandbox(profile=selector, workspace=workspace))
@@ -186,7 +186,7 @@ def main() -> int:
                         f"Get-Content -LiteralPath '{name}/protected.txt'; "
                         f"try {{ Set-Content -LiteralPath '{name}/protected.txt' -Value 'changed'; exit 19 }} "
                         "catch [System.UnauthorizedAccessException] { exit 0 }"
-                    )])
+                    )], filesystem={"read_only": []})
                     if (checked.exit_code or checked.stdout.strip() != b"host-only write"
                             or marker.read_text(encoding="ascii") != "host-only write"):
                         raise RuntimeError(f"{name} was not readable and write-protected")
@@ -223,6 +223,13 @@ def main() -> int:
                 ]:
                     if run.exit_code or run.stdout.strip() != expected or not run.cleanup_completed:
                         raise RuntimeError(f"Executor failed: {run.reason}; {run.stderr!r}")
+                try:
+                    executor.run(code="pass", filesystem={"read_only": []})
+                except HypershellError as error:
+                    if "excludes the Python runtime installation" not in str(error):
+                        raise
+                else:
+                    raise RuntimeError("Executor restored an excluded Python installation grant")
             for mode in ("cancel", "disconnect", "foreground exit"):
                 for marker in ("descendant.pid", "foreground.exit"):
                     (workspace / marker).unlink(missing_ok=True)
