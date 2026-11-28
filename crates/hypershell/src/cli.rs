@@ -734,13 +734,6 @@ const GLOBAL_HELP: &str = concat!(
     "  --version, -V    Print the version\n",
     "  --help, -h       Show this help; `hypershell COMMAND --help` for one command\n",
     "\n",
-    "run and check select the built-in python-code profile unless --profile names a\n",
-    "registered profile or a complete policy document; validate a custom document\n",
-    "with `policy check`. The trusted workspace defaults to the current directory.\n",
-    "JSONL audit events go to stderr, or to --audit-log PATH. check --probe-only\n",
-    "reports host enforcement capabilities without a profile. Each command's\n",
-    "--help documents its own exit codes.\n",
-    "\n",
     "Documentation: docs/ in the source repository (cli.md, audit.md,\n",
     "cgroup-delegate.md).\n",
 );
@@ -797,6 +790,9 @@ const RUN_HELP: &str = concat!(
     "  126    the profile was rejected or denied the workload\n",
     "  127    the payload executable is missing\n",
     "  other  codes pass through from the payload unchanged\n",
+    "\n",
+    "For a custom sandbox, write a complete policy document, pass its path with\n",
+    "--profile, and validate it with `policy check`.\n",
     "\n",
     "See also `hypershell --help` and docs/cli.md.\n",
 );
