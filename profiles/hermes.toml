@@ -30,6 +30,30 @@
 # ${WORKSPACE}. Interactive TUI sessions need a terminal and are out of
 # scope for the captured-output CLI; use non-interactive subcommands
 # (serve, --version).
+#
+# Confining the AGENT, not just the CLI (see docs/agent-delegation.md):
+# the Hermes CLI is a client; by default it attaches through the gateway
+# unix socket in the agent root to a long-lived UNSANDBOXED gateway, and
+# every tool call (write_file, terminal, ...) executes there with full
+# user privileges — the sandbox would then constrain nothing. This
+# template instead points HERMES_HOME at a private data root under
+# ${AGENT_ROOT}: finding no socket there, the CLI self-starts a gateway
+# as its own child, which lands inside the sandbox (landlock + seccomp +
+# private pid namespace). [syscalls] session_control = true lifts the
+# setsid denial the gateway needs to daemonize.
+#
+# First run bootstraps ~550 MB of Python dependencies into the private
+# home. On a slow link to PyPI, bootstrap once outside the sandbox with
+# the same HERMES_HOME (identical path, so the sandbox reuses it):
+#
+#   HERMES_HOME=<agent-root>/sandbox-home hermes -z ok
+#
+# and bridge a package mirror via pip.conf (Hermes forwards index-url to
+# uv automatically). Credentials are NOT shared: copy config.yaml,
+# auth.json and .env into the private home yourself, and strip channel
+# bot tokens (WEIXIN_TOKEN etc.) from its .env — a sandboxed gateway
+# cannot hold a token the host gateway already owns.
+
 
 version = 1
 
@@ -57,6 +81,9 @@ working_directory = "${WORKSPACE}"
 [identity.environment]
 PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
+# Private data root: breaks attachment to the unsandboxed host gateway
+# (see the header comment and docs/agent-delegation.md).
+HERMES_HOME = "${AGENT_ROOT}/sandbox-home"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
@@ -82,6 +109,9 @@ add = []
 preset = "agent-default"
 additional_deny = []
 action = "errno"
+# The self-started gateway daemonizes with setsid; the launcher already
+# gave the payload its own session, so lifting the denial is safe.
+session_control = true
 notify = []
 
 [resources]
