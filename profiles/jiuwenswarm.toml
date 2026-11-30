@@ -19,7 +19,10 @@
 #
 #   hypershell profile init jiuwenswarm
 #   cd /path/to/project
-#   hypershell run --profile jiuwenswarm -- jiuwenswarm chat "..."
+#   hypershell run --profile jiuwenswarm -- jiuwenswarm-start
+#
+# jiuwenswarm-start launches the whole service stack (web UI on its usual
+# ports); the web interface is the normal access path, the CLI is secondary.
 #
 # The wrapper is a Python console script whose shebang points into the
 # project venv; script_launch trusts that interpreter, fd-verified. HOME is
