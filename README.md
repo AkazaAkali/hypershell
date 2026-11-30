@@ -47,6 +47,13 @@ The personalized copy shadows the bundled template under its own name; `profile 
 
 **Confining the agent, not just its CLI.** Agent CLIs are often thin clients that delegate tool execution to a long-lived, unsandboxed gateway over a unix socket inside the agent root — a channel filesystem grants alone cannot close (the socket lives in an authorized directory). The bundled template closes it: `[syscalls] session_control = true` allows the CLI to self-start the gateway as its own child, which lands inside the sandbox. Stop the host gateway for the duration of the run (for a systemd user service, `systemctl --user stop hermes-gateway`, then start it again afterwards) and the whole agent — model loop and every tool call — executes inside the sandbox, reusing the system-installed agent environment with no extra bootstrap. A private-home variant without the stop window is kept as a commented option in the template header. Verified end to end: `write_file` outside the grants fails with EROFS. Details and the full evidence chain are in [agent delegation](docs/agent-delegation.md).
 
+A second bundled template covers JiuwenSwarm, an agent that executes in-process (no gateway delegation) but derives both its data root and its `~/.config` sidecar from HOME. The template redirects HOME into the state root — a fake home — so every home-derived path stays inside the one granted tree while the project workspace stays writable and the project's `.venv` resolves the CLI:
+
+```bash
+hypershell profile init jiuwenswarm
+cd /path/to/project && hypershell run --profile jiuwenswarm -- jiuwenswarm chat "..."
+```
+
 Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
 
 Install the Python SDK and run a minimal sandbox:
