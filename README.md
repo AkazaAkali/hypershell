@@ -58,6 +58,8 @@ The personalized copy shadows the bundled template under its own name; `profile 
 
 Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
 
+Build the requested release packages with `python tools/build_release.py --artifacts rpm deb wheel`. On Linux, install the matching RPM or DEB before running the SDK example. On Ubuntu 24.04, use the opt-in AppArmor package if the default policy blocks user namespaces. [Package installation and verification](docs/deployment.md#packaging-and-verification)
+
 Install the Python SDK and run a minimal sandbox:
 
 ```bash

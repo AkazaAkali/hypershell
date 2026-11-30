@@ -58,6 +58,8 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
 
+使用 `python tools/build_release.py --artifacts rpm deb wheel` 选择构建交付包。Linux 上先安装匹配版本的 RPM 或 DEB，再运行 SDK 示例。Ubuntu 24.04 默认策略阻止 user namespace 时，由管理员安装可选的 AppArmor 配套包。见[打包、安装与验收](docs/deployment.md#packaging-and-verification)。
+
 安装 Python SDK 并运行最小沙箱：
 
 ```bash
