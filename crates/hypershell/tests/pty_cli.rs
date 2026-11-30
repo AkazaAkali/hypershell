@@ -217,3 +217,65 @@ fn non_tty_sigint_is_forwarded_to_a_real_payload_handler() {
 fn non_tty_sigterm_is_forwarded_to_a_real_payload_handler() {
     captured_signal(libc::SIGTERM, "TERM");
 }
+
+#[test]
+fn stdin_flag_is_refused_on_an_interactive_terminal() {
+    // The CLI's three descriptors must all be a real tty for the interactive
+    // detection; on that path --stdin would block until EOF and its bytes
+    // would never reach the PTY payload, so the frontend refuses it up front.
+    let fixture = Fixture::new();
+    fixture.write_profile(false);
+    let mut master: i32 = 0;
+    let mut slave: i32 = 0;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    let duplicate = |fd: i32| unsafe { libc::fcntl(fd, libc::F_DUPFD, 3) };
+    let stdin_fd = duplicate(slave);
+    let stdout_fd = duplicate(slave);
+    let stderr_fd = duplicate(slave);
+    unsafe { libc::close(slave) };
+    let child = fixture
+        .command()
+        .arg("run")
+        .arg("--profile")
+        .arg(&fixture.profile)
+        .arg("--stdin")
+        .args(["--", "/bin/echo", "must-not-execute"])
+        .stdin(unsafe { <Stdio as std::os::fd::FromRawFd>::from_raw_fd(stdin_fd) })
+        .stdout(unsafe { <Stdio as std::os::fd::FromRawFd>::from_raw_fd(stdout_fd) })
+        .stderr(unsafe { <Stdio as std::os::fd::FromRawFd>::from_raw_fd(stderr_fd) })
+        .spawn()
+        .unwrap();
+    let mut child = ManagedChild(child);
+    let status = child.0.wait().unwrap();
+    // The child has exited: drain the merged terminal output.
+    unsafe { libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let count = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if count <= 0 {
+            break;
+        }
+        seen.extend_from_slice(&chunk[..count as usize]);
+    }
+    unsafe { libc::close(master) };
+    let text = String::from_utf8_lossy(&seen).to_lowercase();
+    assert_eq!(status.code(), Some(126), "terminal output: {text}");
+    assert!(
+        text.contains("--stdin") && text.contains("interactive"),
+        "expected the --stdin refusal to name both sides: {text}"
+    );
+    assert!(!text.contains("must-not-execute"));
+    fixture.no_scratch();
+}

@@ -478,6 +478,26 @@ fn run_inner(
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
+    // An interactive terminal expects a TUI-capable payload console: the
+    // backend gives the job a PTY as its controlling terminal and this
+    // frontend forwards keyboard input and mirrors output while it runs.
+    // Pipes and files keep managed capture, and a declared output limit
+    // forces capture regardless — see the launcher.
+    let interactive = unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1
+            && libc::isatty(libc::STDOUT_FILENO) == 1
+            && libc::isatty(libc::STDERR_FILENO) == 1
+    };
+    // Fail closed before touching stdin: read_bounded_stdin would block on a
+    // tty waiting for EOF, and the PTY branch ignores pre-read stdin bytes
+    // (the payload's fd 0 is the PTY slave) — a silently dropped payload.
+    if stdin && interactive {
+        writeln!(
+            error_output,
+            "hypershell: --stdin cannot be combined with an interactive terminal session"
+        )?;
+        return Ok(exit_status(126));
+    }
     let stdin = if stdin {
         Some(read_bounded_stdin()?)
     } else {
@@ -491,16 +511,6 @@ fn run_inner(
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
     job.stdin = stdin;
-    // An interactive terminal expects a TUI-capable payload console: the
-    // backend gives the job a PTY as its controlling terminal and this
-    // frontend forwards keyboard input and mirrors output while it runs.
-    // Pipes and files keep managed capture, and a declared output limit
-    // forces capture regardless — see the launcher.
-    let interactive = unsafe {
-        libc::isatty(libc::STDIN_FILENO) == 1
-            && libc::isatty(libc::STDOUT_FILENO) == 1
-            && libc::isatty(libc::STDERR_FILENO) == 1
-    };
     job.interactive_stdio = interactive;
     let result = run_job(
         &runtime,
