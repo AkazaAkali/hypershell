@@ -26,6 +26,14 @@ class RuntimeValidationError(RuntimeError):
     """The fixed runtime file is unavailable, unsafe, or incompatible."""
 
 
+class RuntimeMissingError(RuntimeValidationError):
+    """The runtime file is absent."""
+
+
+class RuntimePermissionError(RuntimeValidationError):
+    """The runtime path or file permissions prevent trusted execution."""
+
+
 def expected_runtime_version(sdk_version: str) -> str:
     match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?", sdk_version)
     if match is None:
@@ -35,14 +43,18 @@ def expected_runtime_version(sdk_version: str) -> str:
     return base if kind is None else f"{base}-{label}.{serial}"
 
 
-def _trusted_mode(info: os.stat_result, label: str, *, directory: bool = False) -> None:
+def _trusted_mode(
+    info: os.stat_result, label: str, *, directory: bool = False, require_root: bool = False,
+) -> None:
     label = _mode_label(info, label)
+    if require_root and info.st_uid != 0:
+        raise RuntimePermissionError(f"{label} must be owned by root")
     if info.st_uid not in (0, os.geteuid()):
-        raise RuntimeValidationError(f"{label} must be owned by root or the current uid {os.geteuid()}")
+        raise RuntimePermissionError(f"{label} must be owned by root or the current uid {os.geteuid()}")
     # Root-owned sticky directories such as /tmp cannot be used by another uid
     # to replace an existing child owned by this uid. Other writable ancestors
     # would allow pathname substitution and are rejected.
-    sticky_root = directory and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+    sticky_root = not require_root and directory and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
     if info.st_mode & 0o022 and not sticky_root:
         raise RuntimeValidationError(
             f"{label} must not be group/other-writable (mode & 0022 must be zero); "
@@ -85,7 +97,7 @@ def _native_elf_machine() -> int:
     return machine
 
 
-def _open_runtime(path: Path) -> int:
+def _open_runtime(path: Path, *, require_root: bool = False) -> int:
     if sys.platform == "linux":
         _native_elf_machine()
     elif not (sys.platform == "darwin" and platform.machine().lower() == "arm64"
@@ -101,32 +113,35 @@ def _open_runtime(path: Path) -> int:
     try:
         os.stat(path, follow_symlinks=False)
     except FileNotFoundError as exc:
-        raise RuntimeValidationError(
-            f"native runtime {path} is missing: build the native release "
-            "(`cargo build --release --target <native-target>`) and stage it with "
-            "`python3 python/tools/stage_runtime.py --build` from the repository, "
-            "or install the platform wheel") from exc
+        raise RuntimeMissingError(f"native runtime {path} is missing") from exc
     ancestor = Path("/")
     directory = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}", directory=True)
+        _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}",
+                      directory=True, require_root=require_root)
         for part in path.parts[1:-1]:
             ancestor /= part
             child = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                                     directory=directory)
             os.close(directory)
             directory = child
-            _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}", directory=True)
-        fd = _open_component(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
-                             directory=directory)
+            _trusted_mode(os.fstat(directory), f"runtime ancestor {ancestor}",
+                          directory=True, require_root=require_root)
+        try:
+            fd = _open_component(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
+                                 directory=directory)
+        except RuntimeValidationError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                raise RuntimeMissingError(str(exc)) from exc
+            raise
         try:
             info = os.fstat(fd)
             label = _mode_label(info, f"runtime {path}")
             if not stat.S_ISREG(info.st_mode):
                 raise RuntimeValidationError(f"{label} must be a regular file, not a symlink/device/pipe")
-            _trusted_mode(info, f"runtime {path}")
+            _trusted_mode(info, f"runtime {path}", require_root=require_root)
             if not info.st_mode & 0o111 or not os.access(path if sys.platform == "darwin" else f"/proc/self/fd/{fd}", os.X_OK):
-                raise RuntimeValidationError(f"{label} is not executable")
+                raise RuntimePermissionError(f"{label} is not executable")
             return fd
         except BaseException:
             os.close(fd)
@@ -135,16 +150,16 @@ def _open_runtime(path: Path) -> int:
         os.close(directory)
 
 
-def validate_elf(fd: int) -> None:
+def validate_elf(fd: int, *, machine: int | None = None) -> None:
     """Require a native static ELF64 executable, including no DT_NEEDED entries."""
-    native_machine = _native_elf_machine()
+    expected_machine = _native_elf_machine() if machine is None else machine
     size = os.fstat(fd).st_size
     header = os.pread(fd, 64, 0)
     if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":
         raise RuntimeValidationError("runtime must be a little-endian ELF64 executable")
     fields = struct.unpack("<16sHHIQQQIHHHHHH", header)
-    _, kind, machine, version, entry, offset, _, _, ehsize, entsize, count, _, _, _ = fields
-    if kind not in (2, 3) or machine != native_machine or version != 1 or not entry or ehsize != 64:
+    _, kind, actual_machine, version, entry, offset, _, _, ehsize, entsize, count, _, _, _ = fields
+    if kind not in (2, 3) or actual_machine != expected_machine or version != 1 or not entry or ehsize != 64:
         raise RuntimeValidationError("runtime must be an ELF executable for the native architecture")
     if entsize != 56 or not 0 < count <= 4096 or offset < 64 or offset + count * 56 > size:
         raise RuntimeValidationError("runtime has an invalid ELF program-header table")
@@ -225,12 +240,14 @@ _signature_cache: tuple[int, str, tuple[int, ...]] | None = None
 
 
 @contextmanager
-def verified_runtime(path: Path, sdk_version: str, *, check_version: bool = True) -> Iterator[int]:
+def verified_runtime(
+    path: Path, sdk_version: str, *, check_version: bool = True, require_root: bool = False,
+) -> Iterator[int]:
     """Yield a validated fd; Linux executes through /proc, macOS uses the checked path."""
     global _signature_cache
     fd = None
     try:
-        fd = _open_runtime(path)
+        fd = _open_runtime(path, require_root=require_root)
         before = _identity(os.fstat(fd))
         if sys.platform == "darwin":
             signature_key = (os.getpid(), str(path), before)

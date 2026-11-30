@@ -1,0 +1,9 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Ubuntu's unprivileged user namespace authorization for the native Runtime.
+# The Runtime rejects "learn" when this label is active.
+profile hypershell /usr/bin/hypershell flags=(unconfined) {
+  userns,
+  include if exists <local/usr.bin.hypershell>
+}

@@ -7,13 +7,15 @@ import platform
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
+import tarfile
 from types import ModuleType
+import zipfile
 
 import pytest
 
-from hypershell.client import bundled_runtime_path
-from hypershell._platform import TARGET
+from hypershell.client import bundled_runtime_path, runtime_path
 
 
 @pytest.fixture
@@ -34,6 +36,17 @@ def release_tree(tmp_path):
     return package, release, cargo, backend["stage_release"]
 
 
+@pytest.fixture
+def native_runtime():
+    configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
+    source = Path(configured) if configured else runtime_path()
+    if not source.is_file() and not configured:
+        source = bundled_runtime_path()
+    if not source.is_file():
+        pytest.skip("requires an installed runtime or HYPERSHELL_TEST_RUNTIME")
+    return source.resolve()
+
+
 @pytest.mark.parametrize("missing", ["binary", "ancestor"])
 def test_missing_release_fails_before_import_or_wheel_build(release_tree, missing):
     _, release, _, stage = release_tree
@@ -51,9 +64,9 @@ def test_missing_release_fails_before_import_or_wheel_build(release_tree, missin
     ("dangling_ancestor", "symbolic links"), ("directory", "regular file"),
     ("version", "version does not match"), ("output", "simulated bundle write failure"),
 ])
-def test_invalid_release_does_not_suggest_rebuilding(release_tree, monkeypatch, failure, reason):
+def test_invalid_release_does_not_suggest_rebuilding(release_tree, native_runtime, monkeypatch, failure, reason):
     package, release, cargo, stage = release_tree
-    shutil.copyfile(bundled_runtime_path(), release)
+    shutil.copyfile(native_runtime, release)
     release.chmod(0o755)
     if failure == "permissions":
         release.chmod(0o775)
@@ -61,7 +74,7 @@ def test_invalid_release_does_not_suggest_rebuilding(release_tree, monkeypatch, 
         release.parent.chmod(0o775)
     elif failure in ("symlink", "dangling_symlink"):
         release.unlink()
-        release.symlink_to(bundled_runtime_path() if failure == "symlink" else release.with_name("absent"))
+        release.symlink_to(native_runtime if failure == "symlink" else release.with_name("absent"))
     elif failure == "dangling_ancestor":
         release.unlink()
         release.parent.rmdir()
@@ -84,9 +97,9 @@ def test_invalid_release_does_not_suggest_rebuilding(release_tree, monkeypatch, 
     assert "build cargo" not in str(caught.value)
 
 
-def test_missing_sdist_runtime_does_not_suggest_cargo(release_tree):
+def test_missing_sdist_runtime_does_not_suggest_cargo(release_tree, native_runtime):
     _, release, cargo, stage = release_tree
-    shutil.copyfile(bundled_runtime_path(), release)
+    shutil.copyfile(native_runtime, release)
     release.chmod(0o755)
     destination = stage()
     cargo.unlink()
@@ -122,6 +135,7 @@ def test_packaging_rejects_unknown_native_host(release_tree, monkeypatch):
 
 
 def test_legacy_setup_rejects_unknown_abi_before_loading_build_commands(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "machine", lambda: "riscv64")
     source = Path(__file__).resolve().parents[1] / "setup.py"
     with pytest.raises(RuntimeError, match="native little-endian LP64"):
@@ -149,9 +163,9 @@ def test_version_drift_between_cargo_and_sdk_is_rejected(release_tree):
         stage()
 
 
-def test_release_staging_and_self_contained_sdist_integrity(release_tree):
+def test_release_staging_and_self_contained_sdist_integrity(release_tree, native_runtime):
     package, release, cargo, stage = release_tree
-    shutil.copyfile(bundled_runtime_path(), release)
+    shutil.copyfile(native_runtime, release)
     release.chmod(0o755)
     destination = stage()
     assert destination == package / "hypershell/bin/hypershell"
@@ -176,9 +190,9 @@ def test_release_staging_and_self_contained_sdist_integrity(release_tree):
     ("target", "foreign"), ("profile", "debug"),
     ("runtime_version", "0.2.0"),
 ])
-def test_sdist_rejects_foreign_origin_before_replacing_bundle(release_tree, field, value):
+def test_sdist_rejects_foreign_origin_before_replacing_bundle(release_tree, native_runtime, field, value):
     _, release, cargo, stage = release_tree
-    shutil.copyfile(bundled_runtime_path(), release)
+    shutil.copyfile(native_runtime, release)
     release.chmod(0o755)
     destination = stage()
     original = destination.read_bytes()
@@ -196,9 +210,9 @@ def test_sdist_rejects_foreign_origin_before_replacing_bundle(release_tree, fiel
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native ELF mutation requires Linux")
-def test_foreign_elf_cannot_be_staged_as_native_release(release_tree):
+def test_foreign_elf_cannot_be_staged_as_native_release(release_tree, native_runtime):
     package, release, _, stage = release_tree
-    binary = bytearray(bundled_runtime_path().read_bytes())
+    binary = bytearray(native_runtime.read_bytes())
     foreign = 183 if int.from_bytes(binary[18:20], "little") == 62 else 62
     binary[18:20] = foreign.to_bytes(2, "little")
     release.write_bytes(binary)
@@ -228,6 +242,7 @@ def legacy_commands(release_tree, monkeypatch):
 
 
 @pytest.mark.parametrize("command", ["bdist_wheel", "sdist"])
+@pytest.mark.skipif(sys.platform != "darwin", reason="legacy native bundling is macOS only")
 def test_legacy_release_commands_validate_before_building(release_tree, legacy_commands, command):
     _, release, _, _ = release_tree
     shutil.copyfile("/usr/bin/true", release)
@@ -246,3 +261,37 @@ def test_legacy_wheel_cannot_mislabel_or_reuse_unchecked_build(legacy_commands):
     wheel.plat_name = "linux_riscv64"
     with pytest.raises(RuntimeError, match="platform must match"):
         wheel.finalize_options()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux SDK does not bundle a Runtime")
+def test_linux_sdk_build_ignores_stale_native_bundle_without_cargo(tmp_path):
+    pytest.importorskip("build")
+    source = Path(__file__).resolve().parents[1]
+    package = tmp_path / "python"
+    package.mkdir()
+    for name in ("MANIFEST.in", "setup.py", "pyproject.toml", "LICENSE", "README.md", "VERSION"):
+        shutil.copyfile(source / name, package / name)
+    shutil.copytree(source / "hypershell", package / "hypershell", ignore=shutil.ignore_patterns("bin", "__pycache__"))
+    shutil.copytree(source / "tools", package / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    stale_paths = ("hypershell/bin/hypershell", "hypershell/bin/runtime-origin.json",
+                   "THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html", "licenses/MUSL-COPYRIGHT")
+    for name in (*stale_paths, "build/lib/hypershell/bin/hypershell"):
+        file = package / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"old build artifact")
+    manifest = package / "hypershell_runtime.egg-info/SOURCES.txt"
+    manifest.parent.mkdir()
+    manifest.write_text("\n".join(stale_paths) + "\n")
+    out = tmp_path / "dist"
+    env = dict(os.environ, PATH=str(tmp_path))
+    build = [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(out)]
+    subprocess.run([*build, str(package)], env=env, check=True)
+    version = (package / "VERSION").read_text().strip()
+    wheel = out / f"hypershell_runtime-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(wheel) as archive:
+        assert all(not name.endswith(stale_paths) for name in archive.namelist())
+    with tarfile.open(out / f"hypershell_runtime-{version}.tar.gz") as archive:
+        assert all(not name.endswith(stale_paths) for name in archive.getnames())
+    # Building a wheel directly from a checkout also ignores stale build/lib.
+    subprocess.run([*build, "--wheel", str(package)], env=env, check=True)
+    runpy.run_path(str(source / "tools/verify_wheel.py"))["verify"](wheel)

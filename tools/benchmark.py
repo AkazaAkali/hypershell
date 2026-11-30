@@ -543,8 +543,8 @@ def execute(args, report):
     require(sys.platform == "linux", "benchmark requires Linux")
     # Defer SDK import so unit tests and --help work without loading a Runtime.
     import hypershell
-    from hypershell.client import bundled_runtime_path
-    runtime = bundled_runtime_path()
+    from hypershell.client import runtime_path
+    runtime = runtime_path()
     installed = importlib.metadata.distribution("hypershell")
     wheel_metadata = installed.read_text("WHEEL")
     require(wheel_metadata is not None, "benchmark requires an installed wheel with WHEEL metadata")

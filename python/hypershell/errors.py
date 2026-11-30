@@ -26,8 +26,8 @@ class ProtocolError(HypershellError):
 
 
 class RuntimeUnavailable(HypershellError):
-    def __init__(self, message: str, *, details: Any = None) -> None:
-        super().__init__(message, code="runtime_missing", details=details)
+    def __init__(self, message: str, *, code: str = "runtime_missing", details: Any = None) -> None:
+        super().__init__(message, code=code, details=details)
 
 
 class CleanupError(HypershellError):

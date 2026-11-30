@@ -1,19 +1,20 @@
-"""PEP 517 backend which bundles only an explicitly built native release.
-
-Loading metadata never imports hypershell, so the import-time binary check
-cannot prevent building the package that supplies that binary. An sdist carries
-the verified release and its digest/target manifest; no compiler runs in pip.
-"""
+"""PEP 517 build hooks for the Python SDK and its native macOS wheel."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+NATIVE_NOTICES = ("THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html")
+
+
+def bundles_native_runtime():
+    return sys.platform == "darwin"
 
 
 def native_identity():
@@ -98,20 +99,17 @@ def stage_release(source=None):
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    stage_release()
-    runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
     return _build_meta().build_wheel(wheel_directory, config_settings, metadata_directory)
 
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
-    stage_release()
-    runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
+    if bundles_native_runtime():
+        stage_release()
+        _stage_notices()
     return _build_meta().build_editable(wheel_directory, config_settings, metadata_directory)
 
 
 def build_sdist(sdist_directory, config_settings=None):
-    stage_release()
-    runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
     return _build_meta().build_sdist(sdist_directory, config_settings)
 
 
@@ -121,13 +119,9 @@ def _build_meta():
 
 
 def _stage_notices():
-    """Generate license notices before metadata is built.
-
-    ``license-files`` in pyproject.toml references files produced by
-    ``stage_notices``; metadata hooks run before ``build_*``, so without this
-    setuptools warns that the patterns match nothing on a clean checkout.
-    """
-    runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
+    """Generate license notices before metadata is built for the native wheel."""
+    if bundles_native_runtime():
+        runpy.run_path(str(ROOT / "tools/stage_notices.py"))["stage"](ROOT)
 
 
 def get_requires_for_build_wheel(config_settings=None):

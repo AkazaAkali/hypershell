@@ -38,7 +38,7 @@ execution. It records the executed test name and artifact SHA256. A stale
 artifact, unexpected architecture or empty test filter is a failure.
 
 `--runtime /absolute/path` uses a selected trusted artifact after SDK Runtime
-validation. The default uses the Runtime packaged with the installed SDK.
+validation. The default uses the system package's `/usr/bin/hypershell`.
 `--case P01` selects a diagnostic subset. `--kernel 6.18` requires the executing
 kernel to have that release prefix.
 
@@ -53,6 +53,8 @@ Linux runner. A WSL execution, a partial selection or a skipped check leaves
 AArch64 reports. macOS needs its own platform-level validation.
 
 Run the runner's artifact and reporting tests from the same SDK environment.
+Set `HYPERSHELL_TEST_RUNTIME` to use a trusted local release binary in the
+artifact tests.
 
 ```sh
 python tests/isolation/runner_test.py

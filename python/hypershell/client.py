@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import selectors
 import struct
 import subprocess
@@ -15,7 +16,11 @@ import time
 from typing import Any
 
 from .errors import CleanupError, HypershellError, ProtocolError, RuntimeUnavailable
-from ._runtime import RuntimeValidationError, expected_runtime_version, verified_runtime
+from ._platform import native_identity
+from ._runtime import (
+    RuntimeMissingError, RuntimePermissionError, RuntimeValidationError,
+    expected_runtime_version, verified_runtime,
+)
 from ._version import VERSION
 
 PROTOCOL_VERSION = 3
@@ -24,6 +29,7 @@ MAX_WAIT_MS = 1000
 STDERR_TAIL_BYTES = 65_536
 MAX_REQUEST_ID = (1 << 64) - 1
 EXPECTED_RUNTIME_VERSION = expected_runtime_version(VERSION)
+_RELEASES_URL = "https://gitcode.com/openeuler/hypershell/releases"
 _RESPONSE_TYPES = {
     "hello": {"hello_ok"},
     "policy.register": {"policy_ok"},
@@ -41,8 +47,44 @@ REQUIRED_FEATURES = frozenset({"exec"} | (_RESPONSE_TYPES.keys() - {"hello", "po
 
 
 def bundled_runtime_path() -> Path:
-    """Return the sole default runtime location; never search PATH."""
+    """Return the location of the runtime in a bundled SDK distribution."""
     return Path(__file__).resolve().parent / "bin" / "hypershell"
+
+
+def runtime_path() -> Path:
+    """Return the fixed runtime path for this platform."""
+    return Path("/usr/bin/hypershell") if sys.platform == "linux" else bundled_runtime_path()
+
+
+def _linux_install_hint() -> str:
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        release = {}
+    distribution = {release.get("ID", "").lower(), *release.get("ID_LIKE", "").lower().split()}
+    linux_arch = platform.machine().lower()
+    package_version = EXPECTED_RUNTIME_VERSION.replace("-", "~")
+    if distribution & {"ubuntu", "debian"}:
+        arch = "arm64" if linux_arch in {"aarch64", "arm64"} else "amd64"
+        artifact = f"hypershell_{package_version}-1_{arch}.deb"
+        package_manager = "apt"
+    elif distribution & {"openeuler", "rhel", "fedora", "centos"}:
+        arch = "aarch64" if linux_arch in {"aarch64", "arm64"} else "x86_64"
+        artifact = f"hypershell-{package_version}-1.{arch}.rpm"
+        package_manager = "dnf"
+    else:
+        return (f"For RPM- and DEB-based distributions, download the matching package from the Hypershell "
+                f"releases at {_RELEASES_URL} once it is published, then install it with your package manager.")
+    return (f"Download `{artifact}` from the Hypershell releases at {_RELEASES_URL} once it is published, "
+            f"then install it with `sudo {package_manager} install ./{artifact}` from the download directory.")
+
+
+def macos_install_hint() -> str:
+    _, wheel_platform = native_identity()
+    wheel = f"hypershell_runtime-{VERSION}-py3-none-{wheel_platform}.whl"
+    return (f"Download `{wheel}` from the Hypershell releases at {_RELEASES_URL} once it is published, "
+            f"then run `python -m pip install --force-reinstall ./{wheel}` in your SDK environment "
+            "from the download directory.")
 
 
 def _reject_constant(value: str) -> None:
@@ -114,12 +156,13 @@ class Client:
         self._stderr_error: OSError | ValueError | None = None
         self.handshake: dict[str, Any] = {}
 
-        path = bundled_runtime_path() if binary is None else Path(binary)
+        use_system_runtime = binary is None and sys.platform == "linux"
+        path = runtime_path() if binary is None else Path(binary)
         if not path.is_absolute():
             raise RuntimeUnavailable("runtime path must be absolute; PATH lookup is disabled")
         process = None
         try:
-            with verified_runtime(path, VERSION, check_version=False) as runtime_fd:
+            with verified_runtime(path, VERSION, check_version=False, require_root=use_system_runtime) as runtime_fd:
                 process = subprocess.Popen(
                     [str(path), "serve", "--stdio"],
                     executable=str(path) if sys.platform == "darwin" else f"/proc/self/fd/{runtime_fd}",
@@ -137,7 +180,19 @@ class Client:
                 except CleanupError as cleanup:
                     raise cleanup from exc
             if isinstance(exc, (OSError, RuntimeValidationError)):
-                raise RuntimeUnavailable(f"cannot start verified runtime {path}: {exc}") from exc
+                if use_system_runtime:
+                    if isinstance(exc, RuntimeMissingError):
+                        raise RuntimeUnavailable(
+                            f"Hypershell runtime {EXPECTED_RUNTIME_VERSION} is missing at {path}. {_linux_install_hint()}"
+                        ) from exc
+                    permission_failure = (isinstance(exc, (PermissionError, RuntimePermissionError))
+                                          or isinstance(exc.__cause__, PermissionError))
+                    code = "runtime_permission" if permission_failure else "runtime_invalid"
+                    raise RuntimeUnavailable(f"cannot start verified runtime {path}: {exc}", code=code) from exc
+                message = f"cannot start verified runtime {path}: {exc}"
+                if binary is None and sys.platform == "darwin" and isinstance(exc, RuntimeMissingError):
+                    message += f". {macos_install_hint()}"
+                raise RuntimeUnavailable(message) from exc
             raise
         self._process = process
         assert self._process.stdin is not None

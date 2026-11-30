@@ -61,7 +61,7 @@ Linux 文件系统后端按固定规则处理符号链接，允许在授权列�
 
 ### 设备视图
 
-配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。六份内置 Linux profile 使用 `allow`，所有内置 profile 的附加设备列表均为空。
+Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。六份内置 Linux profile 使用 `allow`，这六份 profile 的附加设备列表均为空。
 
 | 模式 | Linux 行为 |
 |---|---|
@@ -71,7 +71,7 @@ Linux 文件系统后端按固定规则处理符号链接，允许在授权列�
 
 在 Linux 上，`devices_allow` 只接受 `/dev` 下真实字符或块设备的规范绝对路径。准备时检查节点存在性和类型，拒绝符号链接、`/dev/ptmx`、`/dev/pts` 及其子路径。 `allow` 中额外设备不得覆盖 Runtime 生成的路径。与标准设备重复的条目合并为同一设备。已经把 `/dev/null` 等设备放入普通读写列表的配置应将该路径移入 `devices_allow`，或选用提供该设备的模式。
 
-设备视图由可信 profile 决定。Job 的普通路径收紧规则不改变设备视图。macOS 校验设备字段的声明，执行时沿用 Seatbelt 的文件访问规则。Linux 的挂载、共享内存和终端细节见 [Linux 设备视图](filesystem.md#linux-设备视图)。
+设备视图由可信 profile 决定。Job 的普通路径收紧规则不改变设备视图。macOS Seatbelt profile 可省略这两个字段。旧配置中的 `devices_default = "deny"` 和 `devices_allow = []` 仍可解析，其他设备配置会被拒绝。Seatbelt 设备访问由其文件访问规则控制。Linux 的挂载、共享内存和终端细节见 [Linux 设备视图](filesystem.md#linux-设备视图)。
 
 ### 目录拒绝规则
 

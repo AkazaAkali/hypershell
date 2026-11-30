@@ -1,6 +1,6 @@
 # hypershell (Python)
 
-Hypershell is a Python 3.11+ client for its bundled Rust Runtime. `Sandbox` starts an owned `hypershell serve --stdio` service and runs commands with a complete v1 policy. On Linux, `Executor` uses the same policy model to run Python in a fresh worker. The Linux execution path targets ordinary users with the required namespace, seccomp, and cgroup mechanisms. See [macOS support gaps](../docs/macos-support-gaps.md) for the macOS status.
+Hypershell is a Python 3.11+ client for the Rust Runtime. On Linux, install the matching system package for `/usr/bin/hypershell` (openEuler RPM or Ubuntu DEB). On macOS, the native wheel includes the Runtime. `Sandbox` starts a private `hypershell serve --stdio` service and runs commands with a complete v1 policy. On Linux, `Executor` uses the same policy model to run Python in a fresh worker. The Linux execution path targets ordinary users with the required namespace, seccomp, and cgroup mechanisms. See [deployment](../docs/deployment.md#packaging-and-verification) and [macOS support gaps](../docs/macos-support-gaps.md).
 
 ## Run a command
 
@@ -38,20 +38,19 @@ with Executor(profile="python-code", workspace=workspace) as executor:
 
 `Executor` also accepts an authorized script path or a `module:function` call with JSON arguments. Its `workers` argument bounds local SDK submissions. Each task uses a fresh isolated worker.
 
-## Build and stage
+## Build and test
 
-For a local editable checkout on native Linux, follow the [deployment prerequisites](../docs/deployment.md), including cgroup delegation for real execution. Stage the native release and install it in a virtual environment.
+On Linux, build the release packages with `python tools/build_release.py --artifacts rpm deb wheel`, or select just the formats you need. Install the matching system package and wheel from the output directory. For an editable SDK checkout with the system package already installed:
 
 ```bash
 umask 0022
-python3 python/tools/stage_runtime.py --build
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e 'python[test]'
 python -m pytest -q python/tests
 ```
 
-The staging helper builds the native static musl release on Linux or the native arm64 release on macOS. It validates the binary and replaces the package-local ignored artifact atomically. `--source` can point to the same repository native release location. The wheel bundles both the binary and its provenance.
+For local Linux tests, `HYPERSHELL_TEST_RUNTIME` can point to a trusted release build. On macOS, build the native Runtime before the editable install, or run `python tools/build_release.py --artifacts wheel` for the bundled wheel.
 
 ```bash
 python3 -m pip install build wheel
@@ -59,4 +58,4 @@ python3 -m build --wheel --outdir dist python
 python3 python/tools/verify_wheel.py dist/*.whl
 ```
 
-At import the SDK verifies ownership, mode, architecture, executable format and version at the fixed package-local path. The service repeats verification and checks proto=3 during startup. On Linux it executes the verified descriptor. See the [Python SDK guide](../docs/python-sdk.md) for the Sandbox and Executor APIs.
+On Linux, the SDK verifies ownership, mode, architecture and ELF format when it starts a service, executes the verified descriptor, then checks the Runtime version and proto=3. A missing system Runtime raises `RuntimeUnavailable` with an installation command. On macOS, the SDK also validates the bundled Runtime at import. See the [Python SDK guide](../docs/python-sdk.md) for the API and [cgroup delegation](../docs/cgroup-delegate.md) for Linux execution prerequisites.

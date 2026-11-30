@@ -759,7 +759,7 @@ impl PolicyDocumentV1 {
         let runtime = read_runtime(&scope, &mut v);
         let identity = read_identity(&scope, &mut v, &runtime.backend);
         let macos = runtime.backend == "macos.seatbelt";
-        let filesystem = read_filesystem(&scope, &mut v, runtime.backend == "linux.process");
+        let filesystem = read_filesystem(&scope, &mut v, &runtime.backend);
         let isolation = read_isolation(&scope, &mut v);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
@@ -1067,7 +1067,9 @@ pub fn valid_linux_device_path(value: &str, mode: DevicesDefault) -> bool {
             .any(in_path))
 }
 
-fn read_filesystem(root: &Scope<'_>, v: &mut Validator, linux: bool) -> Filesystem {
+fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesystem {
+    let linux = backend == "linux.process";
+    let macos = backend == "macos.seatbelt";
     let t = root.child(
         v,
         "filesystem",
@@ -1088,20 +1090,34 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, linux: bool) -> Filesyst
     } else {
         "expected a normalized absolute path or approved path variable"
     };
-    let devices_default = match t
-        .choice(v, "devices_default", &["deny", "allow", "all"], "deny")
-        .as_str()
-    {
-        "allow" => DevicesDefault::Allow,
-        "all" => DevicesDefault::All,
-        _ => DevicesDefault::Deny,
+    let devices_default = if !macos || t.has("devices_default") {
+        match t
+            .choice(v, "devices_default", &["deny", "allow", "all"], "deny")
+            .as_str()
+        {
+            "allow" => DevicesDefault::Allow,
+            "all" => DevicesDefault::All,
+            _ => DevicesDefault::Deny,
+        }
+    } else {
+        DevicesDefault::Deny
     };
-    let devices_allow = sorted_strings(t.unique_strings(
-        v,
-        "devices_allow",
-        |value| !linux || valid_linux_device_path(value, devices_default),
-        "expected a normalized absolute child of /dev outside reserved paths",
-    ));
+    let devices_allow = if !macos || t.has("devices_allow") {
+        sorted_strings(t.unique_strings(
+            v,
+            "devices_allow",
+            |value| !linux || valid_linux_device_path(value, devices_default),
+            "expected a normalized absolute child of /dev outside reserved paths",
+        ))
+    } else {
+        Vec::new()
+    };
+    if macos && devices_default != DevicesDefault::Deny {
+        v.error(t.field("devices_default"), "device view modes require Linux");
+    }
+    if macos && !devices_allow.is_empty() {
+        v.error(t.field("devices_allow"), "additional device nodes require Linux");
+    }
     if linux && devices_default == DevicesDefault::All && !devices_allow.is_empty() {
         v.error(
             t.field("devices_allow"),
@@ -1963,19 +1979,17 @@ rules = []
         });
         assert_eq!(issue_paths(&input), ["filesystem.devices_default"]);
 
-        for source in [PYTHON, MACOS] {
-            let input = policy_with_filesystem(source, |filesystem| {
-                filesystem.remove("devices_allow");
-            });
-            assert_eq!(
-                PolicyDocumentV1::parse(&input).unwrap_err().issues,
-                [SchemaIssue {
-                    path: "filesystem.devices_allow".into(),
-                    message: "required field is missing".into(),
-                    suggestion: Some("[]".into()),
-                }]
-            );
-        }
+        let input = policy_with_filesystem(PYTHON, |filesystem| {
+            filesystem.remove("devices_allow");
+        });
+        assert_eq!(
+            PolicyDocumentV1::parse(&input).unwrap_err().issues,
+            [SchemaIssue {
+                path: "filesystem.devices_allow".into(),
+                message: "required field is missing".into(),
+                suggestion: Some("[]".into()),
+            }]
+        );
 
         let input = policy_with_filesystem(PYTHON, |filesystem| {
             filesystem.insert("devices_default".into(), Value::String("allow".into()));
@@ -2031,21 +2045,40 @@ rules = []
             });
             assert_eq!(issue_paths(&input), [issue], "{mode}: {path}");
         }
+    }
 
+    #[test]
+    fn macos_device_fields_can_be_omitted_or_use_legacy_defaults() {
         let input = policy_with_filesystem(MACOS, |filesystem| {
-            filesystem.insert("devices_default".into(), Value::String("all".into()));
+            filesystem.insert("devices_default".into(), Value::String("deny".into()));
+            filesystem.insert("devices_allow".into(), Value::Array(Vec::new()));
             filesystem.insert(
                 "read_only".into(),
                 Value::Array(vec![Value::String("/dev".into())]),
             );
-            filesystem.insert(
-                "devices_allow".into(),
-                Value::Array(vec![Value::String("/dev/pts/2".into())]),
-            );
         });
         let filesystem = PolicyDocumentV1::parse(&input).unwrap().filesystem;
-        assert_eq!(filesystem.devices_default, DevicesDefault::All);
-        assert_eq!(filesystem.devices_allow, ["/dev/pts/2"]);
+        assert_eq!(filesystem.devices_default, DevicesDefault::Deny);
+        assert!(filesystem.devices_allow.is_empty());
+        assert_eq!(filesystem.read_only, ["/dev"]);
+        assert_eq!(
+            PolicyDocumentV1::parse(MACOS).unwrap().filesystem.devices_default,
+            DevicesDefault::Deny
+        );
+
+        for mode in ["allow", "all"] {
+            let input = policy_with_filesystem(MACOS, |filesystem| {
+                filesystem.insert("devices_default".into(), Value::String(mode.into()));
+            });
+            assert_eq!(issue_paths(&input), ["filesystem.devices_default"]);
+        }
+        let input = policy_with_filesystem(MACOS, |filesystem| {
+            filesystem.insert(
+                "devices_allow".into(),
+                Value::Array(vec![Value::String("/dev/null".into())]),
+            );
+        });
+        assert_eq!(issue_paths(&input), ["filesystem.devices_allow"]);
     }
 
     #[test]

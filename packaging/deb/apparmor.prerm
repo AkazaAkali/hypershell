@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+profile=/usr/share/hypershell-apparmor/usr.bin.hypershell
+loaded=/sys/kernel/security/apparmor/profiles
+
+if [ "$1" = remove ] && aa-enabled --quiet; then
+    status=0
+    grep -q '^hypershell (' "$loaded" || status=$?
+    case "$status" in
+        0) apparmor_parser -R -K "$profile" ;;
+        1) ;;
+        *) exit "$status" ;;
+    esac
+fi
