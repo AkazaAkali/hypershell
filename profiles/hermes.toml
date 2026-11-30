@@ -35,24 +35,31 @@
 # the Hermes CLI is a client; by default it attaches through the gateway
 # unix socket in the agent root to a long-lived UNSANDBOXED gateway, and
 # every tool call (write_file, terminal, ...) executes there with full
-# user privileges — the sandbox would then constrain nothing. This
-# template instead points HERMES_HOME at a private data root under
-# ${AGENT_ROOT}: finding no socket there, the CLI self-starts a gateway
-# as its own child, which lands inside the sandbox (landlock + seccomp +
-# private pid namespace). [syscalls] session_control = true lifts the
-# setsid denial the gateway needs to daemonize.
+# user privileges — the sandbox would then constrain nothing. Two ways
+# to close that channel, both needing [syscalls] session_control = true
+# (the self-started gateway daemonizes with setsid; the launcher already
+# gave the payload its own session, so lifting the denial is safe):
 #
-# First run bootstraps ~550 MB of Python dependencies into the private
-# home. On a slow link to PyPI, bootstrap once outside the sandbox with
-# the same HERMES_HOME (identical path, so the sandbox reuses it):
+# A. Shared home, zero bootstrap (default): stop the host gateway before
+#    the sandboxed run (e.g. `systemctl --user stop hermes-gateway`),
+#    then `hypershell run --profile hermes -- hermes ...`. Finding no
+#    socket, the CLI self-starts a gateway as its own child, reusing the
+#    system-installed environment (no downloads), and the gateway dies
+#    with the sandbox's pid namespace when the run finishes. Restart the
+#    gateway service afterwards. Cost: the host gateway (and its
+#    sessions/channels) is down for the duration; one sandboxed instance
+#    at a time. Verified: a write to /home/arron is denied EROFS while
+#    ~/.hermes stays writable by policy.
 #
-#   HERMES_HOME=<agent-root>/sandbox-home hermes -z ok
-#
-# and bridge a package mirror via pip.conf (Hermes forwards index-url to
-# uv automatically). Credentials are NOT shared: copy config.yaml,
-# auth.json and .env into the private home yourself, and strip channel
-# bot tokens (WEIXIN_TOKEN etc.) from its .env — a sandboxed gateway
-# cannot hold a token the host gateway already owns.
+# B. Private home, no downtime: uncomment HERMES_HOME below. First run
+#    bootstraps ~550 MB of Python dependencies into ${AGENT_ROOT}/
+#    sandbox-home; on a slow link to PyPI, bootstrap once outside the
+#    sandbox with the same path (identical path, so the sandbox reuses
+#    it) and bridge a mirror via pip.conf (Hermes forwards index-url to
+#    uv automatically). Copy config.yaml, auth.json and .env into the
+#    private home yourself, and strip channel bot tokens (WEIXIN_TOKEN
+#    etc.) from its .env — a sandboxed gateway cannot hold a token the
+#    host gateway already owns.
 
 
 version = 1
@@ -81,9 +88,8 @@ working_directory = "${WORKSPACE}"
 [identity.environment]
 PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
-# Private data root: breaks attachment to the unsandboxed host gateway
-# (see the header comment and docs/agent-delegation.md).
-HERMES_HOME = "${AGENT_ROOT}/sandbox-home"
+# Mode B (private home, no downtime) — see the header comment:
+# HERMES_HOME = "${AGENT_ROOT}/sandbox-home"
 
 [filesystem]
 read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]

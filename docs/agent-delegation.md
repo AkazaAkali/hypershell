@@ -46,25 +46,32 @@
 
 ## 缓解路径
 
-1. **整装沙箱（hermes profile 模板已落地，已验证）**：给沙箱内 hermes 一个私有
-   `HERMES_HOME`（`profiles/hermes.toml` 的 `${AGENT_ROOT}/sandbox-home`）。
-   hermes 找不到可挂载的网关时会自行拉起一个（`ensure_gateway_runtime`，
-   idle_exit 模式）——该网关是载荷的子进程，被 landlock/seccomp 完整覆盖。配套
+1. **整装沙箱（hermes profile 模板已落地，两种模式均已验证）**：给沙箱内 hermes
+   断掉对常驻网关的挂载，使其自起子进程网关（`ensure_gateway_runtime`，idle_exit
+   模式）——该网关是载荷的子进程，被 landlock/seccomp 完整覆盖。配套
    `[syscalls] session_control = true`（网关 daemon 化需要 setsid，启动器已给
-   载荷独立会话，解除拒绝是安全的）。实测（2026-11-30）：
+   载荷独立会话，解除拒绝是安全的）。
 
-   - 网关自起于沙箱内：`gateway_state.json` 记录 pid=12、pidns=4026533106
-     （私有 pid namespace，宿主为 4026531836）
-   - 模型往返正常（沙箱继承启动器网络，可出站调 API）
-   - `write_file /home/arron/...` → **EROFS 拒绝，文件未创建**；hermes 自带的
-     fail-closed 校验器同时戳穿了模型的模糊措辞
+   **模式 A：共享 home，零自举（默认推荐）**。跑沙箱前停宿主网关
+   （`systemctl --user stop hermes-gateway`），跑完重启。沙箱内 CLI 找不到
+   socket 即自起网关，**直接复用系统已装的依赖环境**（私有 home 要 550MB
+   自举只是因为它是空目录）。网关随沙箱 pid namespace 销毁而亡，无需手工
+   清理。代价：窗口期内宿主网关及其会话/渠道下线；同一时刻只能一个沙箱
+   实例。实测（2026-11-30，用户外部 shell 执行）：智能体对 `/home/arron`
+   的 write_file 被拒 EROFS（staging 路径 `~/.hermes-tmp.*` 即被 landlock
+   拦下），且智能体正确识别出唯一可写子树是授权的 `~/.hermes`——策略语义
+   精确生效；宿主服务重启后 active 恢复。
 
-   落地须知：首次自举约 550MB Python 依赖；慢链路建议在沙箱外以相同
-   `HERMES_HOME`（路径一致即可复用）预热一次，并经 pip.conf 桥接镜像
-   （hermes 自动转发 index-url 给 uv）；凭据（config.yaml/auth.json/.env）自行
-   拷入私有 home，且必须剔除渠道 bot token（如 WEIXIN_TOKEN——宿主网关独占，
-   双持导致沙箱网关启动失败）；uv 锁钉死 pypi.org，`UV_INDEX_URL`/
-   `UV_DEFAULT_INDEX` 环境变量对 frozen 安装无效，镜像要走 pip.conf 文件。
+   **模式 B：私有 home，无停机窗口**。`HERMES_HOME = "${AGENT_ROOT}/
+   sandbox-home"`（模板里注释保留）。网关同样落沙箱内（实测 pid=12、
+   pidns=4026533106），模型往返正常（无 [network] 段=继承启动器网络），
+   write_file 被 EROFS 拒绝。首次自举约 550MB Python 依赖；慢链路建议在
+   沙箱外以相同 HERMES_HOME（路径一致即可复用）预热一次，并经 pip.conf
+   桥接镜像（hermes 自动转发 index-url 给 uv）；凭据（config.yaml/
+   auth.json/.env）自行拷入私有 home，且必须剔除渠道 bot token（如
+   WEIXIN_TOKEN——宿主网关独占，双持导致沙箱网关启动失败）；uv 锁钉死
+   pypi.org，`UV_INDEX_URL`/`UV_DEFAULT_INDEX` 环境变量对 frozen 安装无效，
+   镜像要走 pip.conf 文件。
 
 2. **工具沙箱化（OpenClaw 模式）**：网关留在宿主作可信控制面，只把**工具执行**放进
    沙箱后端（OpenClaw 的 backend 契约：Docker/Podman/SSH/OpenShell/Crabbox）。
