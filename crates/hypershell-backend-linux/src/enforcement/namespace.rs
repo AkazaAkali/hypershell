@@ -888,7 +888,27 @@ impl NamespacePlan {
                 libc::mkdir(c"/tmp".as_ptr(), 0o755);
                 cvt(libc::mkdir(staging.as_ptr(), 0o000) as libc::c_long).or_else(|error| {
                     if error == libc::EEXIST {
-                        Ok(0)
+                        // Fail closed: the only tolerable pre-existing entry
+                        // is our own directory left over from a crashed run
+                        // (same uid, real directory). A hostile local user
+                        // who pre-created the name — possibly a symlink, so
+                        // the bind would follow it — gets refused instead of
+                        // hosting the host-procfs bind.
+                        let mut existing: libc::stat = std::mem::zeroed();
+                        let inspected = libc::fstatat(
+                            libc::AT_FDCWD,
+                            staging.as_ptr(),
+                            &mut existing,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        );
+                        if inspected == 0
+                            && existing.st_mode & libc::S_IFMT == libc::S_IFDIR
+                            && existing.st_uid == libc::getuid()
+                        {
+                            Ok(0)
+                        } else {
+                            Err(libc::EEXIST)
+                        }
                     } else {
                         Err(error)
                     }
