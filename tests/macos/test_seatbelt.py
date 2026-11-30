@@ -51,8 +51,9 @@ class SeatbeltTests(unittest.TestCase):
 
     def test_native_network_allows_only_listed_localhost_tcp_ports(self):
         source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        source = source.replace("[execution]", "[execution]\nallow_child_processes = false")
         policy = self.root / "localhost.toml"
-        argv = ["run", "--policy", str(policy), "--", "/usr/bin/nc", "-nvz", "-w", "2"]
+        argv = ["run", "--profile", str(policy), "--", "/usr/bin/nc", "-nvz", "-w", "2"]
 
         with socket.socket() as allowed, socket.socket() as other, socket.socket(
             socket.AF_INET6
@@ -67,11 +68,10 @@ class SeatbeltTests(unittest.TestCase):
                 "\n[backend.macos.seatbelt.network]\n"
                 f"localhost_tcp_connect_ports = [{port}]\n"
             )
-            restricted = source.replace("/usr/bin/wc", "/usr/bin/nc")
-            policy.write_text(restricted)
+            policy.write_text(source)
             inherited = self.cli(*argv, "127.0.0.1", str(port))
             self.assertEqual(inherited.returncode, 0, inherited.stderr)
-            policy.write_text(restricted + native)
+            policy.write_text(source + native)
             for host in ("127.0.0.1", "::1"):
                 result = self.cli(*argv, host, str(port))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -84,10 +84,10 @@ class SeatbeltTests(unittest.TestCase):
                 '[network.egress]\ndefault = "deny"\nallow = []\n'
                 '[network.tls]\nmode = "passthrough"\n[network.http]\nrules = []\n'
             )
-            policy.write_text(restricted + offline)
+            policy.write_text(source + offline)
             blocked = self.cli(*argv, "127.0.0.1", str(port))
             self.assertEqual(blocked.returncode, 1, blocked.stderr)
-            policy.write_text(restricted + offline + native)
+            policy.write_text(source + offline + native)
             conflict = self.cli(*argv, "127.0.0.1", str(port))
             self.assertEqual(conflict.returncode, 126, conflict.stderr)
             self.assertIn(b"conflicts with", conflict.stderr)

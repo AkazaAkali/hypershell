@@ -166,11 +166,6 @@ impl LaunchPlan {
         };
         let readonly = canonicalize(filesystem.readonly())?;
         let writable = canonicalize(filesystem.writable())?;
-        if writable.iter().any(|path| !path.starts_with(&scratch)) {
-            return Err(ExecutionError::Unsupported(
-                "Seatbelt writes must stay under SANDBOX_TMP".into(),
-            ));
-        }
         let mut deny: Vec<_> = filesystem
             .deny()
             .iter()
@@ -299,7 +294,7 @@ impl LaunchPlan {
                             || deny.iter().any(|root| path.starts_with(root)))
                     {
                         return Err(invalid(
-                            "ipc.unix_bind_paths requires writable scratch paths",
+                            "ipc.unix_bind_paths requires an allowed writable path",
                         ));
                     }
                     let escaped = quoted_path(&path, "non-UTF8 Unix socket path")?;
@@ -759,6 +754,9 @@ fn rule(
     subtree: bool,
 ) -> Result<(), ExecutionError> {
     let canonical = fs::canonicalize(path)?;
+    if access == "file-write*" && canonical == Path::new("/") {
+        return Err(invalid("filesystem.read_write must not grant the host root"));
+    }
     let escaped = quoted_path(&canonical, "non-UTF8 Seatbelt path")?;
     profile.push_str(&format!(
         "(allow {access} ({} {escaped}))\n",
