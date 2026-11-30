@@ -53,7 +53,7 @@ struct Registration {
     profile: Option<String>,
     source: Option<String>,
     workspace: Option<PathBuf>,
-    agent_state: Option<PathBuf>,
+    agent_root: Option<PathBuf>,
 }
 
 struct RunRequest {
@@ -122,14 +122,14 @@ impl Controller {
                 profile,
                 source,
                 workspace,
-                agent_state,
+                agent_root,
             } => lock(&self.registry).register(
                 id,
                 Registration {
                     profile,
                     source,
                     workspace,
-                    agent_state,
+                    agent_root,
                 },
                 &self.context,
             ),
@@ -467,14 +467,14 @@ impl Registry {
         if let Some(workspace) = request.workspace {
             context.workspace = workspace;
         }
-        if let Some(agent_state) = request.agent_state {
-            context.home = agent_state;
+        if let Some(agent_root) = request.agent_root {
+            context.agent_root = agent_root;
         }
-        if [&context.workspace, &context.home]
+        if [&context.workspace, &context.agent_root]
             .into_iter()
             .any(|path| !path.as_os_str().is_empty() && !path.is_absolute())
         {
-            return invalid(id, "workspace and agent_state must be absolute paths");
+            return invalid(id, "workspace and agent_root must be absolute paths");
         }
         let (name, text) = match request.source {
             Some(text) => ("ipc".to_owned(), text),
@@ -647,7 +647,7 @@ mod tests {
         CompileContext {
             workspace: "/tmp".into(),
             job_scratch: "/tmp".into(),
-            home: "/tmp".into(),
+            agent_root: "/tmp".into(),
             uid: 1000,
         }
     }
@@ -657,7 +657,7 @@ mod tests {
             profile: None,
             source: None,
             workspace: None,
-            agent_state: None,
+            agent_root: None,
         }
     }
 

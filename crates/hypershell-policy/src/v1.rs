@@ -43,6 +43,12 @@ pub struct Metadata {
     pub description: String,
     pub labels: Vec<String>,
     pub owner: String,
+    /// Conventional `${WORKSPACE}` root for this template, used only by
+    /// `profile init` (a leading `~/` expands to the invoking user's home).
+    /// Never consulted at compile or run time: the binding that gets
+    /// enforced is whatever the generated profile says literally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -114,6 +120,10 @@ pub struct Syscalls {
     pub additional_deny: Vec<String>,
     pub action: Action,
     pub notify: Vec<String>,
+    /// Declared by service-supervisor payloads: children may create their own
+    /// sessions (setsid). Off by default; job control otherwise cannot leave
+    /// the launcher's session.
+    pub session_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -214,6 +224,10 @@ pub struct Execution {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exec_paths: Option<Vec<String>>,
     pub process_model: String,
+    /// "refuse" (default) keeps the fail-closed ScriptPath refusal for #!
+    /// scripts under shared directory grants; "interpret" launches the shebang
+    /// interpreter with the script as an argument.
+    pub script_launch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_child_processes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,7 +339,7 @@ impl fmt::Display for SchemaErrors {
 
 impl std::error::Error for SchemaErrors {}
 
-pub const PATH_VARIABLES: &[&str] = &["WORKSPACE", "AGENT_STATE", "SANDBOX_TMP"];
+pub const PATH_VARIABLES: &[&str] = &["WORKSPACE", "AGENT_ROOT", "SANDBOX_TMP"];
 
 pub const CONTROL_NAMES: &[&str] = &[
     "identity",
@@ -797,7 +811,11 @@ impl PolicyDocumentV1 {
 }
 
 fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
-    let t = root.child(v, "metadata", &["name", "description", "labels", "owner"]);
+    let t = root.child(
+        v,
+        "metadata",
+        &["name", "description", "labels", "owner", "agent_root"],
+    );
     Metadata {
         name: t.checked_string(v, "name", nonempty, "expected a nonempty Profile name"),
         description: t
@@ -806,6 +824,11 @@ fn read_metadata(root: &Scope<'_>, v: &mut Validator) -> Metadata {
             .to_owned(),
         labels: t.strings(v, "labels", |_| true, ""),
         owner: t.checked_string(v, "owner", nonempty, "expected a nonempty policy owner"),
+        agent_root: t
+            .has("agent_root")
+            .then(|| t.string(v, "agent_root", None))
+            .flatten()
+            .map(str::to_owned),
     }
 }
 
@@ -1189,13 +1212,20 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             additional_deny: Vec::new(),
             action: Action::Errno,
             notify: Vec::new(),
+            session_control: false,
         };
     }
 
     let t = root.child(
         v,
         "syscalls",
-        &["preset", "action", "additional_deny", "notify"],
+        &[
+            "preset",
+            "action",
+            "additional_deny",
+            "notify",
+            "session_control",
+        ],
     );
     let preset = match t
         .choice(
@@ -1231,6 +1261,10 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
         action,
         additional_deny: names(v, "additional_deny"),
         notify: names(v, "notify"),
+        session_control: t
+            .has("session_control")
+            .then(|| t.boolean(v, "session_control", "false"))
+            .unwrap_or(false),
     }
 }
 
@@ -1536,6 +1570,7 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
         "execution",
         &[
             "process_model",
+            "script_launch",
             "worker_pool",
             "allow_child_processes",
             "exec_paths",
@@ -1545,6 +1580,11 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
         .has("allow_child_processes")
         .then(|| t.boolean(v, "allow_child_processes", "false"));
     let process_model = t.choice(v, "process_model", &["fresh", "fork_cow"], "fresh");
+    let script_launch = if t.has("script_launch") {
+        t.choice(v, "script_launch", &["refuse", "interpret"], "refuse")
+    } else {
+        "refuse".to_string()
+    };
     let worker_pool = if process_model == "fork_cow" || t.has("worker_pool") {
         if process_model == "fresh" {
             v.error(
@@ -1570,6 +1610,7 @@ fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
     Execution {
         exec_paths: operations::list(&t, v, "exec_paths"),
         process_model,
+        script_launch,
         allow_child_processes,
         worker_pool,
     }
@@ -1862,6 +1903,34 @@ rules = []
             .collect()
     }
 
+    #[test]
+    fn execution_script_launch_is_optional_and_validated() {
+        let base: Table = PYTHON.parse().unwrap();
+        let with = |value: Option<&str>| {
+            let mut policy = base.clone();
+            let mut execution = policy.get("execution").unwrap().clone();
+            let table = execution.as_table_mut().unwrap();
+            match value {
+                Some(value) => {
+                    table.insert("script_launch".into(), Value::String(value.into()));
+                }
+                None => {
+                    table.remove("script_launch");
+                }
+            }
+            policy.insert("execution".into(), execution);
+            toml::to_string(&policy).unwrap()
+        };
+        let document = PolicyDocumentV1::parse(&with(None)).unwrap();
+        assert_eq!(document.execution.script_launch, "refuse");
+        let document = PolicyDocumentV1::parse(&with(Some("interpret"))).unwrap();
+        assert_eq!(document.execution.script_launch, "interpret");
+        assert_eq!(
+            issue_paths(&with(Some("always"))),
+            ["execution.script_launch"]
+        );
+    }
+
     fn policy_with_isolation(config: &str) -> String {
         let mut policy: Table = PYTHON.parse().unwrap();
         policy.insert("isolation".into(), Value::Table(config.parse().unwrap()));
@@ -2141,8 +2210,8 @@ rules = []
                 Preset::AgentDefault,
             ),
             (
-                "jiuwen-swarm",
-                include_str!("../../../profiles/jiuwen-swarm.toml"),
+                "jiuwenswarm",
+                include_str!("../../../profiles/jiuwenswarm.toml"),
                 Preset::AgentDefault,
             ),
             (

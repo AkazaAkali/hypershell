@@ -1,7 +1,7 @@
 //! CLI-owned selection of one complete trusted policy.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +25,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("hermes", include_str!("../../../profiles/hermes.toml")),
     ("openclaw", include_str!("../../../profiles/openclaw.toml")),
     (
-        "jiuwen-swarm",
-        include_str!("../../../profiles/jiuwen-swarm.toml"),
+        "jiuwenswarm",
+        include_str!("../../../profiles/jiuwenswarm.toml"),
     ),
 ];
 
@@ -83,10 +83,9 @@ pub struct Entry {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn warnings(name: &str) -> Vec<&'static str> {
     match name {
-        "hermes" | "openclaw" => {
+        "openclaw" => {
             vec!["Uncertified placeholder: Agent compatibility and private paths have not been measured."]
         }
-        "jiuwen-swarm" => vec!["JiuwenSwarm --help only has been measured; non-production profile. Full sessions, model APIs and tools remain unverified."],
         _ => vec![],
     }
 }
@@ -117,9 +116,10 @@ fn safe_name(selector: &OsStr) -> Result<&str, Error> {
 }
 
 pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error> {
-    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
-        return Ok(((*name).into(), (*source).into(), "builtin"));
-    }
+    // The user registry wins over built-ins: `profile init NAME` personalizes
+    // a template under its own name, and the caller selected that copy. The
+    // built-in stays visible in `profile list` and in the audit's
+    // document_hash of what actually ran.
     if is_explicit_path(selector) {
         let path = Path::new(selector);
         let source = std::fs::read_to_string(path)?;
@@ -144,6 +144,9 @@ pub fn source(selector: &OsStr) -> Result<(String, String, &'static str), Error>
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    if let Some((name, source)) = BUILTINS.iter().find(|(name, _)| selector == *name) {
+        return Ok(((*name).into(), (*source).into(), "builtin"));
     }
     Err(Error::Rejected(format!(
         "unknown profile {name:?}; choose a registered profile or an explicit path"
@@ -200,9 +203,9 @@ pub fn setup(options: &Options) -> Result<(PolicyCompiler, CompileContext), Erro
     let context = CompileContext {
         workspace: binding(&options.workspace, "--workspace")?,
         job_scratch: PathBuf::new(),
-        // ${AGENT_STATE} stays CLI-unsupplied: the SDK passes it through the
+        // ${AGENT_ROOT} stays CLI-unsupplied: the SDK passes it through the
         // serve protocol, and CLI compilations fail closed on the binding.
-        home: PathBuf::new(),
+        agent_root: PathBuf::new(),
         uid: unsafe { libc::geteuid() },
     };
     let mut compiler = PolicyCompiler::new(user_directory());
@@ -252,6 +255,16 @@ pub struct InitReport {
     pub path: PathBuf,
     pub from: String,
     pub origin: &'static str,
+    /// Absolute path bound to the source's ${WORKSPACE} placeholders, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// Absolute path bound to the source's ${AGENT_ROOT} placeholders, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_root: Option<PathBuf>,
+    /// Human-readable explanation of how the bindings (or their absence)
+    /// were decided; one line each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_notes: Option<Vec<String>>,
     pub self_contained: bool,
 }
 
@@ -264,13 +277,37 @@ pub fn is_builtin(name: &str) -> bool {
 /// take a known-good baseline, change a few fields, and run it. The generated
 /// file is a normal registry profile (selectable via `--profile <name>`).
 ///
-/// The file is created with `O_EXCL`: an existing profile is never overwritten,
-/// and built-in names are rejected because bundled profiles always win lookup.
-pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
+/// The file is created with `O_EXCL`: an existing profile is never overwritten.
+/// A user copy may shadow a built-in under its own name (the user registry
+/// wins lookup); it must be copied from that same built-in.
+pub fn init(
+    name: &OsStr,
+    from: Option<&OsStr>,
+    workspace: Option<&OsStr>,
+    agent_root: Option<&OsStr>,
+) -> Result<InitReport, Error> {
     let name = safe_name(name)?.to_owned();
-    if is_builtin(&name) {
+    // A user copy may shadow a built-in, but only with that built-in's own
+    // content: `profile init hermes` personalizes the hermes template, while
+    // `profile init python-code --from hermes` would silently redefine what
+    // `--profile python-code` means and is refused.
+    let default_selector = || {
+        // `profile init NAME` with no --from personalizes NAME itself when
+        // that name resolves (built-in or registry); otherwise scaffold from
+        // the default profile.
+        if source(OsStr::new(&name)).is_ok() {
+            OsString::from(name.clone())
+        } else {
+            OsStr::new(DEFAULT_PROFILE).to_owned()
+        }
+    };
+    let selector = from
+        .map(OsString::from)
+        .unwrap_or_else(default_selector);
+    if is_builtin(&name) && selector.as_os_str() != OsStr::new(&name) {
         return Err(Error::Rejected(format!(
-            "profile {name:?} is a reserved built-in name; choose another name"
+            "profile {name:?} is a built-in name; copy it from itself to shadow it \
+             (profile init {name} --from {name})"
         )));
     }
     let directory = user_directory().ok_or_else(|| {
@@ -281,8 +318,81 @@ pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
     std::fs::create_dir_all(&directory)?;
     let target = directory.join(format!("{name}.toml"));
 
-    let selector = from.unwrap_or_else(|| OsStr::new(DEFAULT_PROFILE));
-    let (from_name, source, origin) = source(selector)?;
+    let (from_name, source, origin) = source(&selector)?;
+    // Two bindings, two lives. ${WORKSPACE} is the task directory the payload
+    // works in: it stays runtime-bound (the launch directory, or an explicit
+    // --workspace) unless the user pins it to a literal at init. ${AGENT_ROOT}
+    // is the agent's service tree (binary, venv, state): the CLI never binds
+    // it at run time, so init materializes it — from --agent-root, or from
+    // the template's metadata.agent_root convention when that directory
+    // exists. Literal text in the generated file is the only thing the
+    // sandbox ever enforces.
+    let mut notes: Vec<String> = Vec::new();
+    let workspace = match workspace {
+        Some(path) => {
+            let path = bind_absolute(path, "--workspace")?;
+            notes.push(format!(
+                "Bound ${{WORKSPACE}} placeholders to {}; the profile no longer takes a \
+                 runtime workspace binding.",
+                path.display()
+            ));
+            Some(path)
+        }
+        None => None,
+    };
+    let agent_root = match agent_root {
+        Some(path) => {
+            let path = bind_absolute(path, "--agent-root")?;
+            notes.push(format!(
+                "Bound ${{AGENT_ROOT}} placeholders to the --agent-root path {}.",
+                path.display()
+            ));
+            Some(path)
+        }
+        None => match template_agent_root(&source) {
+            Some(hint) => match expand_home(&hint) {
+                Some(path) if path.is_absolute() => {
+                    if path.exists() {
+                        notes.push(format!(
+                            "Bound ${{AGENT_ROOT}} placeholders to the template agent_root \
+                             {}; the copy keeps ${{WORKSPACE}} runtime-bound (the launch \
+                             directory, or --workspace). Pass --agent-root to choose another \
+                             root.",
+                            path.display()
+                        ));
+                        Some(path)
+                    } else {
+                        notes.push(format!(
+                            "Template agent_root {} does not exist; the copy keeps \
+                             ${{AGENT_ROOT}} unbound. Pass --agent-root to bind it.",
+                            path.display()
+                        ));
+                        None
+                    }
+                }
+                _ => {
+                    notes.push(format!(
+                        "Ignoring template agent_root {hint:?}: expected a `~/`-prefixed \
+                         absolute path."
+                    ));
+                    None
+                }
+            },
+            None => None,
+        },
+    };
+    let source = match (&workspace, &agent_root) {
+        (workspace, agent_root) => {
+            let mut source = source.clone();
+            if let Some(path) = workspace {
+                source = source.replace("${WORKSPACE}", &path.to_string_lossy());
+            }
+            if let Some(path) = agent_root {
+                source = source.replace("${AGENT_ROOT}", &path.to_string_lossy());
+            }
+            source
+        }
+    };
     let (rendered, self_contained) = render_named_template(&source, &name)?;
 
     {
@@ -311,8 +421,41 @@ pub fn init(name: &OsStr, from: Option<&OsStr>) -> Result<InitReport, Error> {
         path: target,
         from: from_name,
         origin,
+        workspace,
+        agent_root,
+        binding_notes: (!notes.is_empty()).then_some(notes),
         self_contained,
     })
+}
+
+fn bind_absolute(path: &OsStr, flag: &str) -> Result<std::path::PathBuf, Error> {
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return Err(Error::Rejected(format!(
+            "profile init {flag} requires an absolute path"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// The template's declared conventional `${WORKSPACE}` root, if any.
+fn template_agent_root(source: &str) -> Option<String> {
+    let value: toml::Value = toml::from_str(source).ok()?;
+    value
+        .get("metadata")?
+        .get("agent_root")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Expand a leading `~` or `~/` against the invoking user's home.
+fn expand_home(hint: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if hint == "~" {
+        return Some(std::path::PathBuf::from(home));
+    }
+    let rest = hint.strip_prefix("~/")?;
+    Some(std::path::PathBuf::from(home).join(rest))
 }
 
 fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Error> {

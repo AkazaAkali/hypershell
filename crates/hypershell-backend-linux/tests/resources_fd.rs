@@ -49,7 +49,7 @@ impl Fixture {
         let context = CompileContext {
             workspace: self.0.clone(),
             job_scratch: self.0.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: unsafe { libc::geteuid() },
         };
         let snapshot = PolicyCompiler::new(None)

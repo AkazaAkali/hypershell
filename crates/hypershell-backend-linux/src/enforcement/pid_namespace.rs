@@ -24,6 +24,12 @@ pub(super) unsafe fn enter(terminal: bool, error_fd: RawFd) -> Result<(), i32> {
             // This host-visible child owns PID 1 throughout the job lifetime.
             // The control socket also closes the race between clone and
             // setting PR_SET_PDEATHSIG on the inaccessible outer parent.
+            // Called before the stage-loop capability drop, so every branch
+            // that does not need installation authority drops it here.
+            if let Err(error) = crate::identity::install_capabilities(0) {
+                report_error(error_fd, error);
+                libc::_exit(125);
+            }
             close_except(parent_socket)?;
             let (_, init_status) = match wait(init) {
                 Ok(result) => result,
@@ -87,6 +93,14 @@ pub(super) unsafe fn enter(terminal: bool, error_fd: RawFd) -> Result<(), i32> {
 
         // PID 1 never runs user code or holds inherited host handles while
         // reaping. The workload alone owns the exec status and ready/go pipes.
+        // The workload branch keeps installation authority for the private
+        // procfs mount and drops it in its own stage loop; PID 1 has no use
+        // for any capability and drops everything here.
+        if let Err(error) = crate::identity::install_capabilities(0) {
+            report_error(error_fd, error);
+            libc::kill(payload, libc::SIGKILL);
+            libc::_exit(125);
+        }
         if let Err(error) = close_except(init_socket) {
             let _ = libc::kill(payload, libc::SIGKILL);
             // The error pipe might have been closed from one of the ranges.

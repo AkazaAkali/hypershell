@@ -85,7 +85,7 @@ impl Fixture {
         let context = CompileContext {
             workspace: self.workspace.clone(),
             job_scratch: self.root.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: unsafe { libc::geteuid() },
         };
         PolicyCompiler::new(None)
@@ -398,7 +398,7 @@ fn validates_all_path_entries_and_preserves_fixed_job_environment() {
             &CompileContext {
                 workspace: fixture.workspace.clone(),
                 job_scratch: fixture.root.clone(),
-                home: PathBuf::new(),
+                agent_root: PathBuf::new(),
                 uid: unsafe { libc::geteuid() },
             },
             None,
@@ -554,8 +554,12 @@ fn delegated_ordinary_user_exec_applies_filesystem_resources_and_lifecycle() {
         &script,
         br#"#!/usr/bin/bash
 set -eu
-[[ "$$" == 2 && "$PPID" == 1 && "$(umask)" == 0077 ]]
-[[ ! -e /proc/self/status && -d "$TMPDIR" ]]
+[[ "$$" == 2 && "$PPID" == 1 && "$(umask)" == 0077 ]] || exit 51
+[[ -e /proc/self/status && -d "$TMPDIR" ]] || exit 52
+# /proc/self resolves per reader: the command substitution process, not the
+# shell. Query the shell's own entry explicitly and require the pid file.
+[[ -r /proc/$$/stat && "$(cut -d' ' -f1 /proc/$$/stat)" == "$$" ]] || exit 53
+if printf x > /proc/sys/kernel/hostname 2>/dev/null; then exit 43; fi
 [[ "$(cat readonly/value)" == original ]]
 if printf replaced > readonly/value; then exit 42; fi
 [[ ! -v TMP && ! -v TEMP ]]

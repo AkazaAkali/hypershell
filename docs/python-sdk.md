@@ -34,14 +34,14 @@ with Sandbox(profile="python-code", workspace=workspace) as sandbox:
     print(result.document_hash, result.policy_hash)
 ```
 
-用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。CLI 和 SDK 共用 Rust 校验与执行计划。用 `workspace` 和 `agent_state` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。任务准备会拒绝当前后端无法落实的声明，例如 Linux 的出站白名单，或依赖磁盘配额的必需 `resources` 控制。
+用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。CLI 和 SDK 共用 Rust 校验与执行计划。用 `workspace` 和 `agent_root` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。任务准备会拒绝当前后端无法落实的声明，例如 Linux 的出站白名单，或依赖磁盘配额的必需 `resources` 控制。
 
 Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_scope` 和 `hostname_scope` 选择 `private` 或 `inherit`。要为任务设置自定义主机名，使用 `hostname_scope = "private"` 和 `hostname = "agent-runner"`。沿用启动器的主机名视图时，使用 `hostname_scope = "inherit"` 并省略 `hostname`。`Sandbox` 和 `Executor` 都从所选 profile 读取这些设置。 [隔离视图](policy.md#隔离视图)
 
 | 参数 | 作用 |
 |---|---|
 | `profile` | Runtime 注册表名称，默认为 `python-code`。 |
-| `workspace`、`agent_state` | 可信调用方提供的绝对目录。仅在策略执行字段引用相应变量时必需。 |
+| `workspace`、`agent_root` | 可信调用方提供的绝对目录。仅在策略执行字段引用相应变量时必需。 |
 | `argv` | 非空字符串列表或元组。裸命令使用最终任务环境的 `PATH`。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
 | `env` | 当前任务的字符串映射。策略在 `identity.environment` 显式固定的值受保护。 |

@@ -366,7 +366,7 @@ mod tests {
         fs::write(root.join("write-file"), b"write").unwrap();
         let context = CompileContext {
             workspace: root.clone(),
-            home: root.clone(),
+            agent_root: root.clone(),
             job_scratch: root.join("scratch"),
             uid: unsafe { libc::getuid() },
         };

@@ -36,7 +36,7 @@ def _working_directory(value):
     path = text
     if text.startswith("${"):
         variable, separator, suffix = text.partition("/")
-        if variable not in ("${WORKSPACE}", "${AGENT_STATE}", "${SANDBOX_TMP}"):
+        if variable not in ("${WORKSPACE}", "${AGENT_ROOT}", "${SANDBOX_TMP}"):
             raise ValueError("cwd contains an unknown or malformed policy path variable")
         path = separator + suffix
     elif not text.startswith("/"):
@@ -133,13 +133,13 @@ def _job_fields(*, cwd=None, env=None, timeout=None, max_output_bytes=None,
 class Sandbox:
     """Run commands under one explicitly selected trusted policy."""
 
-    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_state=None):
+    def __init__(self, *, profile=DEFAULT_PROFILE, workspace=None, agent_root=None):
         self._profile = _text(profile, "profile registry name")
         if not self._profile:
             raise ValueError("profile registry name must be nonempty")
         self._source_path = None
         self._bindings = {}
-        for name, value in (("workspace", workspace), ("agent_state", agent_state)):
+        for name, value in (("workspace", workspace), ("agent_root", agent_root)):
             if value is not None:
                 self._bindings[name] = _absolute_path(value, name)
         self._client = None
@@ -148,12 +148,12 @@ class Sandbox:
         self._run_lock = threading.Lock()
 
     @classmethod
-    def from_file(cls, path, *, workspace=None, agent_state=None):
+    def from_file(cls, path, *, workspace=None, agent_root=None):
         """Use a caller-selected, complete v1 TOML document."""
         selected = _text(os.fspath(path), "policy path")
         if not selected:
             raise ValueError("policy path must be nonempty")
-        sandbox = cls(workspace=workspace, agent_state=agent_state)
+        sandbox = cls(workspace=workspace, agent_root=agent_root)
         sandbox._source_path = Path(selected).absolute()
         return sandbox
 

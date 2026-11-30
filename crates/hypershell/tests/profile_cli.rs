@@ -92,7 +92,7 @@ fn bundled_profiles_validate_complete_documents_without_kernel_probes() {
         "agent-base",
         "hermes",
         "openclaw",
-        "jiuwen-swarm",
+        "jiuwenswarm",
     ] {
         let entry = entries
             .as_array()
@@ -139,7 +139,7 @@ fn profile_show_exposes_complete_standalone_sources() {
         "agent-base",
         "hermes",
         "openclaw",
-        "jiuwen-swarm",
+        "jiuwenswarm",
     ] {
         let output = fixture.run(&["profile", "show", name, "--json"]);
         assert!(output.status.success());
@@ -249,11 +249,19 @@ fn policy_check_rejects_the_removed_linux_backend_table() {
 }
 
 #[test]
-fn builtin_names_win_over_user_and_project_files_and_unknown_names_never_read_cwd() {
+fn user_profiles_shadow_builtins_and_unknown_names_never_read_cwd() {
     let fixture = Fixture::new();
-    fixture.write("config/hypershell/profiles/python-code.toml", "not TOML [");
-    fixture.write("python-code", "not TOML [");
-    assert!(fixture.validate("python-code").status.success());
+    // A user registry copy wins over the bundled profile of the same name:
+    // `profile init NAME` personalizes the template under its own name.
+    fixture.write(
+        "config/hypershell/profiles/python-code.toml",
+        &source("python-code-personal"),
+    );
+    let result = fixture.validate("python-code");
+    assert!(result.status.success());
+    assert_eq!(json(&result)["origin"], "user");
+    // Unknown names are still refused, and the working directory is never
+    // consulted for profile lookup.
     fixture.write("unknown", &source("impostor"));
     let result = fixture.validate("unknown");
     assert_eq!(result.status.code(), Some(126));
@@ -392,10 +400,14 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
     assert!(!text.contains("extends"), "{text}");
     assert!(fixture.validate("scaffold").status.success());
 
-    // Built-in names are reserved and existing files are never overwritten.
+    // A built-in name may be shadowed only by a copy of itself.
+    assert!(fixture
+        .run(&["profile", "init", "python-code"])
+        .status
+        .success());
     assert_eq!(
         fixture
-            .run(&["profile", "init", "python-code"])
+            .run(&["profile", "init", "python-code", "--from", "hermes"])
             .status
             .code(),
         Some(126)
@@ -404,6 +416,209 @@ fn profile_init_scaffolds_editable_profile_and_refuses_overwrite() {
         fixture.run(&["profile", "init", "scaffold"]).status.code(),
         Some(126)
     );
+}
+
+#[test]
+fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
+    let fixture = Fixture::new();
+    let workspace = fixture.root.join("agent-root");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let created = fixture.run(&[
+        "profile",
+        "init",
+        "bound",
+        "--from",
+        "hermes",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${WORKSPACE}"), "{text}");
+    assert!(text.contains(workspace.to_str().unwrap()), "{text}");
+    // The hermes template opts into script interpretation and puts the
+    // wrapper's bin directory on PATH, so the copy is runnable as-is.
+    assert!(text.contains("script_launch = \"interpret\""), "{text}");
+    assert!(text.contains("hermes-agent/.hermes/bin"), "{text}");
+    assert!(fixture.validate("bound").status.success());
+
+    // A relative path is refused instead of silently producing a broken copy.
+    let refused = fixture.run(&[
+        "profile",
+        "init",
+        "relpath",
+        "--from",
+        "hermes",
+        "--workspace",
+        "relative/path",
+    ]);
+    assert_eq!(refused.status.code(), Some(126));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("absolute"), "{stderr}");
+}
+
+#[test]
+fn profile_init_hermes_shadows_the_builtin_and_runs_under_its_own_name() {
+    let fixture = Fixture::new();
+    // The conventional root exists in the fixture HOME: init binds it.
+    std::fs::create_dir_all(fixture.root.join("home/.hermes")).unwrap();
+    let created = fixture.run(&["profile", "init", "hermes", "--json"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(report["profile"], "hermes");
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        fixture.root.join("home/.hermes").to_str().unwrap()
+    );
+    // The bare name now selects the personalized user copy, not the
+    // built-in template: the generated file carries the literal agent root.
+    let shown = json(&fixture.validate("hermes"));
+    assert_eq!(shown["origin"], "user");
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(
+        text.contains(fixture.root.join("home/.hermes").to_str().unwrap()),
+        "{text}"
+    );
+}
+
+#[test]
+fn jiuwen_swarm_template_personalizes_with_state_root_and_project_venv() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.root.join("home/.jiuwenswarm")).unwrap();
+    let created = fixture.run(&["profile", "init", "jiuwenswarm", "--json"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let report = json(&created);
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        fixture.root.join("home/.jiuwenswarm").to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // State root bound literally; the task workspace stays runtime-bound and
+    // resolves the project venv through PATH; the wrapper launches through
+    // its shebang interpreter.
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(text.contains("${WORKSPACE}/.venv/bin"), "{text}");
+    assert!(text.contains("script_launch = \"interpret\""), "{text}");
+    assert!(text.contains("${WORKSPACE}"), "{text}");
+    assert!(fixture.validate("jiuwenswarm").status.success());
+}
+
+#[test]
+fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
+    let fixture = Fixture::new();
+    // The fixture HOME is root/home; the hermes convention ~/.hermes does
+    // not exist yet, so init keeps ${AGENT_ROOT} unbound and says so.
+    // ${WORKSPACE} stays runtime-bound either way: it is the task directory.
+    let unbound = fixture.run(&["profile", "init", "unbound", "--from", "hermes", "--json"]);
+    assert!(
+        unbound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unbound.stderr)
+    );
+    let report = json(&unbound);
+    assert!(report.get("agent_root").is_none());
+    assert!(report.get("workspace").is_none());
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(text.contains("${WORKSPACE}"), "{text}");
+
+    // Once the conventional root exists, init binds ${AGENT_ROOT} to the
+    // literal while ${WORKSPACE} stays runtime-bound.
+    let agent_root = fixture.root.join("home/.hermes");
+    std::fs::create_dir_all(&agent_root).unwrap();
+    let bound = fixture.run(&["profile", "init", "hinted", "--from", "hermes", "--json"]);
+    assert!(
+        bound.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bound.stderr)
+    );
+    let report = json(&bound);
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        agent_root.to_str().unwrap()
+    );
+    assert!(report.get("workspace").is_none());
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${AGENT_ROOT}"), "{text}");
+    assert!(text.contains(agent_root.to_str().unwrap()), "{text}");
+    assert!(text.contains("${WORKSPACE}"), "{text}");
+    assert!(fixture.validate("hinted").status.success());
+
+    // --agent-root overrides the template convention.
+    let custom = fixture.root.join("custom-agent");
+    std::fs::create_dir_all(&custom).unwrap();
+    let forced = fixture.run(&[
+        "profile",
+        "init",
+        "forced",
+        "--from",
+        "hermes",
+        "--agent-root",
+        custom.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let report = json(&forced);
+    assert_eq!(
+        report["agent_root"].as_str().unwrap(),
+        custom.to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(custom.to_str().unwrap()), "{text}");
+    assert!(!text.contains(agent_root.to_str().unwrap()), "{text}");
+
+    // --workspace still pins the task directory when the user wants it in
+    // the file instead of runtime-bound.
+    let pinned = fixture.root.join("pinned-workspace");
+    std::fs::create_dir_all(&pinned).unwrap();
+    let pinned_run = fixture.run(&[
+        "profile",
+        "init",
+        "pinned",
+        "--from",
+        "hermes",
+        "--workspace",
+        pinned.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        pinned_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned_run.stderr)
+    );
+    let report = json(&pinned_run);
+    assert_eq!(
+        report["workspace"].as_str().unwrap(),
+        pinned.to_str().unwrap()
+    );
+    let path = report["path"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("${WORKSPACE}"), "{text}");
 }
 
 #[test]

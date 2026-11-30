@@ -252,9 +252,11 @@ pub fn init(
     output: &mut impl Write,
     name: &OsStr,
     from: Option<&OsStr>,
+    workspace: Option<&OsStr>,
+    agent_root: Option<&OsStr>,
     json: bool,
 ) -> io::Result<ExitCode> {
-    let report = match crate::profile::init(name, from) {
+    let report = match crate::profile::init(name, from, workspace, agent_root) {
         Ok(report) => report,
         Err(error) => return reject(error),
     };
@@ -269,6 +271,11 @@ pub fn init(
             report.from,
             report.origin
         )?;
+        if let Some(notes) = &report.binding_notes {
+            for note in notes {
+                writeln!(output, "{note}")?;
+            }
+        }
         writeln!(
             output,
             "Validate with `hypershell policy check {}`.",

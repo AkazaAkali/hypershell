@@ -36,9 +36,31 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).
 
+Run an AI agent: verified launch templates are bundled for JiuwenSwarm and the Hermes agent CLI. One command scaffolds a personalized profile, and the launch directory stays the agent's writable task workspace, so the habitual command works from any project directory.
+
+JiuwenSwarm executes in-process (no gateway delegation) but derives both its data root and its `~/.config` sidecar from HOME. The template redirects HOME into the state root — a fake home — so every home-derived path stays inside the one granted tree while the project workspace stays writable and the project's `.venv` resolves the CLI. `jiuwenswarm-start` launches the whole service stack — the web UI is the normal access path, the CLI is secondary:
+
+```bash
+hypershell profile init jiuwenswarm
+cd /path/to/project && hypershell run --profile jiuwenswarm -- jiuwenswarm-start
+```
+
+The Hermes template binds the agent's service tree through the `agent_root = "~/.hermes"` convention:
+
+```bash
+hypershell profile init hermes
+cd /path/to/project && hypershell run --profile hermes -- hermes ...
+```
+
+The personalized copy shadows the bundled template under its own name; `profile list` shows both origins.
+
+**Confining the agent, not just its CLI.** Agent CLIs are often thin clients that delegate tool execution to a long-lived, unsandboxed gateway over a unix socket inside the agent root — a channel filesystem grants alone cannot close (the socket lives in an authorized directory). The bundled template closes it: `[syscalls] session_control = true` allows the CLI to self-start the gateway as its own child, which lands inside the sandbox. Stop the host gateway for the duration of the run (for a systemd user service, `systemctl --user stop hermes-gateway`, then start it again afterwards) and the whole agent — model loop and every tool call — executes inside the sandbox, reusing the system-installed agent environment with no extra bootstrap. A private-home variant without the stop window is kept as a commented option in the template header. Verified end to end: `write_file` outside the grants fails with EROFS. Details and the full evidence chain are in [agent delegation](docs/agent-delegation.md).
+
+Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
+
 Build the requested release packages with `python tools/build_release.py --artifacts rpm deb wheel`. On Linux, install the matching RPM or DEB before running the SDK example. On Ubuntu 24.04, use the opt-in AppArmor package if the default policy blocks user namespaces. [Package installation and verification](docs/deployment.md#packaging-and-verification)
 
-Install the Python SDK in a virtualenv and run a minimal sandbox:
+Install the Python SDK and run a minimal sandbox:
 
 ```bash
 python3 -m venv .venv
@@ -62,7 +84,7 @@ See [Python SDK](docs/python-sdk.md) for the API and phase support.
 - [CLI](docs/cli.md), [Python SDK](docs/python-sdk.md), [protocol](docs/protocol.md), [policy](docs/policy.md)
 - [Security and vulnerability reports](SECURITY.md), [enforcement](docs/enforcement.md), [lifecycle](docs/lifecycle.md)
 - [Filesystem](docs/filesystem.md), [network](docs/network.md), [PTY](docs/pty.md), [audit](docs/audit.md), [learn](docs/learn.md)
-- [cgroup delegation](docs/cgroup-delegate.md), [Zygote template](docs/zygote-template.md), [architecture](docs/architecture-current.md)
+- [Agent delegation](docs/agent-delegation.md), [cgroup delegation](docs/cgroup-delegate.md), [Zygote template](docs/zygote-template.md), [architecture](docs/architecture-current.md)
 - [Deployment and packaging](docs/deployment.md), [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md)
 
 Hypershell is licensed under [Apache-2.0](LICENSE). Third-party components retain their own licenses.

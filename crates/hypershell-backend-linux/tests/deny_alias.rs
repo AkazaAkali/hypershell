@@ -45,7 +45,7 @@ fn bind_alias_stays_accessible_until_its_path_is_denied() {
     let context = CompileContext {
         workspace,
         job_scratch: root,
-        home: PathBuf::new(),
+        agent_root: PathBuf::new(),
         uid,
     };
     let launcher = Launcher::new().unwrap();

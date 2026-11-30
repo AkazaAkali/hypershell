@@ -79,6 +79,9 @@ pub(crate) struct NamespacePlan {
     gid_map: Vec<u8>,
     isolation: libc::c_int,
     hostname: Option<String>,
+    /// Old-root staging path for the procfs visibility bind, computed in
+    /// the parent: the trusted child path must not allocate.
+    proc_staging: CString,
 }
 
 #[repr(C)]
@@ -236,6 +239,19 @@ impl NamespacePlan {
         plan.deny_mounts = deny_mounts;
         plan.isolation = isolation;
         plan.hostname = hostname;
+        // Unique per launch, not per process: one launcher process serves
+        // concurrent jobs (worker threads, parallel tests), and a shared
+        // staging path would race their bind/move pairs. The child path
+        // stays allocation-free: only the parent builds this.
+        static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        plan.proc_staging = CString::new(format!(
+            "/tmp/hypershell-proc-{}-{}",
+            std::process::id(),
+            sequence
+        ))
+        .map_err(|_| invalid("procfs staging path contains an interior NUL"))?;
         Ok(plan)
     }
 
@@ -292,6 +308,7 @@ impl NamespacePlan {
             gid_map: format!("{gid} {gid} 1\n").into_bytes(),
             isolation: 0,
             hostname: None,
+            proc_staging: c"/tmp/hypershell-proc".to_owned(),
         })
     }
 
@@ -318,7 +335,14 @@ impl NamespacePlan {
     }
 
     pub(super) fn devices_report(&self) -> serde_json::Value {
-        self.devices.report()
+        let mut report = self.devices.report();
+        if let Some(report) = report.as_object_mut() {
+            report.insert(
+                "private_procfs".into(),
+                serde_json::Value::from(self.private_pid()),
+            );
+        }
+        report
     }
 
     pub(crate) fn directory_grant_counts(&self) -> Vec<(String, usize)> {
@@ -422,6 +446,91 @@ impl NamespacePlan {
 
     pub(crate) unsafe fn install_capabilities(&self) -> Result<(), i32> {
         unsafe { crate::identity::install_capabilities(self.cap_mask) }
+    }
+
+    /// Mount the private read-only procfs from the workload branch, after
+    /// pid_namespace::enter made this task a member of the namespace (pid
+    /// >= 2). The kernel refuses new procfs instances from the task that
+    /// only unshared CLONE_NEWPID (it has no PID there), and from any task
+    /// outside the namespace. Runs before the capability drop and Landlock
+    /// restriction so the mount and its ruleset entry both succeed.
+    ///
+    /// Read-only keeps /proc/sys untouchable; the pid namespace bounds the
+    /// process list to the task's own processes. Residual risk in the same
+    /// class as unrestricted host networking: /proc/net exposes host socket
+    /// tables there, which the network grant treats as observation rather
+    /// than traffic. Masking is not compositional (/proc/<pid>/net exists
+    /// per pid), so it is not attempted.
+    pub(super) unsafe fn mount_procfs(&self, ruleset: Option<RawFd>) -> Result<(), i32> {
+        if !self.private_pid() {
+            return Ok(());
+        }
+        const MOUNT_ATTR_NOEXEC: u64 = 8;
+        unsafe {
+            // Create the instance through the new mount API: the legacy
+            // mount(2) path applies mount_too_revealing-style checks in
+            // addition to the fs_context permission, and refuses this
+            // unprivileged task even though fsopen/fsconfig pass. The
+            // superblock is keyed to this task's pid namespace, so it lists
+            // exactly the task's own processes.
+            let context = cvt(libc::syscall(libc::SYS_fsopen, c"proc".as_ptr(), 1))? as RawFd;
+            let created = libc::syscall(
+                libc::SYS_fsconfig,
+                context,
+                6,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<libc::c_char>(),
+                0,
+            );
+            let attributes =
+                MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
+            let mounted = if created < 0 {
+                Err(errno())
+            } else {
+                cvt(libc::syscall(libc::SYS_fsmount, context, 1, attributes))
+            };
+            let create_error = if created < 0 { errno() } else { 0 };
+            libc::close(context);
+            let mount = mounted? as RawFd;
+            if create_error != 0 {
+                return Err(create_error);
+            }
+            let attached = (|| -> Result<(), i32> {
+                let target = cvt(
+                    libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) as libc::c_long,
+                )? as RawFd;
+                let moved = cvt(libc::syscall(
+                    libc::SYS_move_mount,
+                    mount,
+                    c"".as_ptr(),
+                    target,
+                    c"".as_ptr(),
+                    MOVE_MOUNT_EMPTY,
+                ));
+                libc::close(target);
+                moved.map(|_| ())
+            })();
+            libc::close(mount);
+            attached?;
+            // Cover the fresh mount in the ruleset before restriction.
+            let opened = libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            if opened < 0 {
+                let error = errno();
+                libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH);
+                return Err(error);
+            }
+            let rule = super::landlock::add_device_path(
+                ruleset.unwrap_or(-1),
+                opened,
+                super::landlock::DeviceAccess::Tree,
+                self.landlock_abi,
+            );
+            libc::close(opened);
+            if ruleset.is_some() {
+                rule?;
+            }
+            Ok(())
+        }
     }
 
     pub(crate) fn private_pid(&self) -> bool {
@@ -753,6 +862,78 @@ impl NamespacePlan {
             }
             self.devices
                 .install(root, landlock, self.landlock_abi, mask_source)?;
+            if self.private_pid() {
+                // Pre-create the mountpoint: the scaffold root is sealed
+                // read-only right after this. The mount itself happens in
+                // the workload branch (mount_procfs), where the task is a
+                // member of the private pid namespace and the kernel
+                // accepts a new procfs instance from it.
+                self.devices.create_proc_directory(root)?;
+                // A new procfs instance cannot be created before the
+                // pivot (the unshare caller has no PID in the namespace
+                // yet) and the workload's fsmount is only permitted when a
+                // procfs mount is already visible in the namespace
+                // (mnt_already_visible). Bridge both: bind the host procfs
+                // recursively in the old root, move that bind onto the
+                // scaffold mountpoint, and let the workload's fresh
+                // read-only procfs cover it at the same path. The covered
+                // bind pins the host superblock but has no reachable path,
+                // and the workload holds no capability to unmount its
+                // covering instance.
+                // The staging path is per-launcher-process (computed in
+                // the parent, allocation-free here): concurrent launchers
+                // cannot collide, and sequential children of one launcher
+                // reuse it strictly in turn.
+                let staging = self.proc_staging.as_c_str();
+                libc::mkdir(c"/tmp".as_ptr(), 0o755);
+                cvt(libc::mkdir(staging.as_ptr(), 0o000) as libc::c_long).or_else(|error| {
+                    if error == libc::EEXIST {
+                        // Fail closed: the only tolerable pre-existing entry
+                        // is our own directory left over from a crashed run
+                        // (same uid, real directory). A hostile local user
+                        // who pre-created the name — possibly a symlink, so
+                        // the bind would follow it — gets refused instead of
+                        // hosting the host-procfs bind.
+                        let mut existing: libc::stat = std::mem::zeroed();
+                        let inspected = libc::fstatat(
+                            libc::AT_FDCWD,
+                            staging.as_ptr(),
+                            &mut existing,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        );
+                        if inspected == 0
+                            && existing.st_mode & libc::S_IFMT == libc::S_IFDIR
+                            && existing.st_uid == libc::getuid()
+                        {
+                            Ok(0)
+                        } else {
+                            Err(libc::EEXIST)
+                        }
+                    } else {
+                        Err(error)
+                    }
+                })?;
+                cvt(libc::mount(
+                    c"/proc".as_ptr(),
+                    staging.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                ) as libc::c_long)?;
+                let moved = cvt(libc::syscall(
+                    libc::SYS_move_mount,
+                    libc::AT_FDCWD,
+                    staging.as_ptr(),
+                    root,
+                    c"proc".as_ptr(),
+                    0,
+                ));
+                // The staging bind only serves the move; on either outcome
+                // the old-root scratch path disappears with the pivot.
+                libc::umount2(staging.as_ptr(), libc::MNT_DETACH);
+                libc::rmdir(staging.as_ptr());
+                moved.map(|_| ())?;
+            }
             if needs_mask_file {
                 cvt(libc::unlinkat(root, mask_source.as_ptr(), 0) as libc::c_long)?;
             }
@@ -1502,7 +1683,7 @@ mod tests {
         let context = CompileContext {
             workspace: root.join("workspace"),
             job_scratch: root.join("scratch"),
-            home: root.join("home"),
+            agent_root: root.join("home"),
             uid: unsafe { libc::getuid() },
         };
         let source = super::super::plan::test_policy_source(
@@ -1554,7 +1735,7 @@ mod tests {
                 &CompileContext {
                     workspace: root.join("workspace"),
                     job_scratch: root.clone(),
-                    home: root.join("home"),
+                    agent_root: root.join("home"),
                     uid: unsafe { libc::geteuid() },
                 },
                 None,

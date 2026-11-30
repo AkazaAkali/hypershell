@@ -1,12 +1,75 @@
-# Hermes application compatibility has not been verified.
+# Verified launcher template for the Hermes agent CLI.
+#
+# Two trusted directories, two roles:
+#
+#   ${AGENT_ROOT}  the agent's service tree: install, venv, credentials,
+#                  memory. The CLI never binds it at run time; `profile
+#                  init` materializes it from the metadata agent_root
+#                  convention below (~/.hermes) into a literal in your
+#                  personalized copy, or the SDK binds it per registration.
+#   ${WORKSPACE}   the task directory the agent works in: bound at run
+#                  time to the launch directory by default, or to an
+#                  explicit --workspace.
+#
+# Personalize with one command (no manual edits) — the copy shadows this
+# built-in under its own name, so the bare `--profile hermes` selects it:
+#
+#   hypershell profile init hermes
+#   cd /path/to/project
+#   hypershell run --profile hermes -- hermes ...
+#
+# The copy binds ${AGENT_ROOT} to your literal agent root (when ~/.hermes
+# exists; --agent-root overrides it) and keeps ${WORKSPACE} runtime-bound,
+# so the agent starts in the project directory and can write there, while
+# everything outside the two grants is read-only or invisible. PATH above
+# resolves the bare `hermes` wrapper under ${AGENT_ROOT}, and script_launch
+# trusts its shebang interpreter so the wrapper needs no explicit /bin/sh.
+#
+# HOME is inherited because the Hermes bootstrap resolves its root from it;
+# filesystem grants still exclude everything outside ${AGENT_ROOT} and
+# ${WORKSPACE}. Interactive TUI sessions need a terminal and are out of
+# scope for the captured-output CLI; use non-interactive subcommands
+# (serve, --version).
+#
+# Confining the AGENT, not just the CLI (see docs/agent-delegation.md):
+# the Hermes CLI is a client; by default it attaches through the gateway
+# unix socket in the agent root to a long-lived UNSANDBOXED gateway, and
+# every tool call (write_file, terminal, ...) executes there with full
+# user privileges — the sandbox would then constrain nothing. Two ways
+# to close that channel, both needing [syscalls] session_control = true
+# (the self-started gateway daemonizes with setsid; the launcher already
+# gave the payload its own session, so lifting the denial is safe):
+#
+# A. Shared home, zero bootstrap (default): stop the host gateway before
+#    the sandboxed run (e.g. `systemctl --user stop hermes-gateway`),
+#    then `hypershell run --profile hermes -- hermes ...`. Finding no
+#    socket, the CLI self-starts a gateway as its own child, reusing the
+#    system-installed environment (no downloads), and the gateway dies
+#    with the sandbox's pid namespace when the run finishes. Restart the
+#    gateway service afterwards. Cost: the host gateway (and its
+#    sessions/channels) is down for the duration; one sandboxed instance
+#    at a time. Verified: a write to /home/arron is denied EROFS while
+#    ~/.hermes stays writable by policy.
+#
+# B. Private home, no downtime: uncomment HERMES_HOME below. First run
+#    bootstraps ~550 MB of Python dependencies into ${AGENT_ROOT}/
+#    sandbox-home; on a slow link to PyPI, bootstrap once outside the
+#    sandbox with the same path (identical path, so the sandbox reuses
+#    it) and bridge a mirror via pip.conf (Hermes forwards index-url to
+#    uv automatically). Copy config.yaml, auth.json and .env into the
+#    private home yourself, and strip channel bot tokens (WEIXIN_TOKEN
+#    etc.) from its .env — a sandboxed gateway cannot hold a token the
+#    host gateway already owns.
+
 
 version = 1
 
 [metadata]
 name = "hermes"
-description = "Linux isolation template for Hermes"
+description = "Linux isolation template for the Hermes agent CLI"
 labels = ["agent", "runtime", "hermes"]
 owner = "hypershell"
+agent_root = "~/.hermes"
 
 [runtime]
 backend = "linux.process"
@@ -18,18 +81,22 @@ preferred_backends = []
 [identity]
 mode = "unprivileged"
 clear_environment = true
-inherit_environment = ["LANG", "LC_ALL"]
+inherit_environment = ["LANG", "LC_ALL", "HOME", "TERM"]
 umask = 0o077
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
-PATH = "/usr/local/bin:/usr/bin:/bin"
+PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
 TMPDIR = "${SANDBOX_TMP}"
+# Mode B (private home, no downtime) — see the header comment:
+# HERMES_HOME = "${AGENT_ROOT}/sandbox-home"
 
 [filesystem]
-read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
-read_only_if_exists = ["/lib64"]
-read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
+# /etc/resolv.conf commonly symlinks to the systemd-resolved stub; the
+# link target needs its own grant (see docs/network.md for the whole story).
+read_only_if_exists = ["/lib64", "/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf"]
+read_write = ["${AGENT_ROOT}", "${WORKSPACE}", "${SANDBOX_TMP}"]
 deny = []
 devices_default = "allow"
 devices_allow = []
@@ -48,6 +115,9 @@ add = []
 preset = "agent-default"
 additional_deny = []
 action = "errno"
+# The self-started gateway daemonizes with setsid; the launcher already
+# gave the payload its own session, so lifting the denial is safe.
+session_control = true
 notify = []
 
 [resources]
@@ -57,12 +127,13 @@ swap_max = "0B"
 pids_max = 128
 open_files_max = 256
 disk_max = "2GiB"
-wall_time = "5m"
+wall_time = "24h"
 stdout_max = "1MiB"
 stderr_max = "1MiB"
 
 [execution]
 process_model = "fresh"
+script_launch = "interpret"
 
 [workspace]
 mode = "none"

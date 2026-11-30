@@ -37,7 +37,7 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
 pub struct CompileContext {
     pub workspace: PathBuf,
     pub job_scratch: PathBuf,
-    pub home: PathBuf,
+    pub agent_root: PathBuf,
     pub uid: u32,
 }
 
@@ -220,6 +220,12 @@ pub struct TaskPolicy {
     pub ipc_private: bool,
     pub uts_private: bool,
     pub hostname: Option<String>,
+    /// Opt-in from [execution] script_launch = "interpret": a #! script as
+    /// argv[0] launches through its shebang interpreter (fd-verified) with
+    /// the script as an argument — the same trust shape as a caller-written
+    /// "/bin/sh SCRIPT". Default false keeps the fail-closed ScriptPath
+    /// refusal for scripts under shared directory grants.
+    pub interpret_scripts: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]

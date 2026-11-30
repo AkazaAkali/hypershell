@@ -376,8 +376,17 @@ fn job_tree_pids(client: &mut Client, job: &Started) -> Vec<u32> {
             }
         }
     }
-    let info = client.request(json!({"type":"job.inspect", "job_id":job.id}));
-    expect_type(&info, "job.info");
+    // The PID is published only after the exec handshake; a fresh job may
+    // briefly report none, so poll instead of racing the unwrap.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let info = loop {
+        let info = client.request(json!({"type":"job.inspect", "job_id":job.id}));
+        expect_type(&info, "job.info");
+        if info["pid"].as_u64().is_some() || Instant::now() > deadline {
+            break info;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let mut pids = Vec::new();
     descendants(info["pid"].as_u64().unwrap() as u32, &mut pids);
     pids

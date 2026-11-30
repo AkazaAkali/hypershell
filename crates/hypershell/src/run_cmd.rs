@@ -19,8 +19,8 @@ use std::{
 
 use hypershell_core::{
     audit::{AuditEvent, Context},
-    backend::BackendProbe,
-    execution::{ExecutionBackend, ExecutionError, JobSpec, Runtime, TerminationReason},
+    backend::{BackendProbe, JobTerminal},
+    execution::{ExecutionBackend, ExecutionError, JobHandle, JobSpec, Runtime, TerminationReason},
 };
 
 use crate::{audit::Audit, profile};
@@ -478,6 +478,26 @@ fn run_inner(
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
+    // An interactive terminal expects a TUI-capable payload console: the
+    // backend gives the job a PTY as its controlling terminal and this
+    // frontend forwards keyboard input and mirrors output while it runs.
+    // Pipes and files keep managed capture, and a declared output limit
+    // forces capture regardless — see the launcher.
+    let interactive = unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1
+            && libc::isatty(libc::STDOUT_FILENO) == 1
+            && libc::isatty(libc::STDERR_FILENO) == 1
+    };
+    // Fail closed before touching stdin: read_bounded_stdin would block on a
+    // tty waiting for EOF, and the PTY branch ignores pre-read stdin bytes
+    // (the payload's fd 0 is the PTY slave) — a silently dropped payload.
+    if stdin && interactive {
+        writeln!(
+            error_output,
+            "hypershell: --stdin cannot be combined with an interactive terminal session"
+        )?;
+        return Ok(exit_status(126));
+    }
     let stdin = if stdin {
         Some(read_bounded_stdin()?)
     } else {
@@ -491,7 +511,16 @@ fn run_inner(
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
     job.stdin = stdin;
-    let result = run_job(&runtime, job, output, error_output, audit, &observation);
+    job.interactive_stdio = interactive;
+    let result = run_job(
+        &runtime,
+        job,
+        interactive,
+        output,
+        error_output,
+        audit,
+        &observation,
+    );
     runtime.shutdown().map_err(io::Error::other)?;
     result
 }
@@ -499,6 +528,7 @@ fn run_inner(
 fn run_job(
     runtime: &Runtime,
     job: JobSpec,
+    interactive: bool,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
     audit: &mut Audit,
@@ -552,6 +582,11 @@ fn run_job(
     let mut deadline = None;
     let mut cancellation_requested = false;
     let mut started = false;
+    let mut terminal_io = if interactive {
+        TerminalIo::start()
+    } else {
+        TerminalIo::disabled()
+    };
     let result = loop {
         // started_pid is published only after the successful exec handshake.
         // JobResult.pid alone is insufficient: setup failures also have a PID.
@@ -567,6 +602,12 @@ fn run_job(
             }
         }
         audit.pump()?;
+        // Pump unconditionally: the pump itself attaches the terminal handle
+        // once the worker publishes it (is_live gates nothing here — gating
+        // on it would never let the first attach happen).
+        if interactive {
+            terminal_io.pump(&handle, output)?;
+        }
         let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
         for (bit, signal) in [
             (INTERRUPT, libc::SIGINT),
@@ -627,9 +668,16 @@ fn run_job(
             }
         }
     }
-    let stdout_result = output
-        .write_all(&result.stdout)
-        .and_then(|()| output.flush());
+    // Terminal jobs stream their console live through the mirror; the
+    // captured copy would duplicate every byte. A job that never attached a
+    // terminal (PTY allocation refused, output limit declared) keeps the
+    // captured end-of-job delivery.
+    let stdout_result = if interactive && terminal_io.is_live() {
+        terminal_io.finish();
+        Ok(())
+    } else {
+        output.write_all(&result.stdout).and_then(|()| output.flush())
+    };
     let stderr_result = error_output
         .write_all(&result.stderr)
         .and_then(|()| error_output.flush());
@@ -737,5 +785,206 @@ fn read_bounded_stdin() -> io::Result<Vec<u8>> {
             )));
         }
         data.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Caller-side half of an interactive terminal job. While the job runs the
+/// caller's tty is switched to cbreak (unbuffered keys, no echo, signals
+/// intact), keyboard bytes are forwarded into the job's PTY, mirrored
+/// output is written through, and the window size follows the caller's.
+const PENDING_INPUT_CAP: usize = hypershell_core::protocol::MAX_JOB_STDIN_BYTES;
+
+struct TerminalIo {
+    handle: Option<std::sync::Arc<dyn JobTerminal>>,
+    tty: Option<TtyGuard>,
+    source: Option<StdinSource>,
+    pending: Vec<u8>,
+    window: (u16, u16),
+}
+
+impl TerminalIo {
+    fn disabled() -> Self {
+        Self {
+            handle: None,
+            tty: None,
+            source: None,
+            pending: Vec::new(),
+            window: (0, 0),
+        }
+    }
+    fn start() -> Self {
+        Self {
+            handle: None,
+            tty: TtyGuard::claim(libc::STDIN_FILENO),
+            source: StdinSource::open(),
+            pending: Vec::new(),
+            window: (0, 0),
+        }
+    }
+    fn is_live(&self) -> bool {
+        self.handle.is_some()
+    }
+    fn pump(&mut self, handle: &JobHandle, output: &mut InterruptibleWriter) -> io::Result<()> {
+        if self.handle.is_none() {
+            self.handle = handle.terminal();
+            if self.handle.is_some() {
+                self.refresh_window();
+            }
+        }
+        let Some(terminal) = self.handle.clone() else {
+            return Ok(());
+        };
+        if let Some(source) = self.source.as_mut() {
+            let mut chunk = [0u8; 4096];
+            loop {
+                // Bound the pending buffer: a scripted tty driver (expect,
+                // pexpect) can push keys far faster than a non-reading
+                // payload drains the PTY. Stop reading while full; the
+                // producer sees pipe backpressure and forwarding resumes
+                // once the payload consumes. Aligned with the protocol's
+                // MAX_JOB_STDIN_BYTES job-side cap.
+                if self.pending.len() >= PENDING_INPUT_CAP {
+                    break;
+                }
+                match source.read(&mut chunk) {
+                    Ok(0) => {
+                        self.source = None;
+                        break;
+                    }
+                    Ok(count) => {
+                        self.pending.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        // A closed or unusable caller stdin stops forwarding;
+                        // the job keeps running on its terminal.
+                        self.source = None;
+                        break;
+                    }
+                }
+            }
+        }
+        while !self.pending.is_empty() {
+            match terminal.write_input(&self.pending) {
+                Ok(0) => break,
+                Ok(written) => {
+                    let rest = self.pending.split_off(written);
+                    self.pending = rest;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mirrored = terminal.take_output();
+        if !mirrored.is_empty() {
+            output.write_all(&mirrored)?;
+            output.flush()?;
+        }
+        self.refresh_window();
+        Ok(())
+    }
+    fn finish(&mut self) {
+        // The caller tty is restored by the guard's Drop.
+        self.handle = None;
+    }
+    fn refresh_window(&mut self) {
+        let Some(terminal) = self.handle.clone() else {
+            return;
+        };
+        unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) == 0
+                && size.ws_col > 0
+                && size.ws_row > 0
+                && (size.ws_row, size.ws_col) != self.window
+            {
+                self.window = (size.ws_row, size.ws_col);
+                let _ = terminal.resize(size.ws_row, size.ws_col);
+            }
+        }
+    }
+}
+
+/// Cbreak mode for the caller's tty: unbuffered keys without echo, signals
+/// left enabled so Ctrl-C keeps its launcher cancellation semantics.
+struct TtyGuard {
+    fd: libc::c_int,
+    saved: libc::termios,
+}
+
+impl TtyGuard {
+    fn claim(fd: libc::c_int) -> Option<Self> {
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut saved) != 0 {
+                return None;
+            }
+            let mut cbreak = saved;
+            cbreak.c_lflag &= !(libc::ICANON | libc::ECHO);
+            // Raw-key passthrough the payload expects: CR stays CR (ICRNL
+            // would turn Enter into LF, which raw-mode TUIs do not bind as
+            // submit), output stays byte-exact (OPOST/ONLCR would double
+            // the CR of every mirrored TUI newline), and ^S/^Q reach the
+            // payload instead of pausing the caller's tty. ISIG stays on:
+            // Ctrl-C keeps its launcher cancellation semantics.
+            cbreak.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR | libc::IXON);
+            cbreak.c_oflag &= !libc::OPOST;
+            cbreak.c_cc[libc::VMIN as usize] = 1;
+            cbreak.c_cc[libc::VTIME as usize] = 0;
+            if libc::tcsetattr(fd, libc::TCSANOW, &cbreak) != 0 {
+                return None;
+            }
+            Some(Self { fd, saved })
+        }
+    }
+}
+
+impl Drop for TtyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSADRAIN, &self.saved);
+        }
+    }
+}
+
+/// Independent nonblocking descriptor for the caller's stdin, so the shared
+/// open file description is never switched into nonblocking mode.
+struct StdinSource {
+    fd: std::os::fd::OwnedFd,
+}
+
+impl StdinSource {
+    fn open() -> Option<Self> {
+        let path = crate::platform::stdio_reopen_path(libc::STDIN_FILENO)?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        Some(Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        })
+    }
+    fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        let count = unsafe { libc::read(self.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+        if count < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(count as usize)
+        }
     }
 }

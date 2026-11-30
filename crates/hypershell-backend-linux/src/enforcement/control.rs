@@ -21,11 +21,12 @@ pub struct LaunchControl {
     pub(super) timeout: Option<Duration>,
     pub(super) max_output_bytes: Option<u64>,
     pub(super) capture: bool,
+    pub(super) interactive_stdio: bool,
     stop: AtomicU8,
     signals: AtomicU8,
     pid: AtomicU32,
     started: Mutex<Option<Instant>>,
-    task: Option<Arc<TaskControl>>,
+    pub(super) task: Option<Arc<TaskControl>>,
 }
 
 impl LaunchControl {
@@ -34,6 +35,7 @@ impl LaunchControl {
             timeout,
             max_output_bytes,
             capture: true,
+            interactive_stdio: false,
             stop: AtomicU8::new(0),
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
@@ -44,6 +46,7 @@ impl LaunchControl {
     pub(crate) fn for_task(task: Arc<TaskControl>) -> Self {
         Self {
             task: Some(Arc::clone(&task)),
+            interactive_stdio: task.interactive_stdio(),
             ..Self::new(task.timeout(), Some(task.output_limit() as u64))
         }
     }
@@ -51,6 +54,16 @@ impl LaunchControl {
     pub(super) fn inherited() -> Self {
         Self {
             capture: false,
+            ..Self::new(None, None)
+        }
+    }
+    /// Managed capture with the caller's interactive request honored only
+    /// where it is safe; see the launcher's capture decision.
+    #[cfg(test)]
+    pub(crate) fn interactive() -> Self {
+        Self {
+            capture: false,
+            interactive_stdio: true,
             ..Self::new(None, None)
         }
     }

@@ -85,7 +85,7 @@ impl Fixture {
         let metadata = CompileContext {
             workspace: self.workspace.clone(),
             job_scratch: self.path.clone(),
-            home: PathBuf::new(),
+            agent_root: PathBuf::new(),
             uid: unsafe { libc::geteuid() },
         };
         let snapshot = Arc::new(

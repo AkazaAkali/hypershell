@@ -1,0 +1,131 @@
+# Verified launcher template for the JiuwenSwarm CLI.
+#
+# Three directories, three roles:
+#
+#   ${AGENT_ROOT}  the JiuwenSwarm state root (~/.jiuwenswarm): config,
+#                  sessions, logs, runtime sockets. The CLI never binds it
+#                  at run time; `profile init` materializes it from the
+#                  metadata agent_root convention into a literal in your
+#                  personalized copy.
+#   ${WORKSPACE}   the task directory (and, by the usual Python layout, the
+#                  project tree holding the .venv with jiuwenswarm
+#                  installed): bound at run time to the launch directory.
+#                  PATH below resolves `jiuwenswarm` from the project's
+#                  .venv/bin; a launch directory without one just skips
+#                  that PATH entry.
+#   ${SANDBOX_TMP} job-private temporary directory.
+#
+# Personalize with one command (no manual edits):
+#
+#   hypershell profile init jiuwenswarm
+#   cd /path/to/project
+#   hypershell run --profile jiuwenswarm -- jiuwenswarm-start
+#
+# jiuwenswarm-start launches the whole service stack (web UI on its usual
+# ports); the web interface is the normal access path, the CLI is secondary.
+#
+# The wrapper is a Python console script whose shebang points into the
+# project venv; script_launch trusts that interpreter, fd-verified. HOME is
+# inherited because the CLI resolves its state root from it. Model gateway
+# traffic uses host networking (see docs/network.md) and is not confined.
+#
+
+version = 1
+
+[metadata]
+name = "jiuwenswarm"
+description = "Linux isolation template for JiuwenSwarm"
+labels = ["agent", "runtime", "jiuwenswarm"]
+owner = "hypershell"
+agent_root = "~/.jiuwenswarm"
+
+[runtime]
+backend = "linux.process"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "capabilities.linux", "syscalls"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL", "TERM"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
+
+# HOME is redirected into the state root instead of inherited: the CLI
+# derives both its data root and its ~/.config sidecar from the home
+# directory, so pointing HOME at ${AGENT_ROOT} keeps every home-derived
+# path inside the one granted tree (a fake home, fail-closed for anything
+# else). JIUWENSWARM_DATA_DIR pins the real data root, which the CLI would
+# otherwise look up as $HOME/.jiuwenswarm.
+[identity.environment]
+PATH = "${WORKSPACE}/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
+HOME = "${AGENT_ROOT}"
+JIUWENSWARM_DATA_DIR = "${AGENT_ROOT}"
+# openjiuwen_runtime Settings() mkdirs these at import time (default /tmp/...).
+# Keep them inside the granted state tree instead of the read-only /tmp view.
+DEPLOY_DIR = "${AGENT_ROOT}/tmp/deploys"
+DIST_DIR = "${AGENT_ROOT}/tmp/dist"
+
+[filesystem]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
+# /etc/resolv.conf commonly symlinks to the systemd-resolved stub; the
+# link target needs its own grant (see docs/network.md for the whole story).
+read_only_if_exists = ["/lib64", "/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf"]
+read_write = ["${AGENT_ROOT}", "${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+devices_default = "allow"
+devices_allow = []
+
+[isolation]
+process_view = "private"
+ipc_scope = "private"
+hostname_scope = "private"
+# hostname = "hypershell-jiuwenswarm"
+
+[capabilities.linux]
+drop = ["ALL"]
+add = []
+
+[syscalls]
+preset = "agent-default"
+additional_deny = []
+action = "errno"
+notify = []
+
+[resources]
+cpu_max = "100%"
+memory_max = "2GiB"
+swap_max = "0B"
+pids_max = 128
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "24h"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+script_launch = "interpret"
+
+[workspace]
+mode = "none"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

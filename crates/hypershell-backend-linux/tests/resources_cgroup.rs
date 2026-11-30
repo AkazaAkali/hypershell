@@ -176,7 +176,7 @@ fn prepare_plan(
             &CompileContext {
                 workspace,
                 job_scratch: fixture.0.clone(),
-                home: PathBuf::new(),
+                agent_root: PathBuf::new(),
                 uid,
             },
             1,

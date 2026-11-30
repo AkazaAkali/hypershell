@@ -116,7 +116,7 @@ messages! {
         #[serde(default)]
         workspace: Option<PathBuf>,
         #[serde(default)]
-        agent_state: Option<PathBuf>,
+        agent_root: Option<PathBuf>,
     },
     PolicyForget("policy.forget", true) { instance_id: String, generation: u64 },
     JobRun("job.run", true) {
@@ -553,18 +553,18 @@ mod tests {
     fn policy_registration_requires_a_declaration_instead_of_a_snapshot() {
         let source = include_str!("../../../profiles/python-code.toml");
         let request: Request = serde_json::from_value(json!({
-            "id": 1, "type": "policy.register", "source": source, "agent_state": "/tmp",
+            "id": 1, "type": "policy.register", "source": source, "agent_root": "/tmp",
         }))
         .unwrap();
         let Message::PolicyRegister {
             source: Some(text),
-            agent_state,
+            agent_root,
             ..
         } = request.message
         else {
             panic!("unexpected message");
         };
-        assert_eq!(agent_state.as_deref(), Some(std::path::Path::new("/tmp")));
+        assert_eq!(agent_root.as_deref(), Some(std::path::Path::new("/tmp")));
         assert_eq!(
             PolicyDeclaration::parse(&text)
                 .unwrap()

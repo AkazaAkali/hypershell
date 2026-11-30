@@ -12,7 +12,7 @@ hypershell backend capabilities --profile python-code --workspace "$work" --json
 
 `policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --profile` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。
 
-`profile list` 列出内置和用户 registry Profile。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH` 创建完整 v1 文件。 `profile validate` 走相同声明校验。
+`profile list` 列出内置和用户 registry Profile（同名时用户副本优先于内置，`profile init NAME` 即以同名个性化内置模板）。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH] [--agent-root ABSOLUTE_PATH]` 创建完整 v1 文件。`--agent-root` 把模板的 `${AGENT_ROOT}` 占位符（agent 服务与配置树）钉成字面路径，省略时若模板的 `metadata.agent_root`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定；`--workspace` 把任务目录 `${WORKSPACE}` 也钉死，否则它在运行时绑定（默认为启动目录）。均不可用时保持占位符并打印说明。 `profile validate` 走相同声明校验。
 
 ## 运行命令
 
@@ -27,7 +27,7 @@ hypershell run --profile ./my-policy.toml --workspace "$work" \
 
 Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。Linux 的设备视图准备警告也会出现在运行报告中，实际安装后的设备警告可在 `run` 的 stderr 查看。
 
-Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`。
+Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权，并位于沙箱私有路径骨架上。若某个父目录同时通过目录授权暴露，脚本路径的目录项仍可能由宿主修改，直接启动会返回 `ScriptPath` 阶段错误和退出码 126。对工作区中的脚本，也可在任务命令中显式选择解释器，例如 `/usr/bin/bash ./task.sh`；或在策略中声明 `execution.script_launch = "interpret"`，使脚本按其 shebang 解释器启动（详见 [策略文档](policy.md)）。
 
 Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup v2 用户委托。委托设置见 [cgroup 委托](cgroup-delegate.md)。Linux 载荷退出后，CLI 回放有界 stdout/stderr。终止信号交由 Runtime 转发和回收。 `--audit-log` 将控制面 JSONL 审计追加到单独的文件且不打印指针行；省略时审计写入系统临时目录下的私有 0600 文件，stderr 仅打印一行 `hypershell: audit: <path>` 指针，文件保留交给临时目录的常规清理策略。
 
