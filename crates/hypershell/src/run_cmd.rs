@@ -782,6 +782,8 @@ fn read_bounded_stdin() -> io::Result<Vec<u8>> {
 /// caller's tty is switched to cbreak (unbuffered keys, no echo, signals
 /// intact), keyboard bytes are forwarded into the job's PTY, mirrored
 /// output is written through, and the window size follows the caller's.
+const PENDING_INPUT_CAP: usize = hypershell_core::protocol::MAX_JOB_STDIN_BYTES;
+
 struct TerminalIo {
     handle: Option<std::sync::Arc<dyn JobTerminal>>,
     tty: Option<TtyGuard>,
@@ -825,6 +827,15 @@ impl TerminalIo {
         if let Some(source) = self.source.as_mut() {
             let mut chunk = [0u8; 4096];
             loop {
+                // Bound the pending buffer: a scripted tty driver (expect,
+                // pexpect) can push keys far faster than a non-reading
+                // payload drains the PTY. Stop reading while full; the
+                // producer sees pipe backpressure and forwarding resumes
+                // once the payload consumes. Aligned with the protocol's
+                // MAX_JOB_STDIN_BYTES job-side cap.
+                if self.pending.len() >= PENDING_INPUT_CAP {
+                    break;
+                }
                 match source.read(&mut chunk) {
                     Ok(0) => {
                         self.source = None;
