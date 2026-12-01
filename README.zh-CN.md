@@ -36,7 +36,11 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
 
-运行 AI Agent：内置 JiuwenSwarm 与 Hermes agent CLI 两个验证过的启动模板。一条命令生成个性化 profile，启动目录保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行。
+## 运行 AI Agent
+
+内置 JiuwenSwarm 与 Hermes agent CLI 两个验证过的启动模板。一条命令生成个性化 profile，启动目录保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行。
+
+### JiuwenSwarm
 
 JiuwenSwarm 进程内执行（无网关委托），但数据根与 `~/.config` sidecar 都从 HOME 派生。模板把 HOME 重定向进状态根（fake home），使所有 HOME 派生路径收进唯一授权树，同时项目 workspace 保持可写、项目 `.venv` 解析出 CLI。`jiuwenswarm-start` 启动整个服务栈——Web 界面是常规访问方式，命令行为辅：
 
@@ -44,6 +48,8 @@ JiuwenSwarm 进程内执行（无网关委托），但数据根与 `~/.config` s
 hypershell profile init jiuwenswarm
 cd /path/to/project && hypershell run --profile jiuwenswarm -- jiuwenswarm-start
 ```
+
+### Hermes
 
 Hermes 模板通过 `agent_root = "~/.hermes"` 惯例绑定 agent 的服务与配置树：
 
@@ -56,7 +62,11 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 **罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] session_control = true` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
 
+### 沙箱保证的边界
+
 沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
+
+## Python SDK
 
 使用 `python tools/build_release.py --artifacts rpm deb wheel` 选择构建交付包。Linux 上先安装匹配版本的 RPM 或 DEB，再运行 SDK 示例。Ubuntu 24.04 默认策略阻止 user namespace 时，由管理员安装可选的 AppArmor 配套包。见[打包、安装与验收](docs/deployment.md#packaging-and-verification)。
 
