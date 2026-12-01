@@ -21,8 +21,7 @@ deferred and does not cover worker execution or network destination rules.
 
 Use a Python environment containing the built or installed SDK and a matching
 static Runtime. Run with an ordinary Linux UID and real systemd user cgroup v2
-delegation. See [delegation setup](../../docs/cgroup-delegate.md) and
-[namespace validation](../../docs/namespace-testing.md).
+delegation. See [delegation setup](../../docs/cgroup-delegate.md).
 
 ```sh
 systemd-run --user --wait --pipe --collect --setenv=PATH="$PATH" \
