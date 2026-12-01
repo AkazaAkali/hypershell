@@ -17,7 +17,7 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 | macOS 26 arm64 | Native Seatbelt runtime |
 | Windows 11 x64 | MXC process containers with launch-time policy; Job Object supervision |
 
-Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md) and [P0 validation](docs/policy-v1-p0.md).
+Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md).
 
 The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
 

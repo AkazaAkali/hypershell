@@ -25,4 +25,4 @@ Core 先检查后端标识、最低隔离边界和必需控制。后端负责检
 
 Linux Process 是本阶段的普通用户执行主线。macOS 能独立探测 Seatbelt，并报告私有 namespace 等要求的支持缺口。用户声明无法由所选后端落实时，执行在启动前失败。MicroVM 名称可用于 Schema 校验和最低边界要求。
 
-构建和验证命令见 [P0 验收记录](policy-v1-p0.md)。策略字段见 [Policy v1](policy.md)，IPC 见 [协议](protocol.md)。macOS 后续工作列在 [macOS 支持缺项](macos-support-gaps.md)。
+构建和验证命令见 [部署准备](deployment.md)。策略字段见 [Policy v1](policy.md)，IPC 见 [协议](protocol.md)。macOS 后续工作列在 [macOS 支持缺项](macos-support-gaps.md)。
