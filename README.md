@@ -7,7 +7,7 @@ Hypershell is an extensible sandboxing framework designed for AI agents and thei
 - **CLI** — launch and isolate whole agent applications (JiuwenSwarm, Hermes, OpenClaw and others).
 - **Python SDK** — run high-risk tool calls and AI-generated code in isolated environments.
 
-Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt), and Windows 11 x64 (MXC process containers); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture-current.md) and [security boundaries](SECURITY.md).
+Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt), and Windows 11 x64 (MXC process containers); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture.md) and [security boundaries](SECURITY.md).
 
 ## Platform support
 
@@ -97,7 +97,7 @@ See [Python SDK](docs/python-sdk.md) for the API and phase support.
 - [CLI](docs/cli.md), [Python SDK](docs/python-sdk.md), [protocol](docs/protocol.md), [policy](docs/policy.md)
 - [Security and vulnerability reports](SECURITY.md), [enforcement](docs/enforcement.md), [lifecycle](docs/lifecycle.md)
 - [Filesystem](docs/filesystem.md), [network](docs/network.md), [PTY](docs/pty.md), [audit](docs/audit.md), [learn](docs/learn.md)
-- [Agent delegation](docs/agent-delegation.md), [cgroup delegation](docs/cgroup-delegate.md), [Zygote template](docs/zygote-template.md), [architecture](docs/architecture-current.md)
+- [Agent delegation](docs/agent-delegation.md), [cgroup delegation](docs/cgroup-delegate.md), [Zygote template](docs/zygote-template.md), [architecture](docs/architecture.md)
 - [Deployment and packaging](docs/deployment.md), [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md)
 
 Hypershell is licensed under [Apache-2.0](LICENSE). Third-party components retain their own licenses.

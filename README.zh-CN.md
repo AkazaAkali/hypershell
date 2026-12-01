@@ -7,7 +7,7 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 - **CLI：** 启动并隔离整个 Agent 应用（JiuwenSwarm、Hermes、OpenClaw 等）。
 - **Python SDK：** 在隔离环境中执行工具调用、AI 生成代码等高风险操作。
 
-后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 Windows 11 x64（MXC 进程容器）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
+后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 Windows 11 x64（MXC 进程容器）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture.md)与[安全边界](SECURITY.md)。
 
 ## 平台支持
 
@@ -97,7 +97,7 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
 - [CLI](docs/cli.md)、[Python SDK](docs/python-sdk.md)、[协议](docs/protocol.md)、[策略](docs/policy.md)
 - [安全与漏洞报告](SECURITY.md)、[隔离机制](docs/enforcement.md)、[生命周期](docs/lifecycle.md)
 - [文件系统](docs/filesystem.md)、[网络](docs/network.md)、[PTY](docs/pty.md)、[审计](docs/audit.md)、[learn](docs/learn.md)
-- [智能体委托链](docs/agent-delegation.md)、[cgroup 委托](docs/cgroup-delegate.md)、[Zygote 模板](docs/zygote-template.md)、[架构](docs/architecture-current.md)
+- [智能体委托链](docs/agent-delegation.md)、[cgroup 委托](docs/cgroup-delegate.md)、[Zygote 模板](docs/zygote-template.md)、[架构](docs/architecture.md)
 - [部署与打包](docs/deployment.md)、[贡献指南](CONTRIBUTING.md)、[变更记录](CHANGELOG.md)
 
 Hypershell 使用 [Apache-2.0](LICENSE) 许可。第三方组件保留各自许可。

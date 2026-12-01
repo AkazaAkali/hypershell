@@ -1,4 +1,4 @@
-# Hypershell 当前实现架构
+# Hypershell 实现架构
 
 CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建目标注入本机后端，Core 根据已注入后端的能力选择、准备和编排任务。
 
@@ -11,7 +11,7 @@ CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建�
 | `hypershell-backend-windows` | MXC 进程容器策略、Job Object 监管与清理（独立 cargo workspace，因 MXC SDK 为 git 依赖） |
 | `hypershell` | 共享命令和 stdio 服务。通过目标平台依赖装配本机后端 |
 
-![Hypershell 当前实现架构](architecture-current.svg)
+![Hypershell 实现架构](architecture.svg)
 
 Core 先检查后端标识、最低隔离边界和必需控制。后端负责检查实际凭证和资源，将策略翻译为本机启动计划。Core 获得抽象准备句柄、能力报告和有效策略投影。准备句柄持有本机资源，只能由创建它的后端启动或释放。Core 计算摘要并编排等待、取消与结果回收。任务报告区分准备成功、实际安装和载荷启动。
 

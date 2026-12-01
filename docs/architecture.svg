@@ -17,7 +17,7 @@
   </defs>
 
   <rect x="0" y="0" width="1500" height="1180" fill="#ffffff"/>
-  <text x="750" y="42" text-anchor="middle" font-size="26" font-weight="700" fill="#111827">Hypershell 当前实现架构</text>
+  <text x="750" y="42" text-anchor="middle" font-size="26" font-weight="700" fill="#111827">Hypershell 实现架构</text>
   <text x="750" y="68" text-anchor="middle" class="note">Rust 沙箱运行时 + Python SDK · 依据当前代码：crates/hypershell-core · crates/hypershell · python/hypershell · profiles/</text>
   <text x="1150" y="100" class="note">实线箭头 = 调用 / 数据流</text>
   <text x="1150" y="116" class="note">蓝色虚线 = 私有 IPC / exec 关系</text>

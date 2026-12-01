@@ -17,7 +17,7 @@ macOS 默认 agent profile 使用 `macos.seatbelt` 和 `fresh`。每个任务从
 | 私有系统视图 | SBPL 可以限制访问，但无法创建 Linux 式 PID、挂载、网络、IPC 或 UTS namespace。当前 v1 的 `process_view`、`ipc_scope`、`hostname_scope` 要求 `private` 时，后端在启动前拒绝。 |
 | 资源额度 | SBPL 无法按公共字段的语义强制执行 `cpu_max`、`memory_max`、`swap_max`、`pids_max`、`open_files_max`、`disk_max`。macOS profile 省略这六项，显式填写任一项会在解析时报告字段名。禁止创建子进程使用 `execution.allow_child_processes = false`。 |
 | 允许子进程后的完整回收 | macOS 启动器回收进程组。若允许 fork，后代可能脱离进程组，此时无法证明已全部回收，运行时会保留 scratch 并报告清理失败。禁止 fork 时，入口退出并确认进程组为空即可确认回收。 |
-| Linux 特权和 syscall ABI | Linux capabilities、no_new_privs 和 seccomp 的 ABI 与处置语义属于 Linux。Darwin 有自身的底层操作过滤能力；当前后端会拒绝要求 Linux syscall 过滤保证的策略。[平台架构](architecture-current.md) |
+| Linux 特权和 syscall ABI | Linux capabilities、no_new_privs 和 seccomp 的 ABI 与处置语义属于 Linux。Darwin 有自身的底层操作过滤能力；当前后端会拒绝要求 Linux syscall 过滤保证的策略。[平台架构](architecture.md) |
 
 ## 配置入口与支持范围
 
