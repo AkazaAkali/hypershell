@@ -8,6 +8,7 @@ CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建�
 | `hypershell-core` | 策略注册、Job 收紧、统一后端接口、选择和门禁、有效策略摘要、任务与协议 |
 | `hypershell-backend-linux` | Linux 凭证与能力探测、namespace、挂载、Landlock、seccomp、cgroup、Python Worker 和回收 |
 | `hypershell-backend-macos` | Seatbelt 探测、规则和启动 helper、进程组回收 |
+| `hypershell-backend-windows` | MXC 进程容器策略、Job Object 监管与清理（独立 cargo workspace，因 MXC SDK 为 git 依赖） |
 | `hypershell` | 共享命令和 stdio 服务。通过目标平台依赖装配本机后端 |
 
 ```mermaid
@@ -17,8 +18,10 @@ flowchart LR
     Core --> Policy["hypershell-policy"]
     App -->|"Linux 目标"| Linux["hypershell-backend-linux"]
     App -->|"macOS 目标"| Mac["hypershell-backend-macos"]
+    App -->|"Windows 目标"| Win["hypershell-backend-windows"]
     Linux -->|"实现 Backend"| Core
     Mac -->|"实现 Backend"| Core
+    Win -->|"实现 Backend"| Core
 ```
 
 Core 先检查后端标识、最低隔离边界和必需控制。后端负责检查实际凭证和资源，将策略翻译为本机启动计划。Core 获得抽象准备句柄、能力报告和有效策略投影。准备句柄持有本机资源，只能由创建它的后端启动或释放。Core 计算摘要并编排等待、取消与结果回收。任务报告区分准备成功、实际安装和载荷启动。
