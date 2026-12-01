@@ -94,10 +94,29 @@ pub fn run(
     options: &profile::Options,
     cwd: Option<&Path>,
     stdin: bool,
+    workspace_defaulted: bool,
     argv: Vec<OsString>,
     audit_log: Option<&Path>,
 ) -> io::Result<ExitCode> {
-    let snapshot = profile::prepare(selector, options, true, cwd)?;
+    let snapshot = match profile::prepare(selector, options, true, cwd) {
+        Ok(snapshot) => snapshot,
+        Err(profile::Error::Io(error)) => return Err(error),
+        Err(profile::Error::Rejected(error)) => {
+            let hint = if workspace_defaulted
+                && options
+                    .workspace
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .is_some_and(|workspace| error.contains(workspace))
+            {
+                " (--workspace defaulted to the current directory; pass --workspace to choose another)"
+            } else {
+                ""
+            };
+            eprintln!("hypershell: profile rejected: {error}{hint}");
+            return Ok(ExitCode::from(126));
+        }
+    };
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.max_output_bytes = options.max_output_bytes;
@@ -117,6 +136,7 @@ pub fn run(
     }
     let mut signals = SignalHandlers::install()?;
     let mut audit = Audit::new(audit_log)?;
+    audit.announce()?;
     let (runtime, _, probe) = platform::runtime()?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {
