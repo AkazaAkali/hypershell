@@ -48,8 +48,8 @@
 #    with the sandbox's pid namespace when the run finishes. Restart the
 #    gateway service afterwards. Cost: the host gateway (and its
 #    sessions/channels) is down for the duration; one sandboxed instance
-#    at a time. Verified: a write to /home/arron is denied EROFS while
-#    ~/.hermes stays writable by policy.
+#    at a time. Verified: a write to the caller's home directory outside
+#    the grants is denied EROFS while ~/.hermes stays writable by policy.
 #
 # B. Private home, no downtime: uncomment HERMES_HOME below. First run
 #    bootstraps ~550 MB of Python dependencies into ${AGENT_ROOT}/

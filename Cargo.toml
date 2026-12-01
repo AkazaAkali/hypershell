@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Linux/macOS sandbox runtime: Agent Guard and Exec Sandbox"
+description = "Linux/macOS/Windows sandbox runtime: Agent Guard and Exec Sandbox"
 publish = false
 
 [workspace.dependencies]

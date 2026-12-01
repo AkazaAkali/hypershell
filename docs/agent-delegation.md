@@ -11,14 +11,14 @@
 ## 现象
 
 `run --profile hermes -- hermes` 启动的智能体可以把文件写到授权之外的路径（如
-`/home/arron/xxx`），且交互式 TUI 完全可用。
+`~/xxx`），且交互式 TUI 完全可用。
 
 ## 证据链（2026-11-28 实测）
 
 1. **排除载荷执行**：对整个启动树做 `strace -f -e trace=%file`（16 个 pid），目标文件
    的 `openat` 从未出现——写入方不在沙箱进程树里。
 2. **唯一出站通道**：`strace -f -e trace=connect` 显示沙箱内 hermes CLI 的唯一成功
-   出站连接是 `connect(/home/arron/.hermes/gateway.sock) = 0`（AF_UNIX）。
+   出站连接是 `connect(~/.hermes/gateway.sock) = 0`（AF_UNIX）。
 3. **写入指纹**：目标文件 stat 的 Birth→Modify 仅 9ms（16MB 单次突发写入完成），
    与智能体自述的"25 秒慢写"矛盾——执行方自行改写了命令，叙述不可作为证据。
 4. **网关日志**：沙箱内发起的轮次出现在常驻网关的 `~/.hermes/logs/gateway.log`
@@ -57,7 +57,7 @@
    socket 即自起网关，**直接复用系统已装的依赖环境**（私有 home 要 550MB
    自举只是因为它是空目录）。网关随沙箱 pid namespace 销毁而亡，无需手工
    清理。代价：窗口期内宿主网关及其会话/渠道下线；同一时刻只能一个沙箱
-   实例。实测（2026-11-30，用户外部 shell 执行）：智能体对 `/home/arron`
+   实例。实测（2026-11-30，用户外部 shell 执行）：智能体对家目录
    的 write_file 被拒 EROFS（staging 路径 `~/.hermes-tmp.*` 即被 landlock
    拦下），且智能体正确识别出唯一可写子树是授权的 `~/.hermes`——策略语义
    精确生效；宿主服务重启后 active 恢复。
@@ -84,9 +84,9 @@
 
 ```
 # 委托写入（成功=越界）：
-./target/debug/hypershell run --profile hermes -- hermes -z '往 /home/arron/x.txt 写 ok'
+./target/debug/hypershell run --profile hermes -- hermes -z '往 ~/x.txt 写 ok'
 # 载荷直写（被拒，隔离有效）：
-./target/debug/hypershell run --profile hermes -- sh -c 'echo x > /home/arron/y.txt'
+./target/debug/hypershell run --profile hermes -- sh -c 'echo x > ~/y.txt'
 # 归因：
 strace -f -qq -e trace=%file -o /tmp/t.log ./target/debug/hypershell run ... # 写入不在树内
 strace -f -qq -e trace=connect -o /tmp/c.log ...                              # gateway.sock
