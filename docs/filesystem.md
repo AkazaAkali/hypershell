@@ -28,7 +28,7 @@ private tmp 仍不把硬编码 `/tmp` 重定向；载荷应使用上述环境变
 
 子进程建立独立 user/mount namespace，在空根中挂载固定的授权对象，切换根并断开旧根。只读授权用只读挂载实现，可写授权保留受允许对象的写入能力；空目录骨架不授予宿主同名目录的内容访问权。目录授权覆盖其内容，宿主侧修改仍可通过这些共享对象被载荷观察到，这不是文件系统快照。
 
-基础边界同时依赖挂载权限、放弃 capabilities、`no_new_privs`、seccomp 和执行前关闭外部文件描述符。实现拒绝无法安全表达的 grant，不允许依靠可选 Landlock 补救 namespace 漏出的路径。完整安装步骤与限制见 [enforcement](enforcement.md)，待执行的兼容性与越界检查见 [测试交接文档](namespace-testing.md)。
+基础边界同时依赖挂载权限、放弃 capabilities、`no_new_privs`、seccomp 和执行前关闭外部文件描述符。实现拒绝无法安全表达的 grant，不允许依靠可选 Landlock 补救 namespace 漏出的路径。完整安装步骤与限制见 [enforcement](enforcement.md)。
 
 普通授权路径必须是 UTF-8 规范绝对路径，拒绝 `/` 及 `/proc`、`/sys`、`/dev` 的整棵子树。对象限目录和普通文件。scratch 的可写范围仍受前述独立约束。最多支持 245 个授权根。目录授权是安装时该路径下的整棵可见子树：准备阶段读取宿主 mountinfo，对 grant 根和每个子挂载做伪文件系统筛查（procfs、sysfs、cgroup、devpts 等）。命中或无法打开、无法 `fstatfs` 则拒绝该 grant，错误包含违规路径和文件系统类型。普通数据面子挂载递归带入。只读 grant 对克隆树递归设置 `RDONLY|NOSUID|NODEV`；可写 grant 只递归设置 `NOSUID|NODEV`，不清除宿主已有的只读标志，因此宿主上可写的子挂载在沙箱中仍可写，宿主上只读的子挂载仍只读。普通目录挂载使用 `NODEV` 阻止通过该挂载打开设备节点。安装普通目录使用 `open_tree(OPEN_TREE_CLONE|AT_RECURSIVE)` 和递归 `mount_setattr`。精确文件挂载不传 `AT_RECURSIVE`。传播保持 `MS_PRIVATE|MS_REC`，宿主在安装之后新增的挂载不会进入沙箱。这不是文件系统快照，也不复制宿主挂载传播关系。筛查、递归克隆或属性设置失败都拒绝，不忽略 `EACCES`，不降级为非递归。
 

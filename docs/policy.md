@@ -89,4 +89,4 @@ Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没
 
 `document_hash` 标识归一化的完整声明。 `policy_hash` 标识选定后端、实际规则和任务收紧后的有效约束。 `generation` 是控制实例内的成功注册编号。同一注册可提交多个独立任务，分别报告准备、安装及回收状态。
 
-具体命令见 [CLI](cli.md)。执行支持边界和验证结果见 [P0 验收记录](policy-v1-p0.md)和 [P1 验收记录](policy-v1-p1.md)。
+具体命令见 [CLI](cli.md)。执行支持边界见本页各节。

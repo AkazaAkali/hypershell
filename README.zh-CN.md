@@ -7,7 +7,7 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 - **CLI：** 启动并隔离整个 Agent 应用（JiuwenSwarm、Hermes、OpenClaw 等）。
 - **Python SDK：** 在隔离环境中执行工具调用、AI 生成代码等高风险操作。
 
-后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）与 macOS 26 arm64（Seatbelt）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
+后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 Windows 11 x64（MXC 进程容器）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture.md)与[安全边界](SECURITY.md)。
 
 ## 平台支持
 
@@ -15,8 +15,11 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 |---|---|
 | Linux AArch64 / x86_64 | user/mount namespace、可选 Landlock、seccomp、cgroup v2；静态 musl Runtime |
 | macOS 26 arm64 | 原生 Seatbelt Runtime |
+| Windows 11 x64 | MXC 进程容器，launch 时安装策略；Job Object 监管 |
 
-Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)和 [P0 验收记录](docs/policy-v1-p0.md)。
+Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)。
+
+Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
 
 ## 快速开始
 
@@ -34,9 +37,13 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
 ```
 
-x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
+x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。Windows 后端的构建与验收见 [Windows 验收](tests/windows/README.md)。
 
-运行 AI Agent：内置 JiuwenSwarm 与 Hermes agent CLI 两个验证过的启动模板。一条命令生成个性化 profile，启动目录保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行。
+## 运行 AI Agent
+
+内置 JiuwenSwarm 与 Hermes agent CLI 两个验证过的启动模板。一条命令生成个性化 profile，启动目录保持为 agent 可读写的任务 workspace，在任意项目目录用 agent 习惯的原生命令运行。
+
+### JiuwenSwarm
 
 JiuwenSwarm 进程内执行（无网关委托），但数据根与 `~/.config` sidecar 都从 HOME 派生。模板把 HOME 重定向进状态根（fake home），使所有 HOME 派生路径收进唯一授权树，同时项目 workspace 保持可写、项目 `.venv` 解析出 CLI。`jiuwenswarm-start` 启动整个服务栈——Web 界面是常规访问方式，命令行为辅：
 
@@ -44,6 +51,8 @@ JiuwenSwarm 进程内执行（无网关委托），但数据根与 `~/.config` s
 hypershell profile init jiuwenswarm
 cd /path/to/project && hypershell run --profile jiuwenswarm -- jiuwenswarm-start
 ```
+
+### Hermes
 
 Hermes 模板通过 `agent_root = "~/.hermes"` 惯例绑定 agent 的服务与配置树：
 
@@ -56,7 +65,11 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 **罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] session_control = true` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
 
+### 沙箱保证的边界
+
 沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
+
+## Python SDK
 
 使用 `python tools/build_release.py --artifacts rpm deb wheel` 选择构建交付包。Linux 上先安装匹配版本的 RPM 或 DEB，再运行 SDK 示例。Ubuntu 24.04 默认策略阻止 user namespace 时，由管理员安装可选的 AppArmor 配套包。见[打包、安装与验收](docs/deployment.md#packaging-and-verification)。
 
@@ -84,7 +97,7 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
 - [CLI](docs/cli.md)、[Python SDK](docs/python-sdk.md)、[协议](docs/protocol.md)、[策略](docs/policy.md)
 - [安全与漏洞报告](SECURITY.md)、[隔离机制](docs/enforcement.md)、[生命周期](docs/lifecycle.md)
 - [文件系统](docs/filesystem.md)、[网络](docs/network.md)、[PTY](docs/pty.md)、[审计](docs/audit.md)、[learn](docs/learn.md)
-- [智能体委托链](docs/agent-delegation.md)、[cgroup 委托](docs/cgroup-delegate.md)、[Zygote 模板](docs/zygote-template.md)、[架构](docs/architecture-current.md)
+- [智能体委托链](docs/agent-delegation.md)、[cgroup 委托](docs/cgroup-delegate.md)、[Zygote 模板](docs/zygote-template.md)、[架构](docs/architecture.md)
 - [部署与打包](docs/deployment.md)、[贡献指南](CONTRIBUTING.md)、[变更记录](CHANGELOG.md)
 
 Hypershell 使用 [Apache-2.0](LICENSE) 许可。第三方组件保留各自许可。

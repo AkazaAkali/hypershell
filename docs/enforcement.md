@@ -2,7 +2,7 @@
 
 父进程构建 namespace 计划、可选 Landlock ruleset 与 classic BPF。Exec 子进程按凭证 → namespace（含配置的主机名）→ capabilities → cwd → NNP → 可选 Landlock → 资源限额 → seccomp → ready/go → FD 清理 → exec 的顺序安装。安装失败报告 `{stage, errno}`、退出 125 并回收。没有 NEW_LISTENER、USER_NOTIF action 或 supervisor dispatcher，未实现的 supervisor/approval 标记 trait 已移除。
 
-此次 namespace 改造仅完成编码与编译检查，运行时和安全边界尚待 [测试交接文档](namespace-testing.md) 所列验证；下文描述实现契约，不代表回归已通过。
+namespace 改造的运行时与安全边界回归由工作区集成测试覆盖（`cargo test --workspace`）；下文描述实现契约。
 
 ## 调用与能力边界
 

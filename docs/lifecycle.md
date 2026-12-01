@@ -25,4 +25,4 @@ Linux 使用私有 PID namespace 与 PID 1 回收，并使用排他的 cgroup �
 | 可执行文件缺失 | 127 |
 | `Killed` 或 `Revoked` | 137 |
 
-验证入口与适用环境见 [P0 验收记录](policy-v1-p0.md)。
+验证入口见 [CLI](cli.md)与[部署准备](deployment.md)。

@@ -17,7 +17,7 @@
   </defs>
 
   <rect x="0" y="0" width="1500" height="1180" fill="#ffffff"/>
-  <text x="750" y="42" text-anchor="middle" font-size="26" font-weight="700" fill="#111827">Hypershell 当前实现架构</text>
+  <text x="750" y="42" text-anchor="middle" font-size="26" font-weight="700" fill="#111827">Hypershell 实现架构</text>
   <text x="750" y="68" text-anchor="middle" class="note">Rust 沙箱运行时 + Python SDK · 依据当前代码：crates/hypershell-core · crates/hypershell · python/hypershell · profiles/</text>
   <text x="1150" y="100" class="note">实线箭头 = 调用 / 数据流</text>
   <text x="1150" y="116" class="note">蓝色虚线 = 私有 IPC / exec 关系</text>
@@ -97,18 +97,22 @@
   <!-- Band 4: backends -->
   <rect x="24" y="740" width="1452" height="120" rx="10" fill="#F8F3FD" stroke="#8A5DB5"/>
   <text x="40" y="762" class="bl">执行后端 ExecutionBackend</text>
-  <rect x="130" y="778" width="600" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
+  <rect x="130" y="778" width="420" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
   <text x="146" y="802" class="bt">ExecBackend</text>
-  <text x="146" y="823" class="bd">clone3(INTO_CGROUP | PIDFD) + execve（一次性子进程）</text>
-  <text x="146" y="840" class="bd">用于 Agent Guard 与 Sandbox.run</text>
-  <rect x="770" y="778" width="650" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
-  <text x="786" y="802" class="bt">ZygoteBackend（Linux）</text>
-  <text x="786" y="823" class="bd">python3 -I 模板 → fork spare → 每任务 SCM_RIGHTS + namespace/可选 Landlock/seccomp 收窄</text>
-  <text x="786" y="840" class="bd">用于 Executor.run(code / path / call)</text>
+  <text x="146" y="823" class="bd">clone3(INTO_CGROUP|PIDFD) + execve</text>
+  <text x="146" y="840" class="bd">一次性子进程 · Agent Guard 与 Sandbox.run</text>
+  <rect x="580" y="778" width="430" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
+  <text x="596" y="802" class="bt">ZygoteBackend（Linux）</text>
+  <text x="596" y="823" class="bd">python3 -I 模板 → fork spare → SCM_RIGHTS</text>
+  <text x="596" y="840" class="bd">namespace / Landlock / seccomp 收窄 · Executor</text>
+  <rect x="1040" y="778" width="436" height="66" rx="8" fill="#F4EAFB" stroke="#8A5DB5" stroke-width="1.5"/>
+  <text x="1056" y="802" class="bt">WindowsBackend（Windows 11 x64）</text>
+  <text x="1056" y="823" class="bd">MXC 进程容器：路径规则 launch 时安装</text>
+  <text x="1056" y="840" class="bd">Job Object 监管超时 / 取消 / 回收（独立 workspace）</text>
 
   <!-- Band 5: kernel enforcement -->
   <rect x="24" y="890" width="1452" height="120" rx="10" fill="#FEF2F2" stroke="#C0504D"/>
-  <text x="40" y="912" class="bl">内核强制层（Linux；macOS 走 Seatbelt）</text>
+  <text x="40" y="912" class="bl">内核强制层（Linux 原语；macOS 走 Seatbelt；Windows 走 MXC）</text>
   <rect x="60" y="928" width="330" height="66" rx="8" fill="#FDECEC" stroke="#C0504D" stroke-width="1.5"/>
   <text x="76" y="952" class="bt">Namespace 文件视图</text>
   <text x="76" y="973" class="bd">Landlock 可选，最高 ABI3</text>
@@ -126,7 +130,7 @@
   <rect x="24" y="1040" width="1452" height="90" rx="10" fill="#EEF1F4" stroke="#607D8B"/>
   <text x="40" y="1062" class="bl">OS 内核 / 宿主</text>
   <rect x="100" y="1076" width="1300" height="40" rx="8" fill="#ECEFF1" stroke="#607D8B" stroke-width="1.5"/>
-  <text x="750" y="1101" text-anchor="middle" class="bd">Linux Kernel（namespaces 必需 · Landlock 可选 · seccomp · cgroup v2）　/　macOS XNU（Seatbelt）</text>
+  <text x="750" y="1101" text-anchor="middle" class="bd">Linux Kernel（namespaces 必需 · Landlock 可选 · seccomp · cgroup v2）　/　macOS XNU（Seatbelt）　/　Windows NT（MXC 进程容器）</text>
 
   <!-- Arrows: entry -> binary -->
   <line x1="214" y1="214" x2="214" y2="306" stroke="#4b5563" stroke-width="2" marker-end="url(#arrow)"/>
