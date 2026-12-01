@@ -7,7 +7,7 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 - **CLI：** 启动并隔离整个 Agent 应用（JiuwenSwarm、Hermes、OpenClaw 等）。
 - **Python SDK：** 在隔离环境中执行工具调用、AI 生成代码等高风险操作。
 
-后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）与 macOS 26 arm64（Seatbelt）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
+后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 Windows 11 x64（MXC 进程容器）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture-current.md)与[安全边界](SECURITY.md)。
 
 ## 平台支持
 
@@ -15,8 +15,11 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 |---|---|
 | Linux AArch64 / x86_64 | user/mount namespace、可选 Landlock、seccomp、cgroup v2；静态 musl Runtime |
 | macOS 26 arm64 | 原生 Seatbelt Runtime |
+| Windows 11 x64 | MXC 进程容器，launch 时安装策略；Job Object 监管 |
 
 Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)和 [P0 验收记录](docs/policy-v1-p0.md)。
+
+Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
 
 ## 快速开始
 
@@ -34,7 +37,7 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
 ```
 
-x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。
+x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。Windows 后端的构建与验收见 [Windows 验收](tests/windows/README.md)。
 
 ## 运行 AI Agent
 

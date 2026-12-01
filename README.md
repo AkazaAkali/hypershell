@@ -7,7 +7,7 @@ Hypershell is an extensible sandboxing framework designed for AI agents and thei
 - **CLI** — launch and isolate whole agent applications (JiuwenSwarm, Hermes, OpenClaw and others).
 - **Python SDK** — run high-risk tool calls and AI-generated code in isolated environments.
 
-Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups) and macOS 26 arm64 (Seatbelt); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture-current.md) and [security boundaries](SECURITY.md).
+Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt), and Windows 11 x64 (MXC process containers); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture-current.md) and [security boundaries](SECURITY.md).
 
 ## Platform support
 
@@ -15,8 +15,11 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 |---|---|
 | Linux AArch64 / x86_64 | User/mount namespaces, optional Landlock, seccomp, cgroup v2; static musl runtime |
 | macOS 26 arm64 | Native Seatbelt runtime |
+| Windows 11 x64 | MXC process containers with launch-time policy; Job Object supervision |
 
 Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md) and [P0 validation](docs/policy-v1-p0.md).
+
+The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
 
 ## Quick start
 
@@ -34,7 +37,7 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
 ```
 
-For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md).
+For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md). To build and validate the Windows backend, follow [Windows acceptance](tests/windows/README.md).
 
 ## Run an AI agent
 
