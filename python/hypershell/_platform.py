@@ -6,6 +6,9 @@ import sys
 
 def native_identity():
     machine = platform.machine().lower()
+    if (sys.platform == "win32" and sys.byteorder == "little"
+            and struct.calcsize("P") == 8 and machine in {"amd64", "x86_64"}):
+        return "x86_64-pc-windows-msvc", "win_amd64"
     if (sys.byteorder != "little" or struct.calcsize("P") != 8
             or struct.calcsize("l") != 8):
         raise RuntimeError("runtime requires a native little-endian LP64 host")
@@ -19,7 +22,9 @@ def native_identity():
     raise RuntimeError("runtime requires native little-endian LP64 Linux x86_64/AArch64 or macOS arm64")
 
 
-DEFAULT_PROFILE = "macos-tool-execution" if sys.platform == "darwin" else "python-code"
+DEFAULT_PROFILE = {"darwin": "macos-tool-execution", "win32": "windows-tool-execution"}.get(
+    sys.platform, "python-code"
+)
 
 
 def __getattr__(name):

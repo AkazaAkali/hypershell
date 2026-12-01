@@ -14,7 +14,11 @@ NATIVE_NOTICES = ("THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html")
 
 
 def bundles_native_runtime():
-    return sys.platform == "darwin"
+    return sys.platform in {"darwin", "win32"}
+
+
+def runtime_filename():
+    return "hypershell.exe" if sys.platform == "win32" else "hypershell"
 
 
 def native_identity():
@@ -37,13 +41,15 @@ def stage_release(source=None):
         raise RuntimeError("packaging VERSION and SDK VERSION differ")
     expected = validator["expected_runtime_version"](version)
     cargo = ROOT.parent / "Cargo.toml"
-    destination = ROOT / "hypershell/bin/hypershell"
+    destination = ROOT / "hypershell/bin" / runtime_filename()
     manifest_path = destination.with_name("runtime-origin.json")
     if cargo.is_file():
         package = tomllib.loads(cargo.read_text())["workspace"]["package"]
         if package["version"] != expected:
             raise RuntimeError("Cargo runtime version and SDK VERSION differ")
-        release = ROOT.parent / "target" / target / "release/hypershell"
+        release = ROOT.parent / "target" / target / "release" / runtime_filename()
+        if sys.platform == "win32":
+            release = ROOT.parent / "crates/hypershell-backend-windows/target" / target / "release" / runtime_filename()
         if source is not None and Path(source).absolute() != release:
             raise RuntimeError(f"only the repository native release may be staged: {release}")
         source = release
@@ -66,15 +72,22 @@ def stage_release(source=None):
             try:
                 with os.fdopen(fd, "wb") as output:
                     cursor = 0
-                    while chunk := os.pread(runtime_fd, 1_048_576, cursor):
+                    def read_chunk():
+                        if sys.platform == "win32":
+                            return os.read(runtime_fd, 1_048_576)
+                        return os.pread(runtime_fd, 1_048_576, cursor)
+
+                    while chunk := read_chunk():
                         output.write(chunk)
                         digest.update(chunk)
                         cursor += len(chunk)
                     output.flush()
-                    os.fchmod(output.fileno(), 0o755)
+                    if sys.platform != "win32":
+                        os.fchmod(output.fileno(), 0o755)
                 if not cargo.is_file() and digest.hexdigest() != manifest.get("sha256"):
                     raise RuntimeError("sdist runtime digest differs from its release manifest")
-                os.replace(temporary, destination)
+                if source != destination:
+                    os.replace(temporary, destination)
             finally:
                 Path(temporary).unlink(missing_ok=True)
     except (OSError, validator["RuntimeValidationError"]) as exc:

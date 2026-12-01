@@ -3,10 +3,6 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
-    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,9 +14,16 @@ use hypershell_core::{
     policy::PolicySnapshot,
 };
 
+#[cfg(unix)]
 use crate::run_cmd::fd_stat;
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, FromRawFd},
+    unix::fs::OpenOptionsExt,
+};
 
 /// File-open flags shared by the explicit and default audit destinations.
+#[cfg(unix)]
 const AUDIT_OPEN_FLAGS: i32 =
     libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
 
@@ -89,6 +92,7 @@ impl Audit {
 
     /// One bounded attempt while the workload is live. WouldBlock leaves the
     /// record pending so signals, timeout observation and PTY relay keep moving.
+    #[cfg(unix)]
     pub(crate) fn pump(&mut self) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("audit sink failed"));
@@ -129,7 +133,10 @@ impl Audit {
             return Err(io::Error::other("audit sink failed"));
         }
         let pending = &self.encoder.writer_mut()[self.offset..];
-        let result = self.file.write_all(pending).and_then(|()| self.file.flush());
+        let result = self
+            .file
+            .write_all(pending)
+            .and_then(|()| self.file.flush());
         if let Err(error) = result {
             self.failed = true;
             return Err(error);
@@ -238,6 +245,7 @@ fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> u64 {
     .unwrap_or(result.max_output_bytes)
 }
 
+#[cfg(unix)]
 fn explicit_audit_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .append(true)
@@ -246,6 +254,11 @@ fn explicit_audit_file(path: &Path) -> io::Result<File> {
         .custom_flags(AUDIT_OPEN_FLAGS)
         .open(path)?;
     finish_audit_file(file)
+}
+
+#[cfg(windows)]
+fn explicit_audit_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// The default destination: a fresh 0600 file under the system temporary
@@ -261,12 +274,11 @@ fn private_temporary_audit() -> io::Result<(File, PathBuf)> {
         let path = directory.join(format!(
             "hypershell-audit-{pid:x}-{nanos:x}-{attempt:x}.jsonl"
         ));
-        let opened = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(AUDIT_OPEN_FLAGS)
-            .open(&path);
+        let mut options = OpenOptions::new();
+        options.append(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(AUDIT_OPEN_FLAGS);
+        let opened = options.open(&path);
         match opened {
             Ok(file) => return finish_audit_file(file).map(|file| (file, path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -278,6 +290,7 @@ fn private_temporary_audit() -> io::Result<(File, PathBuf)> {
     ))
 }
 
+#[cfg(unix)]
 fn finish_audit_file(mut file: File) -> io::Result<File> {
     if file.as_raw_fd() < 3 {
         // Preserve closed stdio holes rather than turning the audit
@@ -298,14 +311,25 @@ fn finish_audit_file(mut file: File) -> io::Result<File> {
         ));
     }
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        if fd_stat(fd).is_ok_and(|stdio| {
-            (stdio.st_dev, stdio.st_ino) == (actual.st_dev, actual.st_ino)
-        }) {
+        if fd_stat(fd)
+            .is_ok_and(|stdio| (stdio.st_dev, stdio.st_ino) == (actual.st_dev, actual.st_ino))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "audit log must be separate from stdout and stderr",
             ));
         }
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn finish_audit_file(file: File) -> io::Result<File> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audit log must be a regular file",
+        ));
     }
     Ok(file)
 }

@@ -3,6 +3,8 @@
 import base64
 import math
 import os
+import ntpath
+import sys
 import threading
 from pathlib import Path
 
@@ -39,6 +41,13 @@ def _working_directory(value):
         if variable not in ("${WORKSPACE}", "${AGENT_ROOT}", "${SANDBOX_TMP}"):
             raise ValueError("cwd contains an unknown or malformed policy path variable")
         path = separator + suffix
+    elif sys.platform == "win32":
+        drive, tail = ntpath.splitdrive(text)
+        if len(drive) != 2 or drive[0].lower() not in "abcdefghijklmnopqrstuvwxyz" or drive[1] != ":":
+            raise ValueError("cwd must be an absolute local Windows path")
+        path = tail.replace("\\", "/")
+        if not path.startswith("/"):
+            raise ValueError("cwd must be an absolute local Windows path")
     elif not text.startswith("/"):
         raise ValueError("cwd must be an absolute path or an approved policy path expression")
     if path not in ("", "/") and (

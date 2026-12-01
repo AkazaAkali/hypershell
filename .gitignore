@@ -16,3 +16,5 @@ output/
 review/
 /release/
 /design/
+
+/crates/hypershell-backend-windows/target/

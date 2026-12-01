@@ -80,6 +80,6 @@ def is_native_asset(path):
 if _bundle_runtime:
     setup(distclass=RuntimeDistribution,
           cmdclass={"bdist_wheel": SDKWheel, "sdist": SDKSdist},
-          package_data={"hypershell": ["bin/hypershell", "bin/runtime-origin.json"]})
+          package_data={"hypershell": ["bin/" + _backend["runtime_filename"](), "bin/runtime-origin.json"]})
 else:
     setup(cmdclass={"bdist_wheel": SDKWheel, "sdist": SDKSdist})

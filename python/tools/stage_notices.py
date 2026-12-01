@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 
 NAMES = ("THIRD_PARTY_NOTICES.txt", "RUST_LIBRARY_COPYRIGHT.html")
@@ -20,8 +21,11 @@ def stage(root: Path, output: Path | None = None) -> None:
             for name in NAMES:
                 shutil.copyfile(root / name, output / name)
         return
+    command = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    if sys.platform == "win32":
+        command.extend(["--manifest-path", "crates/hypershell-backend-windows/Cargo.toml"])
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        command,
         cwd=root.parent, text=True))
     sections = ["Third-party notices for Hypershell\n\n"
                 "This inventory conservatively includes all locked Cargo dependencies, "

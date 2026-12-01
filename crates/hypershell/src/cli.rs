@@ -6,7 +6,9 @@ mod audit;
 mod check;
 mod profile;
 mod profile_cmd;
+#[cfg_attr(windows, path = "windows/run_cmd.rs")]
 mod run_cmd;
+#[cfg_attr(windows, path = "windows/serve.rs")]
 mod serve;
 #[cfg(target_os = "linux")]
 mod reexec;

@@ -108,7 +108,7 @@ fn check_inner(
 }
 
 fn emit(compact: bool, report: &Value) -> io::Result<()> {
-    let mut output = InterruptibleWriter::new(libc::STDOUT_FILENO)?;
+    let mut output = InterruptibleWriter::new(1)?;
     if compact {
         serde_json::to_writer(&mut output, report)?;
     } else {

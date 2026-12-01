@@ -294,6 +294,9 @@ fn compile_filesystem(
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
     if let Some(job) = job {
+        let protected = (backend == "windows.mxc")
+            .then(|| readonly.union(&optional).cloned().collect::<BTreeSet<_>>())
+            .unwrap_or_default();
         if let Some(paths) = &job.read_only {
             (readonly, optional) = narrow_grants(
                 "job.filesystem.read_only",
@@ -301,7 +304,7 @@ fn compile_filesystem(
                 &readonly,
                 &writable,
                 &optional,
-                linux,
+                backend,
             )?;
         }
         if let Some(paths) = &job.read_write {
@@ -311,10 +314,33 @@ fn compile_filesystem(
                 &writable,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
-                linux,
+                backend,
             )?;
         }
-        deny.extend(job_paths("job.filesystem.deny", &job.deny, linux)?);
+        if !protected.is_empty() {
+            for grant in &writable {
+                let target = physical_location(grant)?;
+                for path in &protected {
+                    let protected_target = physical_location(path)?;
+                    if target.starts_with(&protected_target) {
+                        return Err(invalid(format!(
+                            "job.filesystem.read_write conflicts with profile read-only path {}",
+                            path.display()
+                        )));
+                    }
+                    if protected_target.starts_with(&target)
+                        && !readonly.contains(path)
+                        && !optional.contains(path)
+                    {
+                        // Keep the read-only carveout inside the selected writable tree.
+                        if optional_grant_exists(path)? {
+                            readonly.insert(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        deny.extend(job_paths("job.filesystem.deny", &job.deny, backend)?);
     }
     if writable.contains(Path::new("/")) {
         return Err(invalid(
@@ -387,11 +413,11 @@ fn narrow_grants(
     required: &BTreeSet<PathBuf>,
     writable: &BTreeSet<PathBuf>,
     optional: &BTreeSet<PathBuf>,
-    linux: bool,
+    backend: &str,
 ) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), PolicyError> {
     let mut narrowed_required = BTreeSet::new();
     let mut narrowed_optional = BTreeSet::new();
-    for path in job_paths(field, paths, linux)? {
+    for path in job_paths(field, paths, backend)? {
         if optional.contains(&path) && !required.contains(&path) {
             // Keeping an optional path explicitly must not make it required.
             narrowed_optional.insert(path);
@@ -501,9 +527,14 @@ fn check_regular_filesystem_path(field: &str, path: &Path, linux: bool) -> Resul
     Ok(())
 }
 
-fn job_paths(field: &str, input: &[String], linux: bool) -> Result<BTreeSet<PathBuf>, PolicyError> {
+fn job_paths(
+    field: &str,
+    input: &[String],
+    backend: &str,
+) -> Result<BTreeSet<PathBuf>, PolicyError> {
+    let linux = backend == "linux.process" || (backend == "auto" && cfg!(target_os = "linux"));
     checked_set(field, input, |text| {
-        text.starts_with('/') && v1::valid_path_expression(text)
+        !text.starts_with("${") && v1::valid_backend_path(text, backend)
     })?
     .into_iter()
     .map(|path| {
@@ -559,9 +590,12 @@ impl<'a> Bindings<'a> {
             )));
         }
         if !path.is_absolute()
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            || !path.components().all(|part| {
+                matches!(
+                    part,
+                    Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+                )
+            })
         {
             return Err(invalid(format!(
                 "trusted binding {name} must be an absolute normalized directory"

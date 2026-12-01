@@ -523,3 +523,28 @@ fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
     }
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let git = context.workspace.join(".git");
+    fs::create_dir(&git).unwrap();
+    let declaration = PolicyDeclaration::parse(include_str!(
+        "../../../profiles/windows/tool-execution.toml"
+    ))
+    .unwrap();
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_only: Some(Vec::new()),
+            read_write: None,
+            deny: Vec::new(),
+        }),
+        ..JobRestrictions::default()
+    };
+    let snapshot = PolicyCompiler::new(None)
+        .prepare("windows-review", &declaration, &context, 0, &job)
+        .unwrap();
+    assert!(snapshot.fs().readonly().contains(&git));
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+}
