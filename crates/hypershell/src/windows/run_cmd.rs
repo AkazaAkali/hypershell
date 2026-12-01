@@ -5,7 +5,9 @@ use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, Term
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
+    os::windows::io::AsRawHandle,
     path::Path,
+    ptr,
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,7 +17,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
-    System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
+    Globalization::{MultiByteToWideChar, CP_OEMCP},
+    System::Console::{GetConsoleMode, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -87,6 +90,41 @@ pub(crate) fn interrupted_signal() -> i32 {
     } else {
         0
     }
+}
+
+fn decode_legacy_output(bytes: &[u8], code_page: u32) -> io::Result<String> {
+    let len = i32::try_from(bytes.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "console output exceeds Win32 size limit")
+    })?;
+    // SAFETY: the input slice is readable for len bytes. A null output queries the size.
+    let needed = unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, ptr::null_mut(), 0) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut wide = vec![0; needed as usize];
+    // SAFETY: wide is writable for the requested number of UTF-16 code units.
+    let written = unsafe {
+        MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+    };
+    if written == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+fn write_workload_output(mut output: impl Write + AsRawHandle, bytes: &[u8]) -> io::Result<()> {
+    let mut mode = 0;
+    // SAFETY: the stream supplies the handle and mode is a writable DWORD.
+    let console = unsafe { GetConsoleMode(output.as_raw_handle(), &mut mode) } != 0;
+    if console && std::str::from_utf8(bytes).is_err() {
+        // MXC workloads write to pipes without the parent console. Legacy tools such
+        // as cmd.exe can use the system OEM code page for this output.
+        let text = decode_legacy_output(bytes, CP_OEMCP)?;
+        output.write_all(text.as_bytes())?;
+    } else {
+        output.write_all(bytes)?;
+    }
+    output.flush()
 }
 
 pub fn run(
@@ -180,8 +218,8 @@ pub fn run(
             }
         };
         audit.exited(&job.snapshot, &result)?;
-        io::stdout().write_all(&result.stdout)?;
-        io::stderr().write_all(&result.stderr)?;
+        write_workload_output(io::stdout().lock(), &result.stdout)?;
+        write_workload_output(io::stderr().lock(), &result.stderr)?;
         let code = if cancellation_requested {
             130
         } else {
@@ -192,4 +230,17 @@ pub fn run(
     runtime.shutdown().map_err(io::Error::other)?;
     signals.restore()?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_legacy_output;
+
+    #[test]
+    fn decodes_cp936_workload_output() {
+        assert_eq!(
+            decode_legacy_output(b"\xc4\xbf\xc2\xbc\r\n", 936).unwrap(),
+            "目录\r\n"
+        );
+    }
 }

@@ -51,6 +51,11 @@ fn native_request(request: &LaunchRequest) -> io::Result<v1::ContainerRequest> {
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid MXC command line"))?;
     let mut native = v1::ContainerRequest::new(command);
     native.containment = v1::Containment::ProcessContainer(Default::default());
+    // Windows PowerShell needs Win32k system calls during initialization.
+    native.ui = Some(v1::UiPolicy {
+        disable: false,
+        ..Default::default()
+    });
     native.working_directory = Some(request.cwd.clone());
     native.environment = Some(request.environment.clone());
     native.filesystem = Some(v1::FilesystemPolicy {
