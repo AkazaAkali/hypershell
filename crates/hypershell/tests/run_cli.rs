@@ -297,15 +297,24 @@ fn binary_streams_remain_separate_and_audit_never_enters_stdout() {
 fn successful_and_nonzero_workload_exit_codes_are_preserved() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
-    for (program, expected) in [("/bin/true", 0), ("/bin/false", 1)] {
-        let output = fixture
-            .run_command()
-            .args(["--", program])
-            .output()
-            .unwrap();
-        code(&output, expected);
-        assert!(output.stdout.is_empty());
-    }
+    let successful = fixture
+        .run_command()
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap();
+    code(&successful, 0);
+    assert!(successful.stdout.is_empty());
+
+    let failed = fixture.shell("exit 7").output().unwrap();
+    code(&failed, 7);
+    assert!(failed.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "hypershell: child process exited with code 7"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -421,17 +430,19 @@ fn declared_stream_limit_truncates_output_and_reclaims() {
     let source = fs::read_to_string(&fixture.policy).unwrap();
     let source = source.replace("stdout_max = \"1MiB\"", "stdout_max = \"1B\"");
     fs::write(&fixture.policy, source).unwrap();
-    let output = fixture.shell("printf deferred").output().unwrap();
+    let audit = fixture.root.join("job.jsonl");
+    let output = fixture
+        .run_command()
+        .arg("--audit-log")
+        .arg(&audit)
+        .args(["--", "/bin/sh", "-c", "printf deferred"])
+        .output()
+        .unwrap();
     code(&output, 125);
     assert_eq!(output.stdout, b"d");
     // The event must report the enforced stream ceiling, not the job-level
     // max_output_bytes aggregate (16 MiB by default).
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let pointer = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("hypershell: audit: "))
-        .expect("audit pointer line");
-    let events = fs::read_to_string(pointer).expect("default audit file exists");
+    let events = fs::read_to_string(audit).expect("explicit audit file exists");
     let limit = events
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

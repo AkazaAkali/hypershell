@@ -96,21 +96,20 @@ impl Backend for WindowsBackend {
     }
 
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
-        let native = capabilities();
+        let native = capabilities()?;
         Ok(BackendProbe {
             controls: controls(),
-            blockers: (!native.psec)
-                .then(|| "MXC PSEC unavailable".into())
-                .into_iter()
-                .collect(),
+            blockers: native.blocker.into_iter().collect(),
             details: json!({"psec_api_present": native.psec, "deny_paths": native.deny_paths, "policy_installation": "at_launch"}),
         })
     }
 
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
-        let native = capabilities();
-        if !native.psec {
-            return Err(ExecutionError::Unsupported("MXC PSEC unavailable".into()));
+        let native = capabilities().map_err(|error| {
+            io::Error::other(format!("MXC native capability probe failed: {error}"))
+        })?;
+        if let Some(reason) = native.blocker {
+            return Err(ExecutionError::Unsupported(reason));
         }
         let declaration = job.snapshot.declaration();
         let restrictions = job.snapshot.job_restrictions();
@@ -237,7 +236,7 @@ impl Backend for WindowsBackend {
         if !scratch.as_os_str().is_empty() {
             local_path("scratch", &scratch, false)?;
         }
-        probe_request(&request).map_err(|error| ExecutionError::Unsupported(error.to_string()))?;
+        probe_request(&request)?;
         let job_object = Job::new()?;
         let report = PreparationReport {
             backend: ID,

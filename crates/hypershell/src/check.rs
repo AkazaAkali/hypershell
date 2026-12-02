@@ -25,7 +25,6 @@ pub fn probe_run(json_output: bool, audit_log: Option<&Path>) -> io::Result<Exit
 fn probe_inner(json_output: bool, audit_log: Option<&Path>) -> io::Result<ExitCode> {
     let (descriptor, report) = platform::probe()?;
     let mut audit = Audit::new(audit_log)?;
-    audit.announce()?;
     audit.record(
         Context::new("probe_only"),
         AuditEvent::ProbeResult { probe: &report },
@@ -61,7 +60,6 @@ fn check_inner(
     };
     let (runtime, descriptor, probe) = platform::runtime()?;
     let mut audit = Audit::new(audit_log)?;
-    audit.announce()?;
     let job = JobSpec::new(
         Arc::clone(&snapshot),
         [snapshot.declaration().preparation_entry()],

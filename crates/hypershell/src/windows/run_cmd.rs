@@ -1,6 +1,6 @@
 //! Windows foreground execution through the shared runtime.
 
-use crate::{audit::Audit, platform, profile};
+use crate::{audit::Audit, platform, profile, run_diagnostics};
 use hypershell_core::execution::{ExecutionBackend, ExecutionError, JobSpec, TerminationReason};
 use std::{
     ffi::{OsStr, OsString},
@@ -174,14 +174,13 @@ pub fn run(
     }
     let mut signals = SignalHandlers::install()?;
     let mut audit = Audit::new(audit_log)?;
-    audit.announce()?;
     let (runtime, _, probe) = platform::runtime()?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {
             Ok(prepared) => prepared,
             Err(error) => {
                 audit.policy("run", &job.snapshot, &probe, None, Some(&error.to_string()))?;
-                eprintln!("hypershell: {error}");
+                run_diagnostics::write_execution_failure(&mut io::stderr().lock(), &error)?;
                 return Ok(ExitCode::from(error.exit_code() as u8));
             }
         };
@@ -220,6 +219,7 @@ pub fn run(
         audit.exited(&job.snapshot, &result)?;
         write_workload_output(io::stdout().lock(), &result.stdout)?;
         write_workload_output(io::stderr().lock(), &result.stderr)?;
+        run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
         let code = if cancellation_requested {
             130
         } else {

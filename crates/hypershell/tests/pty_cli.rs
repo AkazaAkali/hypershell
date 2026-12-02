@@ -91,18 +91,10 @@ impl Fixture {
     }
 
     fn no_scratch(&self) {
-        // The CLI's default audit file lives under TMPDIR; it is test-owned
-        // residue, not runtime scratch.
-        for entry in fs::read_dir(self.root.join("automatic")).unwrap() {
-            let entry = entry.unwrap();
-            let residue = entry.path();
-            let is_audit = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("hypershell-audit-"));
-            assert!(is_audit, "unexpected scratch residue: {residue:?}");
-            fs::remove_file(&residue).unwrap();
-        }
+        assert_eq!(
+            fs::read_dir(self.root.join("automatic")).unwrap().count(),
+            0
+        );
     }
 }
 

@@ -8,6 +8,7 @@ mod profile;
 mod profile_cmd;
 #[cfg_attr(windows, path = "windows/run_cmd.rs")]
 mod run_cmd;
+mod run_diagnostics;
 #[cfg_attr(windows, path = "windows/serve.rs")]
 mod serve;
 #[cfg(target_os = "linux")]
@@ -576,19 +577,17 @@ fn main() -> ExitCode {
     ) {
         reexec::maybe_reexec(&args);
     }
+    let failure = if matches!(&command, Command::Run { .. }) {
+        "sandbox failure"
+    } else {
+        "diagnostic probe or output failed"
+    };
     match run(command, workspace_defaulted) {
         Ok(status) => status,
         Err(error) => {
             // stderr itself may be the failed audit/output sink. Preserve the
             // infrastructure exit code even when the diagnostic cannot be sent.
-            if writeln!(
-                io::stderr().lock(),
-                "hypershell: diagnostic probe or output failed: {error}"
-            )
-            .is_err()
-            {
-                return ExitCode::from(125);
-            }
+            let _ = writeln!(io::stderr().lock(), "hypershell: {failure}: {error}");
             ExitCode::from(125)
         }
     }
@@ -793,9 +792,7 @@ const RUN_HELP: &str = concat!(
     "      --deny-syscall NAME      Deny a syscall beyond the policy (repeatable)\n",
     "      --restrictions JSON      Job-local tightening: filesystem,\n",
     "                               capability_drop, additional_deny\n",
-    "      --audit-log PATH         Append JSONL audit events to PATH; by\n",
-    "                               default they go to a private file under the\n",
-    "                               temporary directory, announced on stderr\n",
+    "      --audit-log PATH         Enable JSONL audit logging to PATH\n",
     "\n",
     "Exit codes:\n",
     "  0      the payload exited successfully\n",
@@ -824,9 +821,7 @@ const CHECK_HELP: &str = concat!(
     "      --workspace PATH         Trusted workspace binding\n",
     "                               (default: current directory)\n",
     "      --json                   Machine-readable report\n",
-    "      --audit-log PATH         Append JSONL audit events to PATH; by\n",
-    "                               default a private temporary file, announced\n",
-    "                               on stderr\n",
+    "      --audit-log PATH         Enable JSONL audit logging to PATH\n",
     "      --probe-only             Report host enforcement capabilities only\n",
     "\n",
     "Exit codes:\n",

@@ -12,9 +12,9 @@ hypershell check --probe-only --json --audit-log /trusted/logs/probe.jsonl
 hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/true
 ```
 
-省略 `--audit-log` 时写入系统临时目录下的私有 0600 文件，路径以一行 `hypershell: audit: <path>` 打印到 stderr，保留交给临时目录的常规清理策略。stdout 始终只保留诊断报告或载荷字节；stderr 只含指针行、警告、载荷 stderr、基础设施诊断和终止原因。显式文件只接收审计且不打印指针行。`--audit-log` 必须在 run 的 `--` 之前；之后仍是载荷原始参数。缺值、空值、重复选项或在其它子命令使用返回 2。路径保留原生字节，不要求 UTF-8。
+`--audit-log` 启用 JSONL 审计。默认关闭审计，CLI 直接通过 stdout 输出诊断报告或载荷字节，通过 stderr 输出载荷 stderr、警告及失败原因。`run` 的 `--audit-log` 须放在 `--` 之前，分隔符后的参数原样传给载荷。缺值、空值、重复选项或在其它子命令使用返回 2。路径支持平台原生编码。
 
-文件追加而不截断，父目录必须存在。新文件以 0600 创建（umask 可进一步收紧），不改既有文件权限。使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3；拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 不保证路径所有祖先都无 symlink；日志路径由调用者选择。单个调用内记录保持顺序；并发命令应各用独立日志，未实现跨进程 record 锁。既有内容应是以 LF 结束的有效 JSONL，不验证/修复已有历史。
+日志的父目录必须存在。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
 
 ## 信封
 
@@ -44,7 +44,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 `check` 真实准备并 discard 资源后记录策略结果，`policy_compiled=true`、`execution_policy_compiled` 如实表示是否编译成功；`enforcement_installed=false`、`workload_executed=false`，不会记录 Started/Exited。清理失败也如实保留已完成编译、报告 FailClosed。`--probe-only` 只记录 ProbeResult，不伪造不存在的策略。无效 TOML、策略加载失败或无法获得探测报告时没有足够事实，不保证 PolicyApplied。
 
-`run` 在准备完成或拒绝后写 ProbeResult/PolicyApplied，成功准备后的记录全部成功交付才 execute；记录失败显式 discard。Started 在 CLI 观察到 exec 确认时排队，主循环每次尝试有界非阻塞写入，背压不会阻止信号转发、PTY 和 Runtime 等待。短命令也会补齐真实 Started；仅 fork 出 PID 但 exec 失败的任务不会伪造 Started。终态先排空待发 Started，再写资源事件、Exited，最后回放捕获输出。Exited 的 exit_code 为载荷/Runtime 结果；wrapper 的 SIGINT/SIGTERM 返回 130/143，不覆盖日志中真实载荷的退出原因。
+启用审计时，`run` 在准备完成或拒绝后写 ProbeResult/PolicyApplied，准备成功的任务在记录写入后执行。写入失败时释放准备资源。Unix CLI 在观察到 exec 确认时将 Started 排队，主循环每次尝试有界非阻塞写入，信号转发、PTY 和 Runtime 等待可以继续。短命令也会补齐已确认的 Started。终态先排空待发 Started，再写资源事件、Exited，最后回放捕获输出。Exited 的 exit_code 为载荷或 Runtime 的结果。CLI 因 SIGINT/SIGTERM 返回 130/143 时，日志保留载荷本身的退出原因。
 
 ### 资源单位
 

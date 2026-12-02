@@ -46,16 +46,22 @@ fn native() -> io::Result<Arc<dyn Backend>> {
     Ok(Arc::new(hypershell_backend_windows::WindowsBackend))
 }
 
+fn probe_native(backend: &dyn Backend) -> io::Result<BackendProbe> {
+    backend
+        .probe()
+        .map_err(|error| io::Error::other(format!("native capability probe failed: {error}")))
+}
+
 pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
     let backend = native()?;
     let descriptor = backend.descriptor();
-    Ok((descriptor, backend.probe().map_err(io::Error::other)?))
+    Ok((descriptor, probe_native(backend.as_ref())?))
 }
 
 pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
     let backend = native()?;
     let descriptor = backend.descriptor();
-    let probe = backend.probe().map_err(io::Error::other)?;
+    let probe = probe_native(backend.as_ref())?;
     let registry = BackendRegistry::new(vec![backend]).map_err(io::Error::other)?;
     Ok((
         Runtime::new(registry).map_err(io::Error::other)?,

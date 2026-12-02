@@ -251,6 +251,10 @@ fn audit_file_appends_instead_of_truncating_previous_invocations() {
         &fixture.run().args(["--", "/bin/true"]).output().unwrap(),
         0,
     );
+    assert_eq!(
+        fs::metadata(&fixture.audit).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let first = fs::read(&fixture.audit).unwrap();
     code(
         &fixture.run().args(["--", "/bin/false"]).output().unwrap(),
@@ -265,7 +269,7 @@ fn audit_file_appends_instead_of_truncating_previous_invocations() {
 }
 
 #[test]
-fn default_audit_is_a_private_temporary_file_pointed_at_by_stderr() {
+fn run_without_audit_log_creates_no_log_or_pointer() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
     let output = fixture
@@ -277,28 +281,26 @@ fn default_audit_is_a_private_temporary_file_pointed_at_by_stderr() {
         .unwrap();
     code(&output, 0);
     assert!(output.stdout.is_empty());
-    // The terminal gets exactly one pointer line, never the JSONL events.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let pointer = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("hypershell: audit: "))
-        .expect("audit pointer line");
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    let path = std::path::PathBuf::from(pointer);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    launch_evidence(&parse(&fs::read(&path).unwrap()));
+    assert!(output.stderr.is_empty(), "{output:?}");
     assert!(!fixture.audit.exists());
-    fs::remove_file(&path).unwrap();
     fixture.cleaned();
 }
 
 #[test]
 fn probe_only_emits_no_policy_or_workload_evidence() {
     let fixture = Fixture::new();
+    let default = fixture
+        .command("check")
+        .args(["--probe-only", "--json"])
+        .output()
+        .unwrap();
+    code(&default, 0);
+    assert!(default.stderr.is_empty(), "{default:?}");
+    let report: Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(report["scope"], "probe_only");
+    assert!(!fixture.audit.exists());
+    fixture.cleaned();
+
     let output = fixture
         .command("check")
         .args(["--probe-only", "--json", "--audit-log"])
@@ -669,10 +671,9 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
 }
 
 #[test]
-fn default_audit_file_does_not_prevent_sigterm_from_reaping_the_workload() {
+fn sigterm_reaps_the_workload_without_an_audit_log() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();
-    let automatic = fixture.root.join("automatic");
     let mut command = fixture.command("run");
     command.arg("--profile").arg(&fixture.profile).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
     let mut child = ManagedChild(
@@ -682,32 +683,6 @@ fn default_audit_file_does_not_prevent_sigterm_from_reaping_the_workload() {
             .spawn()
             .unwrap(),
     );
-    // The default sink is a private file under the CLI's temporary
-    // directory; find it while the workload is still running.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let audit_path = loop {
-        let found = fs::read_dir(&automatic)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("hypershell-audit-"))
-            });
-        if let Some(path) = found {
-            break path;
-        }
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "CLI exited before creating the default audit file"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "no default audit file was created"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(text) = fs::read_to_string(fixture.root.join("ready")) {
@@ -717,33 +692,14 @@ fn default_audit_file_does_not_prevent_sigterm_from_reaping_the_workload() {
         }
         assert!(
             child.0.try_wait().unwrap().is_none(),
-            "default audit file prevented execution"
+            "CLI exited before workload readiness"
         );
         assert!(Instant::now() < deadline, "workload did not run");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Audit records must never hold the runtime hostage: SIGTERM still
-    // forwards and reclaims the trapped workload.
     let cli_pid = child.0.id();
     assert_eq!(unsafe { libc::kill(cli_pid as i32, libc::SIGTERM) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let remaining: Vec<_> = fs::read_dir(&automatic)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .collect();
-        if remaining.len() == 1 && remaining[0] == audit_path {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "default audit file prevented resource cleanup"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    no_cgroup(probe, cli_pid);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(7);
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
             break status;
@@ -755,10 +711,8 @@ fn default_audit_file_does_not_prevent_sigterm_from_reaping_the_workload() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(status.code(), Some(143));
-    let events = String::from_utf8_lossy(&fs::read(&audit_path).unwrap()).into_owned();
-    assert!(events.contains("\"event\":\"PolicyApplied\""));
-    assert!(events.contains("\"event\":\"SandboxExited\""));
-    fs::remove_file(&audit_path).unwrap();
+    no_cgroup(probe, cli_pid);
+    assert!(!fixture.audit.exists());
     fixture.cleaned();
 }
 

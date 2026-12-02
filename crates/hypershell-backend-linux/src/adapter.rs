@@ -23,7 +23,9 @@ pub struct LinuxBackend {
 
 impl LinuxBackend {
     pub fn new() -> Result<Self, ExecutionError> {
-        let probe = capabilities::probe()?;
+        let probe = capabilities::probe().map_err(|error| {
+            std::io::Error::other(format!("native capability probe failed: {error}"))
+        })?;
         let launcher = Arc::new(Launcher::new()?);
         Ok(Self { probe, launcher })
     }

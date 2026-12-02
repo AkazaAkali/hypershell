@@ -23,7 +23,7 @@ use hypershell_core::{
     execution::{ExecutionBackend, ExecutionError, JobHandle, JobSpec, Runtime, TerminationReason},
 };
 
-use crate::{audit::Audit, profile};
+use crate::{audit::Audit, profile, run_diagnostics};
 
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
@@ -404,7 +404,6 @@ pub fn run(
     };
     let result = InterruptibleWriter::new(libc::STDOUT_FILENO).and_then(|mut output| {
         let mut audit = Audit::new(audit_log)?;
-        audit.announce()?;
         run_inner(
             selector,
             options,
@@ -424,7 +423,7 @@ pub fn run(
             // Preserve real infrastructure failure even if cancellation arrives
             // while reporting it. Do not send this error back to main's ordinary
             // buffered stderr, which could block again after our handler ends.
-            let _ = writeln!(error_output, "hypershell: {error}");
+            let _ = writeln!(error_output, "hypershell: sandbox failure: {error}");
             exit_status(125)
         }
     };
@@ -683,12 +682,7 @@ fn run_job(
         .and_then(|()| error_output.flush());
     stdout_result?;
     stderr_result?;
-    if !matches!(result.reason, TerminationReason::Exited { .. }) {
-        write!(error_output, "hypershell: termination: ")?;
-        serde_json::to_writer(&mut *error_output, &result.reason)?;
-        writeln!(error_output)?;
-        error_output.flush()?;
-    }
+    run_diagnostics::write_termination(error_output, &result)?;
     Ok(interrupt_status().unwrap_or_else(|| exit_status(result.exit_code)))
 }
 
@@ -741,7 +735,7 @@ fn execution_failure(
     output: &mut InterruptibleWriter,
     error: &ExecutionError,
 ) -> io::Result<ExitCode> {
-    if let Err(write_error) = writeln!(output, "hypershell: {error}") {
+    if let Err(write_error) = run_diagnostics::write_execution_failure(output, error) {
         if !is_cancelled(&write_error) || error.exit_code() != 125 {
             return Err(write_error);
         }

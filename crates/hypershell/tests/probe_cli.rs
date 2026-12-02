@@ -141,8 +141,9 @@ fn probe_infrastructure_failure_exits_with_setup_error() {
         assert_eq!(result.status.code(), Some(125));
         assert!(result.stdout.is_empty());
         if limit == 6 {
-            assert!(String::from_utf8_lossy(&result.stderr)
-                .contains("diagnostic probe or output failed"));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains("diagnostic probe or output failed"), "{stderr}");
+            assert!(stderr.contains("native capability probe failed"), "{stderr}");
         }
     }
 }

@@ -64,18 +64,7 @@ impl Fixture {
     }
 
     fn scratch_empty(&self) {
-        // The CLI's default audit file lives under TMPDIR; it is test-owned
-        // residue, not runtime scratch.
-        for entry in fs::read_dir(self.root.join("tmp")).unwrap() {
-            let entry = entry.unwrap();
-            let residue = entry.path();
-            let is_audit = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("hypershell-audit-"));
-            assert!(is_audit, "unexpected scratch residue: {residue:?}");
-            fs::remove_file(&residue).unwrap();
-        }
+        assert_eq!(fs::read_dir(self.root.join("tmp")).unwrap().count(), 0);
     }
 }
 
@@ -137,26 +126,7 @@ fn check_prepares_or_refuses_without_claiming_installation_or_execution() {
             status => panic!("unexpected status {status:?}: {report}"),
         }
         assert!(report["probe"]["controls"].is_object());
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        let pointer = stderr
-            .lines()
-            .find_map(|line| line.strip_prefix("hypershell: audit: "))
-            .expect("audit pointer line");
-        let events: Vec<Value> = fs::read_to_string(pointer)
-            .expect("default audit file exists")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("check audit is JSONL"))
-            .collect();
-        for name in ["ProbeResult", "PolicyApplied"] {
-            assert!(
-                events.iter().any(|event| event["event"] == name),
-                "{events:?}"
-            );
-        }
-        assert!(events.iter().all(|event| !matches!(
-            event["event"].as_str(),
-            Some("SandboxStarted" | "SandboxExited")
-        )));
+        assert!(result.stderr.is_empty(), "{result:?}");
         fixture.scratch_empty();
     }
 }

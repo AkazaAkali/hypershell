@@ -1,6 +1,7 @@
 //! Windows process-container launch primitives for the trusted runtime.
 #![cfg(windows)]
 
+use hypershell_core::execution::ExecutionError;
 use mxc_sdk::{mxc_common::cmdline, v1};
 use std::io;
 
@@ -21,20 +22,22 @@ struct LaunchRequest {
     pub deny: Vec<String>,
 }
 
-#[derive(Default)]
 struct Capabilities {
     psec: bool,
     deny_paths: bool,
+    blocker: Option<String>,
 }
 
-fn capabilities() -> Capabilities {
-    match v1::probe(None) {
-        Ok(result) if result.error.is_none() => Capabilities {
-            psec: result.probes.base_container_api_present,
-            deny_paths: result.probes.base_container_supports_deny_paths,
-        },
-        _ => Capabilities::default(),
-    }
+fn capabilities() -> io::Result<Capabilities> {
+    let result = v1::probe(None).map_err(|error| io::Error::other(error.to_string()))?;
+    let psec = result.probes.base_container_api_present;
+    Ok(Capabilities {
+        psec,
+        deny_paths: result.probes.base_container_supports_deny_paths,
+        blocker: result
+            .error
+            .or_else(|| (!psec).then(|| "MXC PSEC unavailable".into())),
+    })
 }
 
 fn native_request(request: &LaunchRequest) -> io::Result<v1::ContainerRequest> {
@@ -78,15 +81,20 @@ fn native_request(request: &LaunchRequest) -> io::Result<v1::ContainerRequest> {
     Ok(native)
 }
 
-fn probe_request(request: &LaunchRequest) -> io::Result<()> {
-    let native = native_request(request)?;
-    let report = v1::probe(Some(&native))
-        .map_err(|_| io::Error::other("MXC request capability probe failed"))?;
-    if report.error.is_some() || !report.probes.base_container_api_present {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "native MXC cannot serve the request",
-        ));
+fn probe_request(request: &LaunchRequest) -> Result<(), ExecutionError> {
+    let native =
+        native_request(request).map_err(|error| ExecutionError::Unsupported(error.to_string()))?;
+    let report = v1::probe(Some(&native)).map_err(|error| match error.code {
+        v1::ErrorCode::MalformedRequest | v1::ErrorCode::PolicyValidation => {
+            ExecutionError::Rejected(error.to_string())
+        }
+        _ => io::Error::other(format!("MXC request capability probe failed: {error}")).into(),
+    })?;
+    if let Some(reason) = report.error {
+        return Err(ExecutionError::Unsupported(reason));
+    }
+    if !report.probes.base_container_api_present {
+        return Err(ExecutionError::Unsupported("MXC PSEC unavailable".into()));
     }
     Ok(())
 }
