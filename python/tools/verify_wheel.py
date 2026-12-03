@@ -44,7 +44,7 @@ def verify(path: Path) -> None:
         if len(license_names) != 1 or wheel.read(license_names[0]) != (root / "LICENSE").read_bytes():
             raise RuntimeError("wheel must contain the project Apache-2.0 LICENSE")
         package_metadata = wheel.read(prefix + "METADATA").decode()
-        if f"Version: {version}\n" not in package_metadata:
+        if f"Version: {version}" not in package_metadata.splitlines():
             raise RuntimeError("wheel package version differs from SDK")
         if bundle_runtime:
             verify_runtime(wheel, root, prefix, backend, version)

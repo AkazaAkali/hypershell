@@ -124,12 +124,15 @@ def _open_windows_runtime(path: Path) -> int:
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         kernel.CloseHandle(handle)
         raise
-    info = os.fstat(fd)
-    if (not stat.S_ISREG(info.st_mode)
-            or _identity(info, compare_with_path=True) != _identity(path.lstat(), compare_with_path=True)):
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode)
+                or _identity(info) != _identity(path.lstat())):
+            raise RuntimeValidationError("runtime pathname changed while opening")
+        return fd
+    except BaseException:
         os.close(fd)
-        raise RuntimeValidationError("runtime pathname changed while opening")
-    return fd
+        raise
 
 
 def validate_pe(fd: int) -> None:
@@ -296,12 +299,13 @@ def _version(fd: int, expected: str, path: Path) -> None:
         process.stdout.close()
 
 
-def _identity(info: os.stat_result, *, compare_with_path: bool = False) -> tuple[int, ...]:
-    mode = info.st_mode
-    if compare_with_path and sys.platform == "win32":
-        # CPython adds execute bits based on the filename in path-based stats.
-        mode &= ~0o111
-    return (info.st_dev, info.st_ino, mode, info.st_uid, info.st_gid,
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    if sys.platform == "win32":
+        # Windows path and descriptor stats can disagree on execute bits and
+        # ctime. Change time can also settle after creation as NTFS flushes
+        # metadata. Compare file ID, size and modification time instead.
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
@@ -333,14 +337,15 @@ def verified_runtime(
             raise RuntimeValidationError("runtime changed during validation")
         if sys.platform in {"darwin", "win32"}:
             path_info = path.lstat()
-            if _identity(path_info, compare_with_path=True) != _identity(opened_info, compare_with_path=True):
+            if _identity(path_info) != _identity(opened_info):
                 raise RuntimeValidationError("runtime pathname changed during validation")
         if sys.platform == "darwin":
             _signature_cache = signature_key
         yield fd
         # Unlinking/replacing the pathname changes ctime but not the pinned
         # executable contents. Continue to reject content/mode/owner changes.
-        if _identity(os.fstat(fd))[:-1] != before[:-1]:
+        current = _identity(os.fstat(fd))
+        if (current != before if sys.platform == "win32" else current[:-1] != before[:-1]):
             raise RuntimeValidationError("runtime changed while its descriptor was in use")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeValidationError(f"cannot validate runtime {path}: {exc}") from exc

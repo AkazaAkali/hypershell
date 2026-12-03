@@ -1,0 +1,7 @@
+FlatBuffers Rust runtime
+Copyright 2018 Google Inc. All rights reserved.
+Copyright 2020 Google Inc. All rights reserved.
+Copyright 2021 Google Inc. All rights reserved.
+
+FlatBuffers is licensed under the Apache License, Version 2.0.
+See LICENSE alongside this THIRD_PARTY_NOTICES.txt for the full license terms.

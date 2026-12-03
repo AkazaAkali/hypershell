@@ -193,6 +193,11 @@ def main() -> int:
                 if (not workspace_smoke_passed(workspace, checked.exit_code, checked.stdout)
                         or not checked.cleanup_completed):
                     raise RuntimeError(f"default SDK profile failed: {checked.reason}; {checked.stderr!r}")
+                for status in (256, -1073741515):
+                    exited = sdk.run([*shell, f"exit {status}"])
+                    if (exited.exit_code != status
+                            or exited.reason != {"kind": "exited", "code": status}):
+                        raise RuntimeError(f"SDK changed the Windows exit status: {exited.reason}")
                 failed = sdk.run([missing], max_output_bytes=1)
                 if (failed.exit_code != 125 or failed.pid is not None or failed.stdout
                         or failed.reason["kind"] != "runtime_error"
