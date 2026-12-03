@@ -1,13 +1,16 @@
 """Portable tests for Windows runtime and blocking pipe helpers."""
 
 import os
+import platform
 import struct
+import sys
 import threading
 import time
 
 import pytest
 
-from hypershell._runtime import RuntimeValidationError, validate_pe
+from hypershell._runtime import RuntimeValidationError, _identity, validate_pe, verified_runtime
+from hypershell._version import VERSION
 from hypershell.client import Client
 from hypershell.errors import ProtocolError
 
@@ -23,10 +26,26 @@ def test_pe_requires_amd64_executable(tmp_path):
     with path.open("rb") as stream:
         validate_pe(stream.fileno())
         assert stream.tell() == 0
+    if (sys.platform == "win32" and platform.machine().lower() in {"amd64", "x86_64"}
+            and struct.calcsize("P") == 8):
+        with verified_runtime(path, VERSION, check_version=False) as fd:
+            assert os.fstat(fd).st_size == len(image)
     struct.pack_into("<H", image, 86, 0x2002)
     path.write_bytes(image)
     with path.open("rb") as stream, pytest.raises(RuntimeValidationError, match="DLL"):
         validate_pe(stream.fileno())
+
+
+def test_windows_path_identity_ignores_only_execute_bits(monkeypatch):
+    opened = os.stat_result((0o100666, 1, 2, 1, 0, 0, 90, 0, 0, 0))
+    named = os.stat_result((0o100777, 1, 2, 1, 0, 0, 90, 0, 0, 0))
+    replacement = os.stat_result((0o100777, 3, 2, 1, 0, 0, 90, 0, 0, 0))
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "win32")
+        assert _identity(opened, compare_with_path=True) == _identity(named, compare_with_path=True)
+        assert _identity(opened, compare_with_path=True) != _identity(replacement, compare_with_path=True)
+        assert _identity(opened) != _identity(named)
 
 
 def test_blocking_pipe_deadline_and_descriptor_ownership():

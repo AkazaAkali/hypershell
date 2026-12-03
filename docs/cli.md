@@ -44,3 +44,14 @@ Linux 普通用户需要可用的 namespace、NNP、seccomp 和有效的 cgroup 
 | CLI 参数错误 | 2 |
 
 `serve --stdio` 提供 SDK 使用的 [proto=3 服务](protocol.md)。 `learn` 在 Linux 从可信命令生成完整的人工审阅草稿，见 [learn](learn.md)。
+
+### Windows 可执行文件查找
+
+在 Windows MXC 上，`run -- powershell.exe ...` 这类裸命令按 Win32 的原生顺序查找入口程序。搜索范围包括启动器继承的 `PATH`，因此同一个裸命令在终端和服务中可能得到不同结果。Profile 的 `identity.environment.PATH` 随任务环境传给目标进程，供任务启动后的命令查找使用。 [Win32 搜索规则](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+
+需要稳定启动同一个可执行文件时，传入它的绝对路径。下例使用系统自带的 Windows PowerShell 5.1 和一个已存在的本地盘工作区 `C:\work`。
+
+```powershell
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+hypershell run --profile windows-tool-execution --workspace 'C:\work' -- $powershell -NoProfile -NonInteractive -Command 'Get-ChildItem'
+```

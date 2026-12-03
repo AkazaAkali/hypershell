@@ -42,7 +42,7 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 |---|---|
 | `profile` | Runtime 注册表名称，默认为 `python-code`。 |
 | `workspace`、`agent_root` | 可信调用方提供的绝对目录。仅在策略执行字段引用相应变量时必需。 |
-| `argv` | 非空字符串列表或元组。裸命令使用最终任务环境的 `PATH`。 |
+| `argv` | 非空字符串列表或元组。Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows 按 [启动器的原生搜索规则](cli.md#windows-可执行文件查找) 查找。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
 | `env` | 当前任务的字符串映射。策略在 `identity.environment` 显式固定的值受保护。 |
 | `filesystem` | 可提供 `read_only`、`read_write` 和 `deny`。前两项分别替换并收窄基线授权，后者追加目录及其子树的拒绝。使用绝对路径。Linux 准备报告会警告不存在的拒绝目标。 |
@@ -52,6 +52,22 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
+
+### 在 Windows 上使用绝对路径
+
+`Sandbox.run(env={"PATH": ...})` 为新建任务设置 `PATH`。初始裸命令由 Win32 在启动器环境下查找，因此服务或其他应用启动 SDK 时，查找结果取决于该启动环境。需要稳定启动 Windows PowerShell 5.1 时，把它的绝对路径放在 `argv[0]`。下例使用已存在的本地盘工作区 `C:\work`。 [Windows CLI 查找规则](cli.md#windows-可执行文件查找)
+
+```python
+import os
+from pathlib import Path
+
+from hypershell import Sandbox
+
+powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+with Sandbox(profile="windows-tool-execution", workspace=Path(r"C:\work")) as sandbox:
+    result = sandbox.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", "Get-ChildItem"])
+    print(result.exit_code)
+```
 
 ## 结果和生命周期
 

@@ -9,6 +9,9 @@ use std::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const REQUEST_MAX: u64 = 8 * 1024 * 1024;
+// The initial word is the workload PID. Zero introduces a bounded diagnostic.
+pub(crate) const LAUNCH_ERROR_PID: u32 = 0;
+pub(crate) const LAUNCH_ERROR_MAX: usize = 4096;
 
 pub(crate) fn start(
     job: &Job,
@@ -73,7 +76,17 @@ pub fn run_helper() -> io::Result<()> {
             "MXC stdin is too large",
         ));
     }
-    let mut child = spawn(&request)?;
+    let mut child = match spawn(&request) {
+        Ok(child) => child,
+        Err(error) => {
+            let message = error.to_string();
+            let bytes = message.as_bytes();
+            let mut output = io::stdout().lock();
+            output.write_all(&LAUNCH_ERROR_PID.to_le_bytes())?;
+            output.write_all(&bytes[..bytes.len().min(LAUNCH_ERROR_MAX)])?;
+            return output.flush();
+        }
+    };
     let mut stdout = child
         .take_stdout()
         .ok_or_else(|| io::Error::other("missing workload stdout"))?;

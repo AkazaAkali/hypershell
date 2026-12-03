@@ -125,7 +125,8 @@ def _open_windows_runtime(path: Path) -> int:
         kernel.CloseHandle(handle)
         raise
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or _identity(info) != _identity(path.lstat()):
+    if (not stat.S_ISREG(info.st_mode)
+            or _identity(info, compare_with_path=True) != _identity(path.lstat(), compare_with_path=True)):
         os.close(fd)
         raise RuntimeValidationError("runtime pathname changed while opening")
     return fd
@@ -295,8 +296,12 @@ def _version(fd: int, expected: str, path: Path) -> None:
         process.stdout.close()
 
 
-def _identity(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+def _identity(info: os.stat_result, *, compare_with_path: bool = False) -> tuple[int, ...]:
+    mode = info.st_mode
+    if compare_with_path and sys.platform == "win32":
+        # CPython adds execute bits based on the filename in path-based stats.
+        mode &= ~0o111
+    return (info.st_dev, info.st_ino, mode, info.st_uid, info.st_gid,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
@@ -313,7 +318,8 @@ def verified_runtime(
     fd = None
     try:
         fd = _open_runtime(path, require_root=require_root)
-        before = _identity(os.fstat(fd))
+        opened_info = os.fstat(fd)
+        before = _identity(opened_info)
         if sys.platform == "darwin":
             signature_key = (os.getpid(), str(path), before)
             validate_macho(fd, path, check_signature=signature_key != _signature_cache)
@@ -325,8 +331,10 @@ def verified_runtime(
             _version(fd, expected_runtime_version(sdk_version), path)
         if _identity(os.fstat(fd)) != before:
             raise RuntimeValidationError("runtime changed during validation")
-        if sys.platform in {"darwin", "win32"} and _identity(os.stat(path, follow_symlinks=False)) != before:
-            raise RuntimeValidationError("runtime pathname changed during validation")
+        if sys.platform in {"darwin", "win32"}:
+            path_info = path.lstat()
+            if _identity(path_info, compare_with_path=True) != _identity(opened_info, compare_with_path=True):
+                raise RuntimeValidationError("runtime pathname changed during validation")
         if sys.platform == "darwin":
             _signature_cache = signature_key
         yield fd

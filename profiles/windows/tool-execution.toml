@@ -20,6 +20,7 @@ inherit_environment = ["SystemRoot"]
 working_directory = "${WORKSPACE}"
 
 [identity.environment]
+LOCALAPPDATA = "${SANDBOX_TMP}"
 TEMP = "${SANDBOX_TMP}"
 TMP = "${SANDBOX_TMP}"
 

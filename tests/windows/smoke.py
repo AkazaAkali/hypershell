@@ -133,6 +133,14 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
             kernel.CloseHandle(process)
 
 
+def workspace_smoke_passed(workspace, exit_code, stdout):
+    result = workspace / "result.txt"
+    return (exit_code == 0
+            and b"windows-mxc-smoke-passed" in stdout.splitlines()
+            and result.is_file()
+            and result.read_text(encoding="ascii").strip() == "workspace-write")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -157,21 +165,39 @@ def main() -> int:
         baseline = subprocess.run(shell + [PAYLOAD], cwd=workspace, timeout=30)
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
-        result = workspace / "result.txt"
-        result.unlink()
-        sandbox = subprocess.run(
-            [str(runtime), "run", "--profile", selector, "--workspace", str(workspace),
-             "--", *shell, PAYLOAD],
-            cwd=workspace, capture_output=True, timeout=150,
+        cli = [str(runtime), "run", "--workspace", str(workspace)]
+        for mode, profile_args in [("default", []), ("explicit", ["--profile", selector])]:
+            (workspace / "result.txt").unlink()
+            sandbox = subprocess.run(
+                [*cli, *profile_args, "--", *shell, PAYLOAD],
+                cwd=workspace, capture_output=True, timeout=150,
+            )
+            if not workspace_smoke_passed(workspace, sandbox.returncode, sandbox.stdout):
+                sys.stderr.buffer.write(sandbox.stderr)
+                parser.exit(1, f"FAIL: {mode} CLI profile launch or filesystem enforcement\n")
+
+        missing = str(workspace / "missing.exe")
+        failed = subprocess.run(
+            [*cli, "--max-output-bytes", "1", "--", missing],
+            cwd=workspace, capture_output=True, timeout=30,
         )
-        if (sandbox.returncode != 0
-                or b"windows-mxc-smoke-passed" not in sandbox.stdout.splitlines()
-                or not result.is_file()
-                or result.read_text(encoding="ascii").strip() != "workspace-write"):
-            sys.stderr.buffer.write(sandbox.stderr)
-            parser.exit(1, "FAIL: MXC launch or filesystem enforcement\n")
+        if failed.returncode != 125 or b"CreateProcessW failed" not in failed.stderr or failed.stdout:
+            sys.stderr.buffer.write(failed.stderr)
+            parser.exit(1, "FAIL: CLI did not report the MXC launch failure\n")
         if args.sdk:
             from hypershell import Executor, HypershellError, Sandbox
+
+            (workspace / "result.txt").unlink()
+            with Sandbox(workspace=workspace) as sdk:
+                checked = sdk.run([*shell, PAYLOAD])
+                if (not workspace_smoke_passed(workspace, checked.exit_code, checked.stdout)
+                        or not checked.cleanup_completed):
+                    raise RuntimeError(f"default SDK profile failed: {checked.reason}; {checked.stderr!r}")
+                failed = sdk.run([missing], max_output_bytes=1)
+                if (failed.exit_code != 125 or failed.pid is not None or failed.stdout
+                        or failed.reason["kind"] != "runtime_error"
+                        or "CreateProcessW failed" not in failed.reason["message"]):
+                    raise RuntimeError(f"SDK did not report the MXC launch failure: {failed.reason}")
 
             policy = (Sandbox.from_file(selector, workspace=workspace) if Path(selector).is_file()
                       else Sandbox(profile=selector, workspace=workspace))

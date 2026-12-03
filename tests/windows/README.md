@@ -14,13 +14,15 @@ py -m pip install (Get-ChildItem python/dist/*-win_amd64.whl | Select-Object -Ex
 py tests/windows/smoke.py --runtime $runtime --sdk
 ```
 
-Use a clean Python environment for the wheel installation. The CLI test
-verifies workspace writes and denial of a file the host can read. The SDK
-test runs against the installed bundle and checks IPv4 and IPv6 loopback
-denial against reachable host listeners and round-trips binary data over
-stdin and stdout. The timeout, cancellation, disconnect and foreground-exit
-cases exercise task cleanup. Cancellation, disconnect and foreground exit
-hold a Windows synchronization handle to a live descendant to confirm exit.
+Use a clean Python environment for the wheel installation. Both CLI and SDK
+exercise the implicit Windows profile and verify workspace writes and denial
+of a file the host can read. A missing executable checks that both interfaces
+preserve the MXC launch diagnostic. The SDK test runs against the installed
+bundle and checks IPv4 and IPv6 loopback denial against reachable host
+listeners and round-trips binary data over stdin and stdout. The timeout,
+cancellation, disconnect and foreground-exit cases exercise task cleanup.
+Cancellation, disconnect and foreground exit hold a Windows synchronization
+handle to a live descendant to confirm exit.
 The installed SDK also exercises `Executor.run(code=...)`,
 `Executor.run(path=...)`, and `Executor.call(...)`. The SDK supplies the
 base interpreter of the calling Python environment, and the MXC policy

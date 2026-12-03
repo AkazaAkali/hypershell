@@ -44,7 +44,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<serde_json::Valu
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Serialize and write one complete frame, without buffering over the limit.
+/// Serialize, write, and flush one complete frame without buffering over the limit.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let mut body = FrameBuffer(Vec::new());
     serde_json::to_writer(&mut body, value).map_err(|error| {
@@ -54,7 +54,8 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Res
         )
     })?;
     writer.write_all(&(body.0.len() as u32).to_be_bytes())?;
-    writer.write_all(&body.0)
+    writer.write_all(&body.0)?;
+    writer.flush()
 }
 
 struct FrameBuffer(Vec<u8>);
@@ -341,6 +342,15 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             self.inner.flush()
         }
+    }
+
+    #[test]
+    fn write_frame_flushes_buffered_output() {
+        let frame = json!({"id": 1, "type": "hello_ok"});
+        let mut writer = io::BufWriter::new(Vec::new());
+        write_frame(&mut writer, &frame).unwrap();
+        let mut input = writer.get_ref().as_slice();
+        assert_eq!(read_frame(&mut input).unwrap(), Some(frame));
     }
 
     #[test]

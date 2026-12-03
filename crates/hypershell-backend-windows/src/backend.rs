@@ -300,7 +300,16 @@ fn capture(
                     Err(error)
                 };
             }
-            control.mark_started(u32::from_le_bytes(pid));
+            let pid = u32::from_le_bytes(pid);
+            if pid == launcher::LAUNCH_ERROR_PID {
+                let mut message = Vec::new();
+                pipe.take(launcher::LAUNCH_ERROR_MAX as u64)
+                    .read_to_end(&mut message)?;
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&message).into_owned(),
+                ));
+            }
+            control.mark_started(pid);
         }
         let mut captured = Vec::new();
         let mut buffer = [0; 8192];
@@ -430,13 +439,20 @@ impl PreparedTask for Prepared {
                 .join()
                 .map_err(|_| io::Error::other("MXC pipe reader panicked"))?
         };
-        let stdout = collect(stdout)?;
-        let stderr = collect(stderr)?;
+        let stdout = collect(stdout);
         let pid = control.started_pid();
+        let (stdout, launch_error) = match stdout {
+            Ok(output) => (output, None),
+            Err(error) if pid.is_none() => (Vec::new(), Some(error.to_string())),
+            Err(error) => return Err(error.into()),
+        };
+        let stderr = collect(stderr)?;
         if matches!(reason, TerminationReason::Exited { .. }) {
             if pid.is_none() {
                 reason = TerminationReason::RuntimeError {
-                    message: "MXC launcher stopped before workload start".into(),
+                    message: launch_error
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or_else(|| "MXC launcher stopped before workload start".into()),
                 };
             } else if exceeded.load(Ordering::Acquire) {
                 reason = TerminationReason::OutputLimit;

@@ -47,7 +47,8 @@ hostname = "agent-runner"
 - `${WORKSPACE}`（任务目录）和 `${AGENT_ROOT}`（agent 服务与配置树）来自可信调用方显式传入的绝对目录；CLI 的 `profile init` 会把模板 `${AGENT_ROOT}` 占位符按惯例根目录展开成字面量，`${WORKSPACE}` 也可在 init 时钉死，否则运行时绑定（默认为启动目录）。
 - `${SANDBOX_TMP}` 是每个引用它的任务独占目录。授权列表决定该目录在沙箱中可见。策略可显式使用 `TMPDIR` 等环境键。
 - Job 通过文件系统授权替换或 deny、capability drop、syscall additional deny 收紧策略。Job env 可以设置普通键，策略显式的固定值受到保护。Job cwd 在最终授权视图中校验。
-- `identity.working_directory` 和 Job cwd 支持可信路径变量。应用以用户实际身份验证可达目录和可执行对象。裸命令只从最终 `PATH` 查找。
+- `identity.working_directory` 和 Job cwd 支持可信路径变量。应用以用户实际身份验证可达目录和可执行对象。
+- Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows MXC 使用启动器的原生搜索环境。需要固定 Windows 的入口程序时，传入可执行文件的绝对路径。 [Windows 可执行文件查找](cli.md#windows-可执行文件查找)
 
 Linux 对原生可执行文件使用已核验的文件描述符。带 shebang 的脚本由内核将脚本路径交给解释器。直接启动脚本要求其路径由精确文件授权固定，且所在父目录均由沙箱私有路径骨架提供。授权的共享目录不能保证这个条件，运行会在 `ScriptPath` 阶段拒绝。策略可用 `execution.script_launch = "interpret"` 显式选择信任脚本解释：沙箱读取 shebang，以 fd 核验过的解释器为 argv[0]、脚本作为参数启动——与调用方手写 `/bin/sh SCRIPT` 同构；默认 `refuse` 保持拒绝。
 

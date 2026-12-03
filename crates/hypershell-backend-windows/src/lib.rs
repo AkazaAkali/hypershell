@@ -104,5 +104,5 @@ fn spawn(request: &LaunchRequest) -> io::Result<v1::MxcProcess> {
         native_request(request)?,
         v1::SpawnExtendedOptions::default(),
     )
-    .map_err(|_| io::Error::other("MXC process creation failed"))
+    .map_err(|error| io::Error::other(format!("MXC process creation failed: {error}")))
 }

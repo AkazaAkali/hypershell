@@ -150,7 +150,16 @@ impl PolicyCompiler {
                 .iter()
                 .filter_map(|key| {
                     let key = OsString::from(key);
-                    Some((key.clone(), self.environment.get(&key)?.clone()))
+                    let value = self.environment.get(&key).or_else(|| {
+                        if cfg!(windows) {
+                            self.environment.iter().find_map(|(name, value)| {
+                                name.eq_ignore_ascii_case(&key).then_some(value)
+                            })
+                        } else {
+                            None
+                        }
+                    })?;
+                    Some((key, value.clone()))
                 })
                 .collect()
         } else {
@@ -747,4 +756,54 @@ fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
 
 fn unsupported(message: impl Into<String>) -> PolicyError {
     PolicyError::Unsupported(message.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn windows_profile_supplies_mxc_startup_environment() {
+        let compiler = PolicyCompiler {
+            environment: BTreeMap::from([
+                ("SYSTEMROOT".into(), r"C:\Windows".into()),
+                ("LOCALAPPDATA".into(), r"C:\HostLocalAppData".into()),
+            ]),
+            ..PolicyCompiler::new(None)
+        };
+        let temp = std::env::temp_dir();
+        let context = CompileContext {
+            workspace: temp.clone(),
+            job_scratch: temp,
+            agent_root: PathBuf::new(),
+            uid: 0,
+        };
+        let profile = include_str!("../../../../profiles/windows/tool-execution.toml");
+        let declaration = PolicyDeclaration::parse(profile).unwrap();
+        let snapshot = compiler
+            .prepare(
+                DEFAULT_PROFILE,
+                &declaration,
+                &context,
+                0,
+                &JobRestrictions::default(),
+            )
+            .unwrap();
+        let task = snapshot.task_policy().unwrap();
+
+        assert_eq!(
+            task.inherited_environment,
+            BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())])
+        );
+        let scratch = snapshot.job_scratch_root().as_os_str();
+        for name in ["LOCALAPPDATA", "TEMP", "TMP"] {
+            assert_eq!(
+                task.environment
+                    .get(OsStr::new(name))
+                    .map(OsString::as_os_str),
+                Some(scratch)
+            );
+        }
+    }
 }
