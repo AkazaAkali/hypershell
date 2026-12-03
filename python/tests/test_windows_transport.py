@@ -36,16 +36,15 @@ def test_pe_requires_amd64_executable(tmp_path):
         validate_pe(stream.fileno())
 
 
-def test_windows_path_identity_ignores_only_execute_bits(monkeypatch):
-    opened = os.stat_result((0o100666, 1, 2, 1, 0, 0, 90, 0, 0, 0))
-    named = os.stat_result((0o100777, 1, 2, 1, 0, 0, 90, 0, 0, 0))
+def test_windows_path_identity_uses_stable_file_metadata(monkeypatch):
+    opened = os.stat_result((0o100666, 1, 2, 1, 0, 0, 90, 0, 0, 0), {"st_ctime_ns": 1})
+    named = os.stat_result((0o100777, 1, 2, 1, 0, 0, 90, 0, 0, 0), {"st_ctime_ns": 2})
     replacement = os.stat_result((0o100777, 3, 2, 1, 0, 0, 90, 0, 0, 0))
 
     with monkeypatch.context() as m:
         m.setattr(sys, "platform", "win32")
-        assert _identity(opened, compare_with_path=True) == _identity(named, compare_with_path=True)
-        assert _identity(opened, compare_with_path=True) != _identity(replacement, compare_with_path=True)
-        assert _identity(opened) != _identity(named)
+        assert _identity(opened) == _identity(named)
+        assert _identity(opened) != _identity(replacement)
 
 
 def test_blocking_pipe_deadline_and_descriptor_ownership():
