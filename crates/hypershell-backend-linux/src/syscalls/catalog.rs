@@ -1,6 +1,6 @@
 // Native ABI name/number assignments pinned to Linux v6.18.
 // Keep sorted by number. Each name uses the exact native Linux table spelling.
-// Sources and update procedure are recorded in docs/policy-v1-syscalls.md.
+// Sources and update procedure are recorded in docs/linux-seccomp.md.
 
 pub(super) const X86_64: &[(u32, &str)] = &[
     (0, "read"),

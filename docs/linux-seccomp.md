@@ -1,6 +1,6 @@
-# T10 Linux seccomp 规则与验证
+# Linux seccomp 规则与验证
 
-`linux-6.18-hypershell-2` 使用随 Runtime 发布的 Linux v6.18 原生 ABI 登记表。x86_64 使用 `common`、`64`。AArch64 使用 `common`、`64`、`renameat`、`rlimit`、`memfd_secret`。两张表分别有 383、325 个编号，按内核表的 syscall 名称精确匹配。保留已经登记但可能由目标内核返回 `ENOSYS` 的编号。升级表时同时审查新增编号、更新内部规则 revision 并运行下列验证。 [x86_64 编号表](https://raw.githubusercontent.com/torvalds/linux/refs/tags/v6.18/arch/x86/entry/syscalls/syscall_64.tbl) · [通用编号表](https://raw.githubusercontent.com/torvalds/linux/v6.18/scripts/syscall.tbl) · [AArch64 ABI 选择](https://raw.githubusercontent.com/torvalds/linux/v6.18/arch/arm64/kernel/Makefile.syscalls)
+`hypershell` 使用随 Runtime 发布的 Linux v6.18 原生 ABI 登记表。x86_64 使用 `common`、`64`。AArch64 使用 `common`、`64`、`renameat`、`rlimit`、`memfd_secret`。两张表分别有 383、325 个编号，按内核表的 syscall 名称精确匹配。保留已经登记但可能由目标内核返回 `ENOSYS` 的编号。升级表时同时审查新增编号、更新内部规则 revision 并运行下列验证。 [x86_64 编号表](https://raw.githubusercontent.com/torvalds/linux/refs/tags/v6.18/arch/x86/entry/syscalls/syscall_64.tbl) · [通用编号表](https://raw.githubusercontent.com/torvalds/linux/v6.18/scripts/syscall.tbl) · [AArch64 ABI 选择](https://raw.githubusercontent.com/torvalds/linux/v6.18/arch/arm64/kernel/Makefile.syscalls)
 
 过滤器先核对 audit 架构，再在 x86_64 检查 x32 ABI 标记和历史编号范围。命中架构或 ABI 守卫固定 `KILL_PROCESS`。通过守卫的未登记编号或表内空洞固定返回 `ENOSYS`，已登记编号继续接受后续规则。准备时探测内核是否支持 `KILL_PROCESS`。
 
@@ -19,10 +19,10 @@
 | 固定普通拒绝 | `setuid`、`setgid`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`setfsuid`、`setfsgid`、`setgroups` | 105、106、113、114、117、119、122、123、116 | 146、144、145、143、147、149、151、152、159 | 可信启动阶段安装并核验任务身份，载荷和后代保持这条身份边界。 |
 | 固定普通拒绝 | `ptrace`、`process_vm_readv`、`process_vm_writev`、`process_madvise`、`process_mrelease`、`pidfd_getfd`、`pidfd_send_signal`、`tkill` | 101、310、311、440、448、438、424、200 | 117、270、271、440、448、438、424、130 | 限制跨进程追踪、内存操作、FD 转移和外部线程信号。 |
 | 固定普通拒绝 | `perf_event_open`、`bpf`、`userfaultfd`、`keyctl`、`add_key`、`request_key`、`io_uring_setup`、`io_uring_enter`、`io_uring_register` | 298、321、323、250、248、249、425、426、427 | 241、280、282、219、217、218、425、426、427 | 限制系统级观测、共享内核状态及异步调用接口，保留对隔离边界的直接控制。 |
-| 固定普通拒绝 | `setsid` | 112 | 157 | 维持 Job 会话和回收边界。 |
+| 默认普通拒绝 | `setsid` | 112 | 157 | 默认拒绝以维持 Job 会话和回收边界。可信策略可在 `[syscalls]` 中设置 `session_control = true`，仅解除这条固定拒绝。显式附加拒绝、PID namespace 和 cgroup 约束仍然生效。 |
 | 固定普通拒绝 | `personality` | 135 | 92 | 固定受支持的进程 ABI 和执行域。 |
 | 固定普通拒绝 | `ioperm`、`iopl` | 173、172 | 无、无 | x86_64 限制直接硬件端口权限，AArch64 无对应接口。 |
-| 固定普通拒绝，非交互 | `setpgid` | 109 | 154 | 维持非交互 Job 的进程组。交互任务使用私有会话，仍拒绝 setsid。 |
+| 固定普通拒绝，非交互 | `setpgid` | 109 | 154 | 维持非交互 Job 的进程组。交互任务在安装过滤器前建立私有会话。 |
 | 固定参数拒绝，设备节点 | `mknod`、`mknodat` | 133、259 | 无、33 | 限制字符及块设备节点，保留普通文件类型。AArch64 仅提供 mknodat。 |
 | 固定普通拒绝，截断补偿 | `truncate`、`ftruncate` | 76、77 | 45、46 | Landlock ABI 小于 3 且需要补偿时限制直接修改长度。P0 Linux Process 同路径只读挂载已在挂载层保障，计划中关闭补偿。 |
 | 固定参数拒绝，截断补偿 | `open`、`openat` | 2、257 | 无、56 | 需要补偿时拒绝 O_TRUNC。AArch64 仅提供 openat。 |
