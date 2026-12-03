@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,13 @@ STATES = frozenset(("accepted", "prepared", "running", "exited", "timed_out",
 REASONS = frozenset(("exited", "signaled", "timeout", "cpu_limit", "oom",
                      "output_limit", "killed", "revoked", "setup_failed",
                      "runtime_error", "denied"))
+
+
+def exit_status(value: Any, name: str) -> int:
+    if sys.platform == "win32":
+        # Windows DWORD exit statuses can arrive in signed or unsigned form.
+        return integer(value, name, minimum=-(1 << 31), maximum=(1 << 32) - 1)
+    return integer(value, name, maximum=255)
 
 
 def integer(value: Any, name: str, minimum: int = 0, maximum: int = U64_MAX) -> int:
@@ -119,7 +127,7 @@ class Result:
             if not isinstance(reason, dict) or not isinstance(reason.get("kind"), str) or reason["kind"] not in REASONS:
                 raise ProtocolError("invalid result reason")
             if reason["kind"] == "exited":
-                integer(reason.get("code"), "reason.code", maximum=255)
+                exit_status(reason.get("code"), "reason.code")
             elif reason["kind"] == "signaled":
                 integer(reason.get("signal"), "reason.signal", 1, 127)
             elif reason["kind"] == "setup_failed":
@@ -154,7 +162,7 @@ class Result:
             return cls(job_id=job_id, id=integer(data["id"], "id", 1), pid=pid,
                        instance_id=instance_id, generation=generation,
                        document_hash=document_hash, policy_hash=policy_hash,
-                       exit_code=integer(data["exit_code"], "exit_code", maximum=255),
+                       exit_code=exit_status(data["exit_code"], "exit_code"),
                        reason=dict(reason), stdout=streams[0], stderr=streams[1],
                        elapsed=duration(data["elapsed"], "elapsed"),
                        preparation_duration=duration(data["preparation_duration"], "preparation_duration"),
