@@ -45,7 +45,7 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `argv` | 非空字符串列表或元组。Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows 按 [启动器的原生搜索规则](cli.md#windows-可执行文件查找) 查找。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
 | `env` | 当前任务的字符串映射。策略在 `identity.environment` 显式固定的值受保护。 |
-| `filesystem` | 可提供 `read_only`、`read_write` 和 `deny`。前两项分别替换并收窄基线授权，后者追加目录及其子树的拒绝。使用绝对路径。Linux 准备报告会警告不存在的拒绝目标。 |
+| `filesystem` | 使用绝对路径。`read_only` 和 `read_write` 分别替换并收窄基线授权。`deny` 追加目录及其子树的拒绝，`windows.mxc` 还支持按 glob 拒绝文件和目录。Linux 准备报告会警告不存在的拒绝目标。 |
 | `capability_drop` | 附加移除的 Linux capability 名称，`ALL` 单独使用。 |
 | `additional_deny` | 追加精确 syscall 名称。沿用基线的 seccomp 预设及动作。 |
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux 默认使用策略的 `wall_time`，传参只可收紧。 |
@@ -68,6 +68,8 @@ with Sandbox(profile="windows-tool-execution", workspace=Path(r"C:\work")) as sa
     result = sandbox.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", "Get-ChildItem"])
     print(result.exit_code)
 ```
+
+在支持原生 deny-path 的 Windows MXC 宿主上，可向 `sandbox.run` 传入 `filesystem={"deny": ["C:/work/**/*.pem"]}`，限制本次任务访问准备时匹配的路径。任务级 glob 须使用本地盘符绝对路径。可在 `result.enforcement["details"]["filesystem_deny_globs"]` 查看各模式的匹配数量。详见 [Windows glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
 
 ## 结果和生命周期
 

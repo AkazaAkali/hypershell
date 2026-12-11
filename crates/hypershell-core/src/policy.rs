@@ -98,6 +98,8 @@ pub struct FsPolicy {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
     deny: Vec<DirectoryDeny>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deny_globs: Vec<PathBuf>,
     devices_default: v1::DevicesDefault,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     devices_allow: Vec<PathBuf>,
@@ -127,6 +129,9 @@ impl FsPolicy {
     }
     pub fn deny(&self) -> &[DirectoryDeny] {
         &self.deny
+    }
+    pub fn deny_globs(&self) -> &[PathBuf] {
+        &self.deny_globs
     }
     pub fn devices_default(&self) -> v1::DevicesDefault {
         self.devices_default

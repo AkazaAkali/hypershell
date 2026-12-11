@@ -536,15 +536,15 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^/"
+            "pattern": "^(?:/|[A-Za-z]:[/\\\\][^*?]+$)"
           },
-          "description": "Replacement read-only grants within existing authorized paths, excluding /dev and its subtree on Linux."
+          "description": "Replacement read-only grants within existing authorized paths. Linux permits previously authorized regular files and directories under /dev subject to device policy."
         },
         "read_write": {
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^/"
+            "pattern": "^(?:/|[A-Za-z]:[/\\\\][^*?]+$)"
           },
           "description": "Replacement read-write grants within existing writable paths, excluding /dev and its subtree on Linux."
         },
@@ -552,9 +552,9 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^/"
+            "pattern": "^(?:/|[A-Za-z]:[/\\\\][^/\\\\])"
           },
-          "description": "Additional denies combined with the policy's existing denies, excluding /dev and its subtree on Linux."
+          "description": "Additional absolute deny paths. The schema checks the absolute path prefix and requires a nonempty first component after a Windows drive root. The runtime validates path components and glob syntax for the registered backend. Windows MXC expands globs during task preparation. Linux excludes /dev and its subtree."
         }
       }
     }

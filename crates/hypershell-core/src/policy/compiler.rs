@@ -207,18 +207,21 @@ impl PolicySnapshot {
         } else {
             DevicesDefault::Deny
         };
-        let mut filesystem = json!({
-            "read_only_paths_hex": self.fs.readonly().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
-            "read_write_paths_hex": self.fs.writable().iter().map(|path| digest::path_bytes(path)).collect::<Vec<_>>(),
-            "devices_default": devices_default,
-        });
-        if backend == "linux.process" && !self.fs.devices_allow().is_empty() {
-            filesystem["devices_allow_paths_hex"] = json!(self
-                .fs
-                .devices_allow()
+        let encoded_paths = |paths: &[PathBuf]| {
+            json!(paths
                 .iter()
                 .map(|path| digest::path_bytes(path))
-                .collect::<Vec<_>>());
+                .collect::<Vec<_>>())
+        };
+        let mut filesystem = json!({"devices_default": devices_default});
+        // MXC's native policy already includes the final grants after glob filtering
+        // and any Python runtime grant added during preparation.
+        if backend != "windows.mxc" {
+            filesystem["read_only_paths_hex"] = encoded_paths(self.fs.readonly());
+            filesystem["read_write_paths_hex"] = encoded_paths(self.fs.writable());
+        }
+        if backend == "linux.process" && !self.fs.devices_allow().is_empty() {
+            filesystem["devices_allow_paths_hex"] = encoded_paths(self.fs.devices_allow());
         }
         digest::policy_hash(&json!({
             "backend": backend,
@@ -349,7 +352,12 @@ fn compile_filesystem(
                 }
             }
         }
-        deny.extend(job_paths("job.filesystem.deny", &job.deny, backend)?);
+        deny.extend(job_paths(
+            "job.filesystem.deny",
+            &job.deny,
+            backend,
+            v1::valid_backend_deny,
+        )?);
     }
     if writable.contains(Path::new("/")) {
         return Err(invalid(
@@ -366,6 +374,13 @@ fn compile_filesystem(
             path.display()
         )));
     }
+    let (deny_globs, deny) = deny.into_iter().partition(|path| {
+        backend == "windows.mxc"
+            && path.components().any(|part| {
+                matches!(part, Component::Normal(name)
+                    if name.as_encoded_bytes().iter().any(|byte| matches!(byte, b'*' | b'?')))
+            })
+    });
     let (deny, missing_denies) = resolve_directory_denies(deny, &bindings.scratch)?;
     let denied = |grant: &Path| {
         deny.iter()
@@ -406,6 +421,7 @@ fn compile_filesystem(
         readonly,
         writable: verify(writable)?,
         deny,
+        deny_globs: deny_globs.into_iter().collect(),
         devices_default,
         devices_allow,
         active_readonly_if_exists,
@@ -426,7 +442,7 @@ fn narrow_grants(
 ) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), PolicyError> {
     let mut narrowed_required = BTreeSet::new();
     let mut narrowed_optional = BTreeSet::new();
-    for path in job_paths(field, paths, backend)? {
+    for path in job_paths(field, paths, backend, v1::valid_backend_path)? {
         if optional.contains(&path) && !required.contains(&path) {
             // Keeping an optional path explicitly must not make it required.
             narrowed_optional.insert(path);
@@ -546,10 +562,11 @@ fn job_paths(
     field: &str,
     input: &[String],
     backend: &str,
+    validate: fn(&str, &str) -> bool,
 ) -> Result<BTreeSet<PathBuf>, PolicyError> {
     let linux = backend == "linux.process" || (backend == "auto" && cfg!(target_os = "linux"));
     checked_set(field, input, |text| {
-        !text.starts_with("${") && v1::valid_backend_path(text, backend)
+        !text.starts_with("${") && validate(text, backend)
     })?
     .into_iter()
     .map(|path| {
@@ -764,13 +781,115 @@ fn unsupported(message: impl Into<String>) -> PolicyError {
     PolicyError::Unsupported(message.into())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
+
+    const MXC: &str = include_str!("../../../../profiles/windows/tool-execution.toml");
+
+    fn mxc_context() -> CompileContext {
+        let temp = std::env::temp_dir();
+        CompileContext {
+            workspace: temp.clone(),
+            job_scratch: temp,
+            agent_root: PathBuf::new(),
+            uid: 0,
+        }
+    }
+
+    fn job_with_deny(path: &str) -> JobRestrictions {
+        JobRestrictions {
+            filesystem: Some(JobFilesystemRestrictions {
+                read_only: None,
+                read_write: None,
+                deny: vec![path.into()],
+            }),
+            ..JobRestrictions::default()
+        }
+    }
 
     #[test]
+    fn mxc_validates_job_deny_paths() {
+        let compiler = PolicyCompiler::new(None);
+        let declaration = PolicyDeclaration::parse(MXC).unwrap();
+        let context = mxc_context();
+        let prepare =
+            |path: &str| compiler.prepare("test", &declaration, &context, 0, &job_with_deny(path));
+        let glob = "C:/work/**/*.pem";
+        let snapshot = prepare(glob).unwrap();
+        assert_eq!(snapshot.fs().deny_globs(), &[PathBuf::from(glob)]);
+
+        for path in ["C:/work/prefix**/*.pem", "C:/work/../*.pem", "C:/"] {
+            let error = prepare(path).unwrap_err();
+            assert!(
+                matches!(&error, PolicyError::Invalid(msg) if msg.contains("job.filesystem.deny[0]")),
+                "{path}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mxc_separates_profile_and_job_globs_from_directory_denies() {
+        let context = mxc_context();
+        let profile = MXC.replace(
+            "deny = []",
+            r#"deny = ["${WORKSPACE}", "${WORKSPACE}/**/*.pem"]"#,
+        );
+        let job = job_with_deny("C:/work/job?.key");
+        let snapshot = PolicyCompiler::new(None)
+            .prepare(
+                "test",
+                &PolicyDeclaration::parse(&profile).unwrap(),
+                &context,
+                0,
+                &job,
+            )
+            .unwrap();
+        let fs = snapshot.fs();
+        assert_eq!(fs.deny().len(), 1);
+        assert_eq!(fs.deny()[0].declared, context.workspace);
+        assert!(fs.missing_denies().is_empty());
+        assert_eq!(fs.deny_globs().len(), 2);
+        assert!(fs
+            .deny_globs()
+            .contains(&context.workspace.join("**/*.pem")));
+        assert!(fs.deny_globs().contains(&PathBuf::from("C:/work/job?.key")));
+    }
+
+    #[test]
+    fn mxc_hash_uses_final_grants_and_expanded_denies() {
+        let profile = MXC.replace("deny = []", r#"deny = ["${WORKSPACE}/blocked-*"]"#);
+        let mut snapshot = PolicyCompiler::new(None)
+            .compile_source("test", &profile, &mxc_context(), None)
+            .unwrap();
+        let blocked = snapshot.workspace_root().join("blocked-dir");
+        let native = json!({"filesystem": {
+            "read_only": snapshot.fs().readonly(),
+            "read_write": snapshot.fs().writable(),
+            "deny": [blocked]
+        }});
+        let hash = snapshot.effective_hash("windows.mxc", &native);
+        let legacy = snapshot.effective_hash(v1::WINDOWS_LEGACY_BACKEND, &native);
+        // Extra explicit grants inside the denied directory are filtered by MXC preparation.
+        snapshot.fs.readonly.push(blocked.join("input"));
+        snapshot.fs.writable.push(blocked.join("output"));
+        assert_eq!(hash, snapshot.effective_hash("windows.mxc", &native));
+        assert_ne!(
+            legacy,
+            snapshot.effective_hash(v1::WINDOWS_LEGACY_BACKEND, &native)
+        );
+        for field in ["read_only", "read_write", "deny"] {
+            let mut changed = native.clone();
+            changed["filesystem"][field] = json!(["C:/work/other"]);
+            assert_ne!(hash, snapshot.effective_hash("windows.mxc", &changed));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_profile_supplies_mxc_startup_environment() {
+        use std::ffi::OsStr;
+
         let compiler = PolicyCompiler {
             environment: BTreeMap::from([
                 ("SYSTEMROOT".into(), r"C:\Windows".into()),
@@ -778,15 +897,8 @@ mod tests {
             ]),
             ..PolicyCompiler::new(None)
         };
-        let temp = std::env::temp_dir();
-        let context = CompileContext {
-            workspace: temp.clone(),
-            job_scratch: temp,
-            agent_root: PathBuf::new(),
-            uid: 0,
-        };
-        let profile = include_str!("../../../../profiles/windows/tool-execution.toml");
-        let declaration = PolicyDeclaration::parse(profile).unwrap();
+        let context = mxc_context();
+        let declaration = PolicyDeclaration::parse(MXC).unwrap();
         let snapshot = compiler
             .prepare(
                 DEFAULT_PROFILE,

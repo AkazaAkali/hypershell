@@ -629,12 +629,14 @@ mod tests {
 
     fn registry() -> Registry {
         let mut compiler = PolicyCompiler::new(None);
-        compiler
-            .register_builtin(
-                "python-code",
-                include_str!("../../../profiles/python-code.toml"),
-            )
-            .unwrap();
+        let profile = match DEFAULT_PROFILE {
+            "windows-tool-execution" => {
+                include_str!("../../../profiles/windows/tool-execution.toml")
+            }
+            "macos-tool-execution" => include_str!("../../../profiles/macos/tool-execution.toml"),
+            _ => include_str!("../../../profiles/python-code.toml"),
+        };
+        compiler.register_builtin(DEFAULT_PROFILE, profile).unwrap();
         Registry {
             instance_id: "test-instance".into(),
             compiler,
@@ -645,9 +647,9 @@ mod tests {
 
     fn context() -> CompileContext {
         CompileContext {
-            workspace: "/tmp".into(),
-            job_scratch: "/tmp".into(),
-            agent_root: "/tmp".into(),
+            workspace: std::env::temp_dir(),
+            job_scratch: std::env::temp_dir(),
+            agent_root: std::env::temp_dir(),
             uid: 1000,
         }
     }

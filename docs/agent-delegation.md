@@ -77,8 +77,8 @@
    沙箱后端（OpenClaw 的 backend 契约：Docker/Podman/SSH/OpenShell/Crabbox）。
    hermes 目前无原生执行后端（`delegation_backends` 是模型路由），需 hermes 侧开发。
    这是把 hypershell/OpenSandbox 当作执行层的正路，属跨项目工作。
-3. **hypershell 侧补强**：`filesystem.deny` 目前仅支持目录目标，无法屏蔽单个 socket
-   文件；扩展为支持非目录目标可让"掐断 socket"成为通用手段。
+3. 可考虑在 **HyperShell 的 Linux 后端**增加对非目录目标的支持。Linux 的
+   `filesystem.deny` 目前仅支持目录目标，无法屏蔽单个 socket 文件。
 
 ## 复现
 

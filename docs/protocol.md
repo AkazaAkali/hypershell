@@ -34,7 +34,11 @@
 
 对含 `argv` 的请求，Runtime 用本次任务引用的已注册声明评估 [命令权限](policy.md#命令权限)。请求拒绝时返回 `command_permission_denied` 和退出码 126。响应携 `document_hash`，`policy_hash` 为空，且无已注册任务 ID。
 
-`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝。填写绝对路径。Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通文件或目录，仍须通过设备视图校验。`read_write` 和 `deny` 拒绝该树，设备节点由可信 profile 的设备视图决定。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。能力和 syscall 字段使用精确注册名称，本次任务收紧只作用于本次准备。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
+`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`，仅收紧本次任务的策略。能力和 syscall 字段使用精确注册名称。文件系统路径须为绝对路径。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝，`windows.mxc` 还支持在任务准备时展开的 [glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
+
+对于 `filesystem.deny`，Schema 检查绝对路径前缀，并要求 Windows 盘符根目录之后的首个路径组件非空。Runtime 根据已注册策略的后端校验路径组件和 glob 语法。
+
+Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通文件或目录，仍须通过设备视图校验。`read_write` 和 `deny` 拒绝该树，设备节点由可信 profile 的设备视图决定。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
 | 请求 | 响应及效果 |
 |---|---|

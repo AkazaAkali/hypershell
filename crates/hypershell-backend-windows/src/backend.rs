@@ -1,8 +1,9 @@
 use super::{
-    LaunchRequest, capabilities,
+    capabilities,
     compatibility::{LEGACY_BLOCKER, LEGACY_RUNTIME_BLOCKER},
+    deny_glob,
     job::Job,
-    launcher, probe_request,
+    launcher, probe_request, LaunchRequest,
 };
 use hypershell_core::{
     backend::{
@@ -15,16 +16,16 @@ use hypershell_core::{
         WINDOWS_LEGACY_WORKSPACE_CONTROL,
     },
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     io::Read,
     path::{Component, Path, PathBuf, Prefix},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -184,6 +185,15 @@ pub(crate) fn local_path(
     path: &Path,
     allow_root: bool,
 ) -> Result<String, ExecutionError> {
+    windows_path(field, path, allow_root, false)
+}
+
+fn windows_path(
+    field: &str,
+    path: &Path,
+    allow_root: bool,
+    allow_wildcards: bool,
+) -> Result<String, ExecutionError> {
     let rejected =
         || ExecutionError::Unsupported(format!("{field} requires a local Windows drive path"));
     let mut parts = path.components();
@@ -216,13 +226,97 @@ pub(crate) fn local_path(
             return Err(rejected());
         };
         let segment = text(segment)?;
-        if segment.contains([':', '\0', '*', '?', '<', '>', '|', '"'])
+        if segment.contains([':', '\0', '<', '>', '|', '"'])
             || segment.ends_with(['.', ' '])
+            || (!allow_wildcards && segment.contains(['*', '?']))
         {
             return Err(rejected());
         }
     }
     text(path.as_os_str())
+}
+
+// MXC can let a more specific grant override a deny on its parent.
+struct GrantFilter<'a> {
+    glob_roots: &'a BTreeSet<PathBuf>,
+    scratch: &'a Path,
+    warning: Option<String>,
+}
+
+impl GrantFilter<'_> {
+    fn covered(&self, path: &Path) -> bool {
+        self.glob_roots
+            .iter()
+            .any(|root| deny_glob::contains(root, path))
+    }
+
+    fn paths(
+        &mut self,
+        entries: &[PathBuf],
+        writable: bool,
+    ) -> Result<Vec<String>, ExecutionError> {
+        let field = if writable {
+            "filesystem.read_write"
+        } else {
+            "filesystem.read_only"
+        };
+        let mut grants = Vec::new();
+        for path in entries {
+            let declared = local_path(field, path, false)?;
+            // Keep the declared spelling for MXC's precedence rules.
+            let physical = (path != self.scratch)
+                .then(|| fs::canonicalize(path))
+                .transpose()?;
+            if let Some(physical) = &physical {
+                local_path(field, physical, false)?;
+                if self.covered(physical) {
+                    continue;
+                }
+            }
+            if self.covered(path) {
+                continue;
+            }
+            if writable && self.warning.is_none() {
+                let physical = physical.as_deref().unwrap_or(path);
+                if let Some(root) = self.glob_roots.iter().find(|root| {
+                    root.parent().is_some_and(|parent| {
+                        deny_glob::contains(path, parent) || deny_glob::contains(physical, parent)
+                    })
+                }) {
+                    self.warning = Some(format!(
+                        "filesystem.deny glob match {root:?} is below read-write grant {declared:?}. Renaming a writable ancestor may invalidate the deny rule"
+                    ));
+                }
+            }
+            grants.push(declared);
+        }
+        Ok(grants)
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::*;
+
+    #[test]
+    fn strips_both_grant_kinds_but_keeps_ancestors_and_uncreated_scratch() {
+        let child = std::env::current_exe().unwrap();
+        let denied = child.parent().unwrap().to_owned();
+        let parent = denied.parent().unwrap().to_owned();
+        let scratch = parent.join("future-scratch");
+        let roots = BTreeSet::from([fs::canonicalize(&denied).unwrap()]);
+        let mut filter = GrantFilter {
+            glob_roots: &roots,
+            scratch: &scratch,
+            warning: None,
+        };
+        let entries = [parent.clone(), denied, child, scratch.clone()];
+        let expected = [parent, scratch.clone()].map(|p| p.into_os_string().into_string().unwrap());
+        assert_eq!(filter.paths(&entries, false).unwrap(), expected);
+        assert!(filter.warning.is_none());
+        assert_eq!(filter.paths(&entries, true).unwrap(), expected);
+        assert!(filter.warning.is_some());
+    }
 }
 
 impl Backend for WindowsBackend {
@@ -316,24 +410,57 @@ impl Backend for WindowsBackend {
             env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
         }
         let fs = job.snapshot.fs();
-        if !native.deny_paths && (!fs.deny().is_empty() || !fs.missing_denies().is_empty()) {
+        if !native.deny_paths
+            && !(fs.deny().is_empty()
+                && fs.missing_denies().is_empty()
+                && fs.deny_globs().is_empty())
+        {
             return Err(ExecutionError::Unsupported(
                 "filesystem.deny requires native MXC deny-path support".into(),
             ));
         }
-        let paths = |field, entries: &[PathBuf]| {
-            entries
-                .iter()
-                .map(|path| {
-                    let declared = local_path(field, path, false)?;
-                    if path != job.snapshot.job_scratch_root() {
-                        // Validate the destination of existing junctions without
-                        // removing their spelling from MXC's precedence rules.
-                        local_path(field, &fs::canonicalize(path)?, false)?;
-                    }
-                    Ok::<_, ExecutionError>(declared)
-                })
-                .collect::<Result<Vec<_>, _>>()
+        let mut deny = fs
+            .deny()
+            .iter()
+            .flat_map(|rule| [&rule.declared, &rule.resolved])
+            .chain(fs.missing_denies())
+            .map(|path| local_path("filesystem.deny", path, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut glob_roots = BTreeSet::new();
+        let mut glob_report = Vec::new();
+        let mut budget = deny_glob::Budget::default();
+        for pattern in fs.deny_globs() {
+            let name = windows_path("filesystem.deny glob", pattern, false, true)?;
+            let matches = deny_glob::expand(pattern, &mut budget).map_err(|error| {
+                let message = format!("filesystem.deny glob {name:?}: {error}");
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    ExecutionError::Rejected(message)
+                } else {
+                    io::Error::new(error.kind(), message).into()
+                }
+            })?;
+            glob_report.push(json!({"pattern": name, "matches": matches.len()}));
+            for path in matches {
+                glob_roots.insert(fs::canonicalize(&path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("filesystem.deny match {}: {error}", path.display()),
+                    )
+                })?);
+                glob_roots.insert(path);
+            }
+        }
+        if !glob_roots.is_empty() {
+            for path in &glob_roots {
+                deny.push(local_path("filesystem.deny glob match", path, false)?);
+            }
+            deny.sort_unstable();
+            deny.dedup();
+        }
+        let mut grants = GrantFilter {
+            glob_roots: &glob_roots,
+            scratch: job.snapshot.job_scratch_root(),
+            warning: None,
         };
         let mut request = LaunchRequest {
             argv: job
@@ -343,16 +470,13 @@ impl Backend for WindowsBackend {
                 .collect::<Result<_, _>>()?,
             cwd: local_path("cwd", job.cwd.as_deref().unwrap_or(&task.cwd), true)?,
             environment: env.into_iter().collect(),
-            read_only: paths("filesystem.read_only", fs.readonly())?,
-            read_write: paths("filesystem.read_write", fs.writable())?,
-            deny: fs
-                .deny()
-                .iter()
-                .flat_map(|rule| [&rule.declared, &rule.resolved])
-                .chain(fs.missing_denies())
-                .map(|path| local_path("filesystem.deny", path, false))
-                .collect::<Result<_, _>>()?,
+            read_only: grants.paths(fs.readonly(), false)?,
+            read_write: grants.paths(fs.writable(), true)?,
+            deny,
         };
+        // Count explicit grants before Python can add its runtime installation.
+        let removed_read_only = fs.readonly().len() - request.read_only.len();
+        let removed_read_write = fs.writable().len() - request.read_write.len();
         let stdin = match &job.python {
             Some(python) => {
                 let (argv, runtime_root, input) = crate::python::prepare(
@@ -375,7 +499,9 @@ impl Backend for WindowsBackend {
                     ));
                 }
                 request.argv = argv;
-                request.read_only.push(runtime_root);
+                if !grants.covered(Path::new(&runtime_root)) {
+                    request.read_only.push(runtime_root);
+                }
                 request.read_only.sort_unstable();
                 request.read_only.dedup();
                 Some(input)
@@ -386,14 +512,26 @@ impl Backend for WindowsBackend {
         if !scratch.as_os_str().is_empty() {
             local_path("scratch", &scratch, false)?;
         }
+        let payload = launcher::encode_request(&request)
+            .map_err(|error| ExecutionError::Rejected(error.to_string()))?;
         probe_request(&request)?;
         let job_object = Job::new()?;
-        let report = PreparationReport {
+        let mut report = PreparationReport {
             backend: ID,
             cleanup_scope: SCOPE,
             controls: controls(),
             details: json!({"request_capability_probe": "passed", "job_object": "created", "policy_installation": "at_launch"}),
         };
+        if !glob_report.is_empty() {
+            report.details["filesystem_deny_globs"] = json!(glob_report);
+            report.details["filesystem_deny_glob_removed_grants"] = json!({
+                "read_only": removed_read_only,
+                "read_write": removed_read_write,
+            });
+        }
+        if let Some(warning) = grants.warning {
+            report.details["filesystem_deny_glob_warnings"] = json!([warning]);
+        }
         let effective = json!({"backend": ID, "network": "offline", "filesystem": {
             "read_only": request.read_only, "read_write": request.read_write, "deny": request.deny
         }});
@@ -401,7 +539,7 @@ impl Backend for WindowsBackend {
             fs::create_dir(&scratch)?;
         }
         Ok(Box::new(Prepared {
-            request,
+            payload,
             job: job_object,
             stdin,
             stdout_max: declaration.resources.stdout_max,
@@ -415,7 +553,7 @@ impl Backend for WindowsBackend {
 
 #[derive(Debug)]
 struct Prepared {
-    request: LaunchRequest,
+    payload: Vec<u8>,
     job: Job,
     stdin: Option<Vec<u8>>,
     stdout_max: u64,
@@ -504,7 +642,7 @@ impl PreparedTask for Prepared {
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
         let started = Instant::now();
         let job = self.job;
-        let mut child = match launcher::start(&job, &self.request, &self.stdin) {
+        let mut child = match launcher::start(&job, self.payload, &self.stdin) {
             Ok(child) => child,
             Err(error) => {
                 let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
