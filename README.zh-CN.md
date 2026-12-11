@@ -27,21 +27,19 @@ Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为�
 
 ## 快速开始
 
-前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。
-
-构建并运行 CLI（以 ARM64 Linux 为例）：
+一条命令安装最新[发行版](https://gitcode.com/openeuler/hypershell/releases)：按平台选择文件（Linux x86_64/AArch64 的 RPM/DEB、macOS arm64 内嵌 runtime 的 wheel、Windows x64 包），逐个校验 SHA256，安装系统包并创建带 Python SDK 的 `.venv`：
 
 ```bash
-umask 0022
-rustup target add aarch64-unknown-linux-musl
-RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
-export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
-cargo build --locked --release --target aarch64-unknown-linux-musl
-./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+curl -fsSL https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.sh | bash
 ```
 
-x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。Windows 后端的构建与验收见 [Windows 验收](tests/windows/README.md)。
+运行第一条沙箱命令（Linux；SDK 示例见 [Python SDK](docs/python-sdk.md)）：
+
+```bash
+hypershell run /bin/echo hello
+```
+
+安装器选项（`--version`、`--venv`、`--skip-sdk`、`--apparmor`、`--cli`）与 Windows 安装器（`packaging/install.ps1`）见两个脚本头部说明；手工安装与离线部署见[部署与打包](docs/deployment.md#packaging-and-verification)。
 
 ## 运行 AI Agent
 
@@ -95,6 +93,24 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
 ```
 
 完整 API 和分阶段支持见 [Python SDK](docs/python-sdk.md)。
+
+## 从源码构建
+
+前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。
+
+构建并运行 CLI（以 ARM64 Linux 为例）：
+
+```bash
+umask 0022
+rustup target add aarch64-unknown-linux-musl
+RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
+export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
+cargo build --locked --release --target aarch64-unknown-linux-musl
+./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
+./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+```
+
+x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。Windows 后端的构建与验收见 [Windows 验收](tests/windows/README.md)。
 
 ## 文档
 

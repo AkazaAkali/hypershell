@@ -27,21 +27,19 @@ The Windows backend maps the shared policy onto MXC: filesystem grants and denia
 
 ## Quick start
 
-Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK.
-
-Build and run the CLI (ARM64 Linux example):
+Install the latest [release](https://gitcode.com/openeuler/hypershell/releases) with one command: it picks the right files for the platform (RPM/DEB for Linux x86_64/AArch64, the bundled wheel for macOS arm64, x64 packages for Windows), verifies every SHA256 checksum, installs the native package, and creates a `.venv` with the Python SDK:
 
 ```bash
-umask 0022
-rustup target add aarch64-unknown-linux-musl
-RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
-export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
-cargo build --locked --release --target aarch64-unknown-linux-musl
-./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+curl -fsSL https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.sh | bash
 ```
 
-For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md). To build and validate the Windows backend, follow [Windows acceptance](tests/windows/README.md).
+Run the first sandboxed command (Linux; the SDK example is in [Python SDK](docs/python-sdk.md)):
+
+```bash
+hypershell run /bin/echo hello
+```
+
+Installer options (`--version`, `--venv`, `--skip-sdk`, `--apparmor`, `--cli`) and the Windows installer (`packaging/install.ps1`) are documented in the script headers; manual and offline installation is covered in [deployment](docs/deployment.md#packaging-and-verification).
 
 ## Run an AI agent
 
@@ -95,6 +93,24 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
 ```
 
 See [Python SDK](docs/python-sdk.md) for the API and phase support.
+
+## Build from source
+
+Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK.
+
+Build and run the CLI (ARM64 Linux example):
+
+```bash
+umask 0022
+rustup target add aarch64-unknown-linux-musl
+RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
+export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
+cargo build --locked --release --target aarch64-unknown-linux-musl
+./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
+./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+```
+
+For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md). To build and validate the Windows backend, follow [Windows acceptance](tests/windows/README.md).
 
 ## Documentation
 
