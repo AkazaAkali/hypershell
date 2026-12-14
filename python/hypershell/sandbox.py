@@ -68,8 +68,11 @@ def _filesystem_restrictions(value):
         raise TypeError("filesystem must be a dict")
     checked = {}
     for key, paths in value.items():
-        if key not in ("read_only", "read_write", "deny"):
-            raise ValueError("filesystem accepts only read_only, read_write and deny")
+        # add_read_only/add_read_write add grants the calling Agent approved;
+        # the Runtime applies them after narrowing and before denies.
+        if key not in ("read_only", "read_write", "deny", "add_read_only", "add_read_write"):
+            raise ValueError("filesystem accepts only read_only, read_write, deny, "
+                             "add_read_only and add_read_write")
         if not isinstance(paths, (list, tuple)):
             raise TypeError(f"filesystem.{key} must be a list of paths")
         checked[key] = [_absolute_path(path, f"filesystem.{key}") for path in paths]

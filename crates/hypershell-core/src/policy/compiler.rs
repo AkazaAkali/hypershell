@@ -257,6 +257,9 @@ fn checked_set(
     Ok(names)
 }
 
+/// Compile order: profile grants, Job narrowing, Job additions, read-only
+/// carve-outs for profile paths inside added writable grants, then denies.
+/// `FsPolicy::added` records the grants the additions really added.
 fn compile_filesystem(
     document: &PolicyDocumentV1,
     bindings: &Bindings<'_>,
@@ -305,10 +308,17 @@ fn compile_filesystem(
         &fields.read_only_if_exists,
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
+    let mut added = BTreeSet::new();
+    // Read-only carve-outs for added writable grants: (grants, protected paths).
+    let mut addition_carveouts = None;
     if let Some(job) = job {
-        let protected = matches!(backend, "windows.mxc" | v1::WINDOWS_LEGACY_BACKEND)
-            .then(|| readonly.union(&optional).cloned().collect::<BTreeSet<_>>())
-            .unwrap_or_default();
+        let profile_readonly = readonly.union(&optional).cloned().collect::<BTreeSet<_>>();
+        let windows = matches!(backend, "windows.mxc" | v1::WINDOWS_LEGACY_BACKEND);
+        let protected = if windows {
+            profile_readonly.clone()
+        } else {
+            BTreeSet::new()
+        };
         if let Some(paths) = &job.read_only {
             (readonly, optional) = narrow_grants(
                 "job.filesystem.read_only",
@@ -340,18 +350,110 @@ fn compile_filesystem(
                             path.display()
                         )));
                     }
-                    if protected_target.starts_with(&target)
-                        && !readonly.contains(path)
-                        && !optional.contains(path)
-                    {
-                        // Keep the read-only carveout inside the selected writable tree.
-                        if optional_grant_exists(path)? {
-                            readonly.insert(path.clone());
-                        }
+                }
+            }
+            // Keep the read-only carve-outs inside the selected writable trees.
+            add_carveouts(&writable, &protected, &mut readonly, &optional)?;
+        }
+        // Additions come after narrowing, so a narrowing list never has to
+        // name them. The calling Agent approved them; only shape is checked.
+        // Whether a path is already writable is judged against the policy
+        // before any addition: a path added alongside its parent must not be
+        // skipped as covered by that parent, or the parent's read-only
+        // carve-out would take the approved write away again.
+        let base_writable = writable.clone();
+        let base_readonly = readonly.union(&optional).cloned().collect::<BTreeSet<_>>();
+        let mut added_writable = BTreeSet::new();
+        for path in job_paths(
+            "job.filesystem.add_read_write",
+            &job.add_read_write,
+            backend,
+            v1::valid_backend_path,
+        )? {
+            if path == Path::new("/") {
+                return Err(invalid(
+                    "job.filesystem.add_read_write must not grant the host root",
+                ));
+            }
+            // Checked before the coverage skip below: physical_location()
+            // also resolves missing paths.
+            require_existing(&path)?;
+            let source = physical_location(&path)?;
+            if windows {
+                for protected in &profile_readonly {
+                    let protected = physical_location(protected)?;
+                    if source.starts_with(&protected) && source != protected {
+                        // Windows backends cannot nest a writable grant beneath a read-only one.
+                        return Err(invalid(format!(
+                            "job.filesystem.add_read_write: {} lies under profile read-only path {}",
+                            path.display(),
+                            protected.display()
+                        )));
                     }
                 }
             }
+            // Already writable: the deepest grant covering it is writable.
+            // A read-only grant at or below that depth (the same path, or a
+            // carve-out inside the writable tree) is upgraded.
+            let writable_depth = deepest_cover(&path, &source, &base_writable)?;
+            if writable_depth.is_some()
+                && writable_depth > deepest_cover(&path, &source, &base_readonly)?
+            {
+                continue;
+            }
+            // Upgrades a read-only grant of the same path.
+            readonly.remove(&path);
+            optional.remove(&path);
+            writable.insert(path.clone());
+            added_writable.insert(path.clone());
+            added.insert(ExpansionEntry {
+                mode: AccessMode::ReadWrite,
+                path,
+            });
         }
+        for path in job_paths(
+            "job.filesystem.add_read_only",
+            &job.add_read_only,
+            backend,
+            v1::valid_backend_path,
+        )? {
+            if path == Path::new("/") {
+                return Err(invalid(
+                    "job.filesystem.add_read_only must not grant the host root",
+                ));
+            }
+            // Checked before the coverage skip below: physical_location()
+            // also resolves missing paths.
+            require_existing(&path)?;
+            let source = physical_location(&path)?;
+            // Already readable. Inserting it below a writable grant would also
+            // turn it into a read-only carve-out and take access away. The
+            // path exists, so a read_only_if_exists grant covering it exists
+            // too and is active. covered_by() only resolves grants that are
+            // path prefixes of it, so unrelated optional grants (say, a
+            // dangling link under a deny) are never touched before the deny
+            // filtering below.
+            if covered_by(&path, &source, &writable)?
+                || covered_by(&path, &source, &readonly)?
+                || covered_by(&path, &source, &optional)?
+            {
+                continue;
+            }
+            optional.remove(&path);
+            readonly.insert(path.clone());
+            added.insert(ExpansionEntry {
+                mode: AccessMode::ReadOnly,
+                path,
+            });
+        }
+        // A profile read-only path inside an added writable grant stays read-only.
+        // An upgraded path is itself writable and gets no carve-out. Applied
+        // once the denies are resolved, so denied paths are never inspected.
+        let protected = profile_readonly
+            .difference(&writable)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        addition_carveouts = Some((added_writable, protected));
         deny.extend(job_paths(
             "job.filesystem.deny",
             &job.deny,
@@ -386,6 +488,10 @@ fn compile_filesystem(
         deny.iter()
             .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
     };
+    if let Some((added_writable, protected)) = addition_carveouts {
+        let protected = protected.into_iter().filter(|path| !denied(path)).collect();
+        add_carveouts(&added_writable, &protected, &mut readonly, &optional)?;
+    }
     let verify = |grants: BTreeSet<PathBuf>| -> Result<Vec<PathBuf>, PolicyError> {
         let mut verified = Vec::new();
         for grant in grants {
@@ -417,6 +523,10 @@ fn compile_filesystem(
     let mut readonly = verify(readonly)?;
     readonly.extend(active_readonly_if_exists.iter().cloned());
     readonly.sort_unstable();
+    let added = added
+        .into_iter()
+        .filter(|entry| !denied(&entry.path))
+        .collect();
     Ok(FsPolicy {
         readonly,
         writable: verify(writable)?,
@@ -427,6 +537,7 @@ fn compile_filesystem(
         active_readonly_if_exists,
         missing_readonly_if_exists,
         missing_denies,
+        added,
         tmp: TmpMode::Host,
         backend: FsBackend::Plain,
     })
@@ -449,17 +560,9 @@ fn narrow_grants(
             continue;
         }
         let source = physical_location(&path)?;
-        let covered = |grants: &BTreeSet<PathBuf>| -> Result<bool, PolicyError> {
-            for grant in grants {
-                if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        if covered(required)? || covered(writable)? {
+        if covered_by(&path, &source, required)? || covered_by(&path, &source, writable)? {
             narrowed_required.insert(path);
-        } else if covered(optional)? {
+        } else if covered_by(&path, &source, optional)? {
             narrowed_optional.insert(path);
         } else {
             return Err(invalid(format!(
@@ -469,6 +572,68 @@ fn narrow_grants(
         }
     }
     Ok((narrowed_required, narrowed_optional))
+}
+
+/// A grant covers `path` by components and by its resolved physical location,
+/// so a symlink beneath a covered spelling cannot reach outside the grant.
+fn covered_by<'p>(
+    path: &Path,
+    source: &Path,
+    grants: impl IntoIterator<Item = &'p PathBuf>,
+) -> Result<bool, PolicyError> {
+    for grant in grants {
+        if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An added path must exist (following links), even when a grant covers it.
+fn require_existing(path: &Path) -> Result<(), PolicyError> {
+    fs::metadata(path)
+        .map(drop)
+        .map_err(|source| PolicyError::Io {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// Component depth of the deepest grant covering `path`, if any.
+fn deepest_cover<'p>(
+    path: &Path,
+    source: &Path,
+    grants: impl IntoIterator<Item = &'p PathBuf>,
+) -> Result<Option<usize>, PolicyError> {
+    let mut deepest = None;
+    for grant in grants {
+        if path.starts_with(grant) && source.starts_with(physical_location(grant)?) {
+            deepest = deepest.max(Some(grant.components().count()));
+        }
+    }
+    Ok(deepest)
+}
+
+/// Keep each existing protected path read-only inside the writable trees.
+fn add_carveouts(
+    writable: &BTreeSet<PathBuf>,
+    protected: &BTreeSet<PathBuf>,
+    readonly: &mut BTreeSet<PathBuf>,
+    optional: &BTreeSet<PathBuf>,
+) -> Result<(), PolicyError> {
+    for grant in writable {
+        let target = physical_location(grant)?;
+        for path in protected {
+            if physical_location(path)?.starts_with(&target)
+                && !readonly.contains(path)
+                && !optional.contains(path)
+                && optional_grant_exists(path)?
+            {
+                readonly.insert(path.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
@@ -803,6 +968,7 @@ mod tests {
                 read_only: None,
                 read_write: None,
                 deny: vec![path.into()],
+                ..JobFilesystemRestrictions::default()
             }),
             ..JobRestrictions::default()
         }

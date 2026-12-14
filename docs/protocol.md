@@ -34,15 +34,17 @@
 
 对含 `argv` 的请求，Runtime 用本次任务引用的已注册声明评估 [命令权限](policy.md#命令权限)。请求拒绝时返回 `command_permission_denied` 和退出码 126。响应携 `document_hash`，`policy_hash` 为空，且无已注册任务 ID。
 
-`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`，仅收紧本次任务的策略。能力和 syscall 字段使用精确注册名称。文件系统路径须为绝对路径。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝，`windows.mxc` 还支持在任务准备时展开的 [glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
+`restrictions` 可携 `filesystem`、`capability_drop` 与 `additional_deny`。能力和 syscall 字段使用精确注册名称。文件系统路径须为绝对路径。`filesystem.read_only` 和 `filesystem.read_write` 提供现有授权的子集，`filesystem.deny` 追加目录级拒绝，`windows.mxc` 还支持在任务准备时展开的 [glob 拒绝规则](policy.md#windows-glob-拒绝规则)。`filesystem.add_read_only` 和 `filesystem.add_read_write` 在收窄后为本次任务追加授权。追加的授权由调用方 Agent 负责批准，服务按原样应用，规则见 [任务扩展](policy.md#任务扩展)。除追加外，其余字段仅收紧本次任务的策略。
 
 对于 `filesystem.deny`，Schema 检查绝对路径前缀，并要求 Windows 盘符根目录之后的首个路径组件非空。Runtime 根据已注册策略的后端校验路径组件和 glob 语法。
 
-Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通文件或目录，仍须通过设备视图校验。`read_write` 和 `deny` 拒绝该树，设备节点由可信 profile 的设备视图决定。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
+Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通文件或目录，仍须通过设备视图校验。`read_write`、`deny`、`add_read_only` 和 `add_read_write` 拒绝该树，设备节点由可信 profile 的设备视图决定。Linux 按目录路径及子树执行拒绝，缺失目录的警告放在任务准备报告中。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
+
+`job.started`、`job.done` 和 `job.info` 的 `expansion` 列出追加实际增加、且后端准备后仍保留的授权（`mode` 为 `read_only` 或 `read_write`，以及 `path`）。例如 `windows.mxc` 的 glob 拒绝规则覆盖的追加授权会被后端移除，不出现在此列表中。没有追加时为 `null`。只有报告 `filesystem.expansion` 控制项的后端才会接收这类任务，否则 `job.run` 返回 `policy_unsupported`。
 
 | 请求 | 响应及效果 |
 |---|---|
-| `job.run` | 成功时返回 `job.started`，含 `job_id`、注册引用、两个摘要及准备报告。 |
+| `job.run` | 成功时返回 `job.started`，含 `job_id`、注册引用、两个摘要、准备报告及 `expansion`。 |
 | `job.wait` | 按 `job_id` 等待。可选 `timeout_ms` 范围 0 至 1000。等待未完成为 `job.pending`，完成后返回 `job.done` 及结果。 |
 | `job.kill` | `job.killed` 确认停止请求。用 `job.wait` 检查结果和清理。 |
 | `job.inspect` | 返回当前任务摘要。 |

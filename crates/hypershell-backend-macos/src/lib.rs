@@ -98,6 +98,7 @@ fn controls(native_rules: bool) -> BTreeMap<String, ControlSupport> {
     [
         ("identity", Native),
         ("filesystem", Equivalent),
+        (hypershell_core::backend::EXPANSION_CONTROL, Equivalent),
         ("network", Equivalent),
         ("isolation", Partial),
         ("capabilities.linux", NotApplicable),

@@ -6,10 +6,10 @@
 mod python;
 use crate::{
     backend::{
-        BackendRegistry, PreparationReport, PreparedTask, Stage, TaskControl, TaskOutcome,
-        TaskSignal, TaskStop,
+        required_controls, BackendRegistry, PreparationReport, PreparedTask, Stage, TaskControl,
+        TaskOutcome, TaskSignal, TaskStop,
     },
-    policy::PolicySnapshot,
+    policy::{ExpansionEntry, PolicySnapshot},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypershell_policy::exec_rules::{Action, RuleSource};
@@ -294,6 +294,7 @@ pub struct PreparedJob {
     generation: u64,
     document_hash: String,
     policy_hash: String,
+    expansion: Option<Vec<ExpansionEntry>>,
     accepted: Instant,
     prepared: Instant,
     timeout: Option<Duration>,
@@ -317,6 +318,11 @@ impl PreparedJob {
     pub fn document_hash(&self) -> &str {
         &self.document_hash
     }
+    /// The job's filesystem additions that the prepared plan really grants:
+    /// the snapshot's `expansion()` minus grants the backend removed.
+    pub fn expansion(&self) -> Option<&[ExpansionEntry]> {
+        self.expansion.as_deref()
+    }
     /// Abort before execution and report resource cleanup failures.
     pub fn discard(self) -> Result<(), ExecutionError> {
         self.plan.discard()
@@ -328,6 +334,7 @@ pub struct PreparationDiagnostics {
     pub job_id: JobId,
     pub policy_hash: String,
     pub enforcement: PreparationReport,
+    pub expansion: Option<Vec<ExpansionEntry>>,
 }
 
 struct JobProgress {
@@ -509,6 +516,7 @@ impl Runtime {
             id,
             plan,
             policy_hash,
+            expansion,
             ..
         } = self.prepare_job(&job, PreparationPurpose::Inspection)?;
         let enforcement = plan.report().clone();
@@ -518,6 +526,7 @@ impl Runtime {
             job_id: id,
             policy_hash,
             enforcement,
+            expansion,
         })
     }
 
@@ -633,19 +642,12 @@ impl Runtime {
                 "prepared plan does not match the selected backend".into(),
             ));
         }
-        if let Some(missing) = job
-            .snapshot
-            .declaration()
-            .runtime
-            .required_controls
-            .iter()
-            .find(|name| {
-                !report
-                    .controls
-                    .get(name.as_str())
-                    .is_some_and(|state| state.satisfies())
-            })
-        {
+        if let Some(missing) = required_controls(&job.snapshot).iter().find(|name| {
+            !report
+                .controls
+                .get(name.as_str())
+                .is_some_and(|state| state.satisfies())
+        }) {
             plan.discard()?;
             return Err(ExecutionError::Unsupported(format!(
                 "prepared plan cannot enforce required control {missing}"
@@ -654,6 +656,20 @@ impl Runtime {
         let policy_hash = job
             .snapshot
             .effective_hash(descriptor.id, plan.effective_policy());
+        // Report only additions the backend kept: MXC glob denies, for one,
+        // remove the grants they cover while preparing.
+        let removed = plan.removed_grants();
+        let expansion = job
+            .snapshot
+            .expansion()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| !removed.contains(&entry.path))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .filter(|entries| !entries.is_empty());
         Ok(PreparedJob {
             owner: self.owner,
             id,
@@ -661,6 +677,7 @@ impl Runtime {
             generation: job.snapshot.generation(),
             document_hash: job.snapshot.document_hash().to_owned(),
             policy_hash,
+            expansion,
             accepted,
             prepared: Instant::now(),
             timeout,

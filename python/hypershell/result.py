@@ -77,6 +77,8 @@ class Result:
     enforcement: dict[str, Any]
     execution: Any
     cleanup: dict[str, Any]
+    # Grants the job's filesystem additions added ({"mode", "path"} dicts), or None.
+    expansion: tuple[dict[str, str], ...] | None = None
 
     @property
     def cleanup_completed(self) -> bool:
@@ -110,6 +112,14 @@ class Result:
             raise ProtocolError("invalid job.done result")
         instance_id, generation, document_hash = policy_reference(envelope)
         policy_hash = digest(envelope.get("policy_hash"), "policy_hash")
+        expansion = envelope.get("expansion")
+        if expansion is not None:
+            if not isinstance(expansion, list) or not all(
+                    isinstance(entry, dict) and set(entry) == {"mode", "path"}
+                    and entry["mode"] in ("read_only", "read_write")
+                    and isinstance(entry["path"], str) for entry in expansion):
+                raise ProtocolError("invalid job.done expansion")
+            expansion = tuple(dict(entry) for entry in expansion)
         try:
             streams = []
             for name in ("stdout", "stderr"):
@@ -169,6 +179,6 @@ class Result:
                        queue_duration=duration(data["queue_duration"], "queue_duration"),
                        max_output_bytes=budget, reaped=reaped, state_history=tuple(history),
                        cgroup_stats=data["cgroup_stats"], enforcement=data["enforcement"],
-                       execution=data["execution"], cleanup=cleanup)
+                       execution=data["execution"], cleanup=cleanup, expansion=expansion)
         except KeyError as error:
             raise ProtocolError(f"missing result field: {error.args[0]}") from error

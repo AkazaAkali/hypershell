@@ -8,7 +8,7 @@ use super::{
 use hypershell_core::{
     backend::{
         Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
-        PreparedTask, TaskControl, TaskOutcome, TaskStop,
+        PreparedTask, TaskControl, TaskOutcome, TaskStop, EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
     policy::v1::{
@@ -167,7 +167,7 @@ mod legacy_tests {
 }
 
 fn controls() -> BTreeMap<String, ControlSupport> {
-    ["identity", "filesystem", "network"]
+    ["identity", "filesystem", "network", EXPANSION_CONTROL]
         .into_iter()
         .map(|name| (name.into(), ControlSupport::Native))
         .collect()
@@ -241,6 +241,8 @@ struct GrantFilter<'a> {
     glob_roots: &'a BTreeSet<PathBuf>,
     scratch: &'a Path,
     warning: Option<String>,
+    /// Snapshot grants a glob deny covers, left out of the request.
+    removed: Vec<PathBuf>,
 }
 
 impl GrantFilter<'_> {
@@ -270,10 +272,12 @@ impl GrantFilter<'_> {
             if let Some(physical) = &physical {
                 local_path(field, physical, false)?;
                 if self.covered(physical) {
+                    self.removed.push(path.clone());
                     continue;
                 }
             }
             if self.covered(path) {
+                self.removed.push(path.clone());
                 continue;
             }
             if writable && self.warning.is_none() {
@@ -309,13 +313,24 @@ mod glob_tests {
             glob_roots: &roots,
             scratch: &scratch,
             warning: None,
+            removed: Vec::new(),
         };
-        let entries = [parent.clone(), denied, child, scratch.clone()];
+        let entries = [
+            parent.clone(),
+            denied.clone(),
+            child.clone(),
+            scratch.clone(),
+        ];
         let expected = [parent, scratch.clone()].map(|p| p.into_os_string().into_string().unwrap());
         assert_eq!(filter.paths(&entries, false).unwrap(), expected);
         assert!(filter.warning.is_none());
         assert_eq!(filter.paths(&entries, true).unwrap(), expected);
         assert!(filter.warning.is_some());
+        // Each removed snapshot grant is recorded, once per pass.
+        assert_eq!(
+            filter.removed,
+            [denied.clone(), child.clone(), denied, child]
+        );
     }
 }
 
@@ -461,6 +476,7 @@ impl Backend for WindowsBackend {
             glob_roots: &glob_roots,
             scratch: job.snapshot.job_scratch_root(),
             warning: None,
+            removed: Vec::new(),
         };
         let mut request = LaunchRequest {
             argv: job
@@ -547,6 +563,7 @@ impl Backend for WindowsBackend {
             scratch,
             report,
             effective,
+            removed_grants: grants.removed,
         }))
     }
 }
@@ -561,6 +578,7 @@ struct Prepared {
     scratch: PathBuf,
     report: PreparationReport,
     effective: Value,
+    removed_grants: Vec<PathBuf>,
 }
 
 fn remove_scratch(path: &std::path::Path) -> io::Result<()> {
@@ -634,6 +652,9 @@ impl PreparedTask for Prepared {
     }
     fn effective_policy(&self) -> &Value {
         &self.effective
+    }
+    fn removed_grants(&self) -> &[PathBuf] {
+        &self.removed_grants
     }
     fn discard(self: Box<Self>) -> Result<(), ExecutionError> {
         Ok(remove_scratch(&self.scratch)?)

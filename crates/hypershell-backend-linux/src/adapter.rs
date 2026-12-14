@@ -9,7 +9,7 @@ use crate::{
 use hypershell_core::{
     backend::{
         Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
-        PreparedTask, TaskControl, TaskOutcome,
+        PreparedTask, TaskControl, TaskOutcome, EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
 };
@@ -38,6 +38,9 @@ impl LinuxBackend {
         let controls = [
             ("identity", supported(probe.namespaces.user && probe.nnp_ok)),
             ("filesystem", supported(probe.namespaces.mount)),
+            // Carve-outs nested in added writable grants are read-only bind
+            // mounts over the parent, so Job additions need the mount view.
+            (EXPANSION_CONTROL, supported(probe.namespaces.mount)),
             (
                 "isolation",
                 supported(probe.namespaces.user && probe.namespaces.mount),

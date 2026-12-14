@@ -1059,3 +1059,53 @@ fn signals_interrupt_stdout_replay_when_the_consumer_never_reads() {
         assert_no_job_cgroup(probe, cli_pid);
     }
 }
+
+#[test]
+fn restrictions_add_grants_and_keep_nested_profile_readonly_paths() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .args(["run", "--expand", "{}", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    code(&output, 2);
+    let Some(_) = kernel() else {
+        return;
+    };
+    let extra = fixture.root.join("extra");
+    fs::create_dir_all(extra.join(".git")).unwrap();
+    // The profile keeps extra/.git read-only; the job then adds extra writable.
+    let source = fs::read_to_string(&fixture.policy).unwrap().replacen(
+        "read_only = [",
+        &format!("read_only = [{:?}, ", extra.join(".git")),
+        1,
+    );
+    fs::write(&fixture.policy, source).unwrap();
+    let script = format!(
+        "echo ok > {0}/out && ! echo x > {0}/.git/head 2>/dev/null",
+        extra.display()
+    );
+
+    // Without the addition the write outside the profile grants fails.
+    let output = fixture
+        .run_command()
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!extra.join("out").exists());
+
+    let restrictions = serde_json::json!({
+        "filesystem": {"add_read_write": [extra.display().to_string()]}
+    })
+    .to_string();
+    let output = fixture
+        .run_command()
+        .args(["--restrictions", &restrictions])
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert_eq!(fs::read(extra.join("out")).unwrap(), b"ok\n");
+    assert!(!extra.join(".git/head").exists());
+}

@@ -9,8 +9,8 @@ use crate::{
         TerminationReason,
     },
     policy::{
-        random_id, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicyError,
-        DEFAULT_PROFILE,
+        random_id, CompileContext, ExpansionEntry, JobRestrictions, PolicyCompiler,
+        PolicyDeclaration, PolicyError, DEFAULT_PROFILE,
     },
     protocol::{
         write_frame, Message, Request, Response, MAX_JOB_OUTPUT_BYTES, MAX_JOB_STDIN_BYTES,
@@ -34,6 +34,8 @@ struct RegisteredJob {
     generation: u64,
     document_hash: String,
     policy_hash: String,
+    /// Grants the job's restrictions added beyond the profile.
+    expansion: Option<Vec<ExpansionEntry>>,
 }
 
 struct RegisteredPolicy {
@@ -297,6 +299,7 @@ impl Controller {
         };
         let enforcement = prepared.enforcement_report().clone();
         let policy_hash = prepared.policy_hash().to_owned();
+        let expansion = prepared.expansion().map(<[ExpansionEntry]>::to_vec);
         let handle = match self.runtime.execute(prepared) {
             Ok(handle) => handle,
             Err(error) => return execution_error(id, &error),
@@ -309,6 +312,7 @@ impl Controller {
                 generation: snapshot.generation(),
                 document_hash: snapshot.document_hash().to_owned(),
                 policy_hash: policy_hash.clone(),
+                expansion: expansion.clone(),
             },
         );
         Response::new(
@@ -322,6 +326,7 @@ impl Controller {
                 "policy_hash": policy_hash,
                 "enforcement_installed": false,
                 "enforcement": enforcement,
+                "expansion": expansion,
             }),
         )
     }
@@ -336,7 +341,7 @@ impl Controller {
         }
         // Never hold the registry lock across a wait: another connection must
         // remain able to inspect or cancel this job while its caller waits.
-        let (handle, instance_id, generation, document_hash, policy_hash) = {
+        let (handle, instance_id, generation, document_hash, policy_hash, expansion) = {
             let registry = lock(&self.registry);
             let Some(job) = registry.jobs.get(job_id) else {
                 return unknown_job(id);
@@ -347,6 +352,7 @@ impl Controller {
                 job.generation,
                 job.document_hash.clone(),
                 job.policy_hash.clone(),
+                job.expansion.clone(),
             )
         };
         match self
@@ -357,7 +363,8 @@ impl Controller {
                 id,
                 "job.done",
                 json!({ "job_id": job_id, "instance_id": instance_id, "generation": generation,
-                    "document_hash": document_hash, "policy_hash": policy_hash, "result": result }),
+                    "document_hash": document_hash, "policy_hash": policy_hash,
+                    "expansion": expansion, "result": result }),
             ),
             Err(ExecutionError::WaitTimeout) => Response::new(
                 id,
@@ -551,6 +558,7 @@ fn job_info(instance_id: &str, job_id: &str, job: &RegisteredJob) -> Value {
         "instance_id": instance_id,
         "document_hash": job.document_hash,
         "policy_hash": job.policy_hash,
+        "expansion": job.expansion,
         "reaped": state == JobState::Reaped,
     })
 }

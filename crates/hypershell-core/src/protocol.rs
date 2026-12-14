@@ -460,6 +460,7 @@ mod tests {
             json!({"type":"job.run","instance_id":"instance","generation":2,"code":"print(1)","pool":"python-code"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"path":"/usr/share/example.py"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"call":"json:dumps","args":{"obj":[1,true,null]}}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],"restrictions":{"filesystem":{"read_write":["/srv/work"],"add_read_only":["/opt/sdk"],"add_read_write":["/srv/cache"]}}}),
             json!({"type":"job.wait","job_id":"opaque"}),
             json!({"type":"job.kill","job_id":"opaque"}),
             json!({"type":"job.inspect","job_id":"opaque"}),

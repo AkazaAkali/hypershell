@@ -196,6 +196,7 @@ pub fn run(
                 prepared.enforcement_report(),
                 prepared.policy_hash(),
                 prepared.id(),
+                prepared.expansion(),
             )),
             None,
         ) {

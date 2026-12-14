@@ -204,6 +204,7 @@ fn fixed_group_cleanup_requires_an_effective_proc_grant_and_noninteractive_io() 
                     read_only: Some(vec!["/usr".into()]),
                     read_write: None,
                     deny: Vec::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

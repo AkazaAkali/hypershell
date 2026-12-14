@@ -7,7 +7,7 @@
 use crate::{
     backend::{BackendProbe, PreparationReport},
     execution::{JobId, TerminationReason},
-    policy::{Limits, PolicySnapshot},
+    policy::{ExpansionEntry, Limits, PolicySnapshot},
 };
 use serde::Serialize;
 use std::{
@@ -100,6 +100,11 @@ pub enum AuditEvent<'a> {
         workload_executed: bool,
         error: Option<&'a str>,
         limits: &'a Limits,
+    },
+    /// Grants the job's `add_read_only`/`add_read_write` restrictions added
+    /// beyond the profile. The calling Agent approved them; paths only.
+    ExpansionApplied {
+        entries: &'a [ExpansionEntry],
     },
     SandboxStarted,
     ResourceLimit {

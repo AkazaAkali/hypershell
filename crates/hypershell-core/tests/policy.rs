@@ -143,6 +143,7 @@ fn linux_device_tree_is_reserved_after_binding_and_alias_resolution() {
             read_only: None,
             read_write: None,
             deny: vec![context.workspace.join("alias").to_str().unwrap().into()],
+            ..JobFilesystemRestrictions::default()
         }),
         ..JobRestrictions::default()
     };
@@ -216,6 +217,7 @@ fn job_grants_can_narrow_but_cannot_introduce_a_new_path() {
             read_only: None,
             read_write: Some(vec![path.to_str().unwrap().to_owned()]),
             deny: vec![],
+            ..JobFilesystemRestrictions::default()
         }),
         ..JobRestrictions::default()
     };
@@ -285,6 +287,7 @@ fn optional_readonly_is_resolved_after_job_narrowing_and_denies() {
             ),
             read_write: None,
             deny: vec![],
+            ..JobFilesystemRestrictions::default()
         }),
         ..JobRestrictions::default()
     };
@@ -636,6 +639,7 @@ fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
             read_only: Some(Vec::new()),
             read_write: None,
             deny: Vec::new(),
+            ..JobFilesystemRestrictions::default()
         }),
         ..JobRestrictions::default()
     };

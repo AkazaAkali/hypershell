@@ -45,13 +45,27 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `argv` | 非空字符串列表或元组。Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows 按 [启动器的原生搜索规则](cli.md#windows-可执行文件查找) 查找。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
 | `env` | 当前任务的字符串映射。策略在 `identity.environment` 显式固定的值受保护。 |
-| `filesystem` | 使用绝对路径。`read_only` 和 `read_write` 分别替换并收窄基线授权。`deny` 追加目录及其子树的拒绝，`windows.mxc` 还支持按 glob 拒绝文件和目录。Linux 准备报告会警告不存在的拒绝目标。 |
+| `filesystem` | 可提供 `read_only`、`read_write`、`deny`、`add_read_only` 和 `add_read_write`。使用绝对路径。前两项分别替换并收窄基线授权。`deny` 追加目录及其子树的拒绝，`windows.mxc` 还支持按 glob 拒绝文件和目录。`add_*` 在收窄后追加调用方已批准的授权（见下文）。Linux 准备报告会警告不存在的拒绝目标。 |
 | `capability_drop` | 附加移除的 Linux capability 名称，`ALL` 单独使用。 |
 | `additional_deny` | 追加精确 syscall 名称。沿用基线的 seccomp 预设及动作。 |
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux 默认使用策略的 `wall_time`，传参只可收紧。 |
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
 
-可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
+可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
+
+### 追加授权
+
+工具调用需要 profile 之外的路径时，Agent 先自行取得批准（询问用户或由 Auto-Mode 判断），再通过 `filesystem` 的 `add_read_only`、`add_read_write` 传入。SDK 只校验参数形状，Runtime 按原样修改本次任务的策略，不会询问。profile 的 deny 仍然优先，位于追加读写授权内的 profile 只读路径保持只读，规则见 [任务扩展](policy.md#任务扩展)。`Result.expansion` 以 `{"mode", "path"}` 字典的元组记录实际追加、且后端准备后仍保留的授权，没有追加时为 `None`。
+
+```python
+from hypershell import Sandbox
+
+with Sandbox(profile="agent-base", workspace="/srv/work", agent_root="/srv/agent") as sandbox:
+    # The Agent has already approved write access to the cache for this call.
+    result = sandbox.run(["/usr/bin/make", "cache"],
+                         filesystem={"add_read_write": ["/srv/agent/cache"]})
+    print(result.expansion)
+```
 
 ### 在 Windows 上使用绝对路径
 

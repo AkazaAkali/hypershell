@@ -486,6 +486,35 @@ def main() -> int:
                 echoed = sdk.run([*shell, BINARY_PAYLOAD], cwd=workspace, stdin=data)
                 if echoed.exit_code or echoed.stdout != data or not echoed.cleanup_completed:
                     raise RuntimeError("SDK binary stdio round-trip failed")
+            # Agent-approved addition: a writable grant outside the profile,
+            # with a profile read-only path nested inside it kept read-only.
+            # The fixture is derived from the MXC profile, so like the other
+            # MXC checks it runs only for that profile.
+            if mxc_profile:
+                extra = Path(root) / "extra"
+                (extra / ".git").mkdir(parents=True)
+                (extra / ".git" / "HEAD").write_text("ref", encoding="ascii")
+                expanding = Path(root) / "expansion.toml"
+                mxc_source = (Path(__file__).resolve().parents[2] / "profiles" / "windows"
+                              / "tool-execution.toml").read_text(encoding="utf-8")
+                if "\nread_only = []\n" not in mxc_source:
+                    raise RuntimeError("tool-execution.toml no longer has an empty read_only list")
+                expanding.write_text(
+                    mxc_source.replace("\nread_only = []\n",
+                                       f"\nread_only = [{json.dumps(str(extra / '.git'))}]\n", 1),
+                    encoding="utf-8",
+                )
+                with Sandbox.from_file(expanding, workspace=workspace) as sdk:
+                    expanded = sdk.run([*shell, (
+                        "$ErrorActionPreference='Stop'; "
+                        f"Set-Content -LiteralPath '{extra / 'out.txt'}' -Value 'written'; "
+                        f"try {{ Set-Content -LiteralPath '{extra / '.git' / 'HEAD'}' -Value 'x'; exit 19 }} "
+                        "catch [System.UnauthorizedAccessException] { exit 0 }"
+                    )], filesystem={"add_read_write": [str(extra)]})
+                    if (expanded.exit_code or expanded.expansion is None
+                            or not (extra / "out.txt").is_file()
+                            or (extra / ".git" / "HEAD").read_text(encoding="ascii") != "ref"):
+                        raise RuntimeError(f"filesystem addition failed: {expanded.reason}; {expanded.stderr!r}")
             script = workspace / "executor fixture.py"
             script.write_text("print('executor path')", encoding="utf-8")
             (workspace / "executor_fixture.py").write_text(

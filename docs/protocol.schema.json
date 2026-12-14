@@ -555,6 +555,24 @@
             "pattern": "^(?:/|[A-Za-z]:[/\\\\][^/\\\\])"
           },
           "description": "Additional absolute deny paths. The schema checks the absolute path prefix and requires a nonempty first component after a Windows drive root. The runtime validates path components and glob syntax for the registered backend. Windows MXC expands globs during task preparation. Linux excludes /dev and its subtree."
+        },
+        "add_read_only": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:/|[A-Za-z]:[/\\\\][^*?]+$)"
+          },
+          "uniqueItems": true,
+          "description": "Read-only grants added for this job after narrowing. The calling Agent approves them; the Runtime applies them as sent. Each path must exist and must not be the host root, a Windows drive root, or in /dev on Linux. A path already readable adds nothing."
+        },
+        "add_read_write": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:/|[A-Za-z]:[/\\\\][^*?]+$)"
+          },
+          "uniqueItems": true,
+          "description": "Read-write grants added for this job after narrowing, approved by the calling Agent. Each path must exist, even when an existing grant covers it. A profile read-only path is upgraded; profile read-only paths nested inside stay read-only and denies still win. Needs a backend that reports the filesystem.expansion control. On Windows backends a path under a profile read-only path is refused."
         }
       }
     }
@@ -563,7 +581,7 @@
     {
       "id": 1,
       "type": "hello",
-      "proto": 2
+      "proto": 3
     },
     {
       "id": 2,

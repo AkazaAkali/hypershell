@@ -76,6 +76,7 @@ else:
                     ]),
                     read_write: None,
                     deny: Vec::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

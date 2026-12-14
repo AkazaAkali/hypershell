@@ -108,6 +108,11 @@ pub struct FsPolicy {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_readonly_if_exists: Vec<PathBuf>,
     missing_denies: Vec<PathBuf>,
+    /// Grants the Job's `add_read_only`/`add_read_write` really added after
+    /// narrowing, the "already covered" skips and denies, sorted. They are
+    /// already part of `readonly`/`writable`; this records where they came from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    added: Vec<ExpansionEntry>,
     tmp: TmpMode,
     backend: FsBackend,
 }
@@ -147,6 +152,9 @@ impl FsPolicy {
     }
     pub fn missing_denies(&self) -> &[PathBuf] {
         &self.missing_denies
+    }
+    pub fn added(&self) -> &[ExpansionEntry] {
+        &self.added
     }
     pub fn missing_deny_warnings(&self) -> impl Iterator<Item = String> + '_ {
         self.missing_denies
@@ -235,6 +243,9 @@ pub struct TaskPolicy {
     pub interpret_scripts: bool,
 }
 
+/// Per-call changes to the registered policy. Most fields only tighten it;
+/// `filesystem.add_read_only` and `filesystem.add_read_write` add grants the
+/// calling Agent has already approved.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRestrictions {
@@ -246,13 +257,36 @@ pub struct JobRestrictions {
     pub filesystem: Option<JobFilesystemRestrictions>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+/// `read_only` and `read_write` narrow the profile grants to the listed
+/// subset. `add_read_only` and `add_read_write` then add grants for this
+/// call. HyperShell does not judge additions: the calling Agent approves
+/// them (by a user or by auto-mode). Profile and Job denies still win, and a
+/// profile read-only path nested in an added writable path stays read-only.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobFilesystemRestrictions {
     pub read_only: Option<Vec<String>>,
     pub read_write: Option<Vec<String>>,
     #[serde(default)]
     pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_read_only: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_read_write: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// One grant a job's additions put beyond its narrowed profile grants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ExpansionEntry {
+    pub mode: AccessMode,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +369,11 @@ impl PolicySnapshot {
     }
     pub fn job_restrictions(&self) -> &JobRestrictions {
         &self.job
+    }
+    /// Grants the job's additions added (`fs().added()`); `None` without any.
+    pub fn expansion(&self) -> Option<&[ExpansionEntry]> {
+        let added = self.fs.added();
+        (!added.is_empty()).then_some(added)
     }
     pub fn fs(&self) -> &FsPolicy {
         &self.fs
