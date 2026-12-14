@@ -7,7 +7,8 @@ use hypershell_backend_linux::{
     },
 };
 use hypershell_core::policy::{
-    CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicySnapshot,
+    CompileContext, JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
+    PolicySnapshot,
 };
 use std::{
     fs,
@@ -187,6 +188,146 @@ os.rename('ordinary', 'output')
         fs::read(fixture.work("project/.ssh/config")).unwrap(),
         b"fixture"
     );
+}
+
+#[test]
+fn added_write_grant_keeps_nested_profile_readonly_carveouts() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let extra = fixture.root.join("extra");
+    fs::create_dir_all(extra.join(".git")).unwrap();
+    fs::write(extra.join(".git/HEAD"), b"ref").unwrap();
+    // The profile keeps extra/.git read-only; the job then adds extra writable.
+    let git = extra.join(".git");
+    let declaration = PolicyDeclaration::parse(&fixture.source(&[], &[&git])).unwrap();
+    let context = CompileContext {
+        workspace: fixture.workspace.clone(),
+        job_scratch: fixture.root.clone(),
+        agent_root: PathBuf::new(),
+        uid: unsafe { libc::geteuid() },
+    };
+    let compiler = PolicyCompiler::new(None);
+    let code = r#"
+from pathlib import Path
+import errno
+import sys
+extra, expanded = Path(sys.argv[1]), sys.argv[2] == "1"
+try:
+    (extra / 'out').write_bytes(b'written')
+except OSError as error:
+    assert not expanded and error.errno in (errno.EACCES, errno.ENOENT, errno.EROFS), error
+else:
+    assert expanded, 'baseline wrote outside its grants'
+if expanded:
+    assert (extra / '.git/HEAD').read_bytes() == b'ref'
+    for name in ('.git/HEAD', '.git/new'):
+        try:
+            (extra / name).write_bytes(b'tampered')
+        except OSError as error:
+            assert error.errno in (errno.EROFS, errno.EACCES), error
+        else:
+            raise AssertionError(name)
+"#;
+    for expanded in [false, true] {
+        let restrictions = JobRestrictions {
+            filesystem: expanded.then(|| JobFilesystemRestrictions {
+                add_read_write: vec![extra.display().to_string()],
+                ..JobFilesystemRestrictions::default()
+            }),
+            ..JobRestrictions::default()
+        };
+        let snapshot = compiler
+            .prepare("test-policy", &declaration, &context, 1, &restrictions)
+            .map(Arc::new)
+            .unwrap();
+        assert_eq!(snapshot.expansion().is_some(), expanded);
+        let argv = [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            code,
+            extra.to_str().unwrap(),
+            if expanded { "1" } else { "0" },
+        ];
+        let plan = LaunchPlan::prepare(snapshot, LaunchSpec::new(argv))
+            .and_then(|plan| plan.compile_enforcement(&probe))
+            .unwrap();
+        let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+        let outcome = Launcher::new()
+            .unwrap()
+            .execute_controlled(plan, control)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "expanded={expanded} {outcome:?}");
+    }
+    assert_eq!(fs::read(extra.join("out")).unwrap(), b"written");
+    assert_eq!(fs::read(extra.join(".git/HEAD")).unwrap(), b"ref");
+    assert!(!extra.join(".git/new").exists());
+}
+
+#[test]
+fn explicit_upgrade_of_a_narrowed_readonly_child_is_writable() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    let extra = fixture.root.join("extra");
+    let git = extra.join(".git");
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("HEAD"), b"ref").unwrap();
+    let declaration = PolicyDeclaration::parse(&fixture.source(&[], &[&git])).unwrap();
+    let context = CompileContext {
+        workspace: fixture.workspace.clone(),
+        job_scratch: fixture.root.clone(),
+        agent_root: PathBuf::new(),
+        uid: unsafe { libc::geteuid() },
+    };
+    // Narrowing drops extra/.git from the read-only grants; the job then adds
+    // both extra and extra/.git writable.
+    let restrictions = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            // Keep the default profile's runtime grants, including the
+            // optional /lib64 that holds the x86_64 dynamic loader; listing
+            // it keeps it optional where it does not exist.
+            read_only: Some(
+                ["/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            add_read_write: vec![extra.display().to_string(), git.display().to_string()],
+            ..JobFilesystemRestrictions::default()
+        }),
+        ..JobRestrictions::default()
+    };
+    let snapshot = PolicyCompiler::new(None)
+        .prepare("test-policy", &declaration, &context, 1, &restrictions)
+        .map(Arc::new)
+        .unwrap();
+    let argv = [
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        "import pathlib, sys; root = pathlib.Path(sys.argv[1]); \
+         (root / 'out').write_bytes(b'written'); \
+         (root / '.git/HEAD').write_bytes(b'updated')",
+        extra.to_str().unwrap(),
+    ];
+    let plan = LaunchPlan::prepare(snapshot, LaunchSpec::new(argv))
+        .and_then(|plan| plan.compile_enforcement(&probe))
+        .unwrap();
+    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(4)), None));
+    let outcome = Launcher::new()
+        .unwrap()
+        .execute_controlled(plan, control)
+        .unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(extra.join("out")).unwrap(), b"written");
+    assert_eq!(fs::read(git.join("HEAD")).unwrap(), b"updated");
 }
 
 #[test]

@@ -554,6 +554,7 @@ fn run_job(
             prepared.enforcement_report(),
             prepared.policy_hash(),
             prepared.id(),
+            prepared.expansion(),
         )),
         None,
     ) {

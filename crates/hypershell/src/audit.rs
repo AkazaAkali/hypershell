@@ -10,8 +10,16 @@ use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
     backend::{BackendProbe, PreparationReport},
     execution::{JobId, JobResult, TerminationReason},
-    policy::PolicySnapshot,
+    policy::{ExpansionEntry, PolicySnapshot},
 };
+
+/// A prepared plan: its report, policy hash, job id and the additions it kept.
+pub(crate) type Prepared<'a> = (
+    &'a PreparationReport,
+    &'a str,
+    JobId,
+    Option<&'a [ExpansionEntry]>,
+);
 
 #[cfg(unix)]
 use crate::run_cmd::fd_stat;
@@ -132,18 +140,22 @@ impl Audit {
         scope: &str,
         snapshot: &PolicySnapshot,
         probe: &BackendProbe,
-        prepared: Option<(&PreparationReport, &str, JobId)>,
+        prepared: Option<Prepared<'_>>,
         error: Option<&str>,
     ) -> io::Result<()> {
         let mut context = Context::policy(scope, snapshot);
-        if let Some((_, hash, id)) = prepared {
+        if let Some((_, hash, id, _)) = prepared {
             context = context.with_policy_hash(hash).with_job(id, None);
         }
         self.record(context, AuditEvent::ProbeResult { probe })?;
+        // Only a prepared plan applies additions, and only those it kept.
+        if let Some((_, _, _, Some(entries))) = prepared {
+            self.record(context, AuditEvent::ExpansionApplied { entries })?;
+        }
         self.record(
             context,
             AuditEvent::PolicyApplied {
-                preparation: prepared.map(|(report, _, _)| report),
+                preparation: prepared.map(|(report, _, _, _)| report),
                 limits: snapshot.limits(),
                 policy_compiled: true,
                 execution_policy_compiled: prepared.is_some(),

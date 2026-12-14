@@ -38,6 +38,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 |---|---|
 | `ProbeResult` | `probe` 为本次实际探测报告；不等于已安装隔离 |
 | `PolicyApplied` | `preparation`、`limits`、编译/安装/执行布尔和可选 `error`。记录准备判定，包括拒绝 |
+| `ExpansionApplied` | `entries`：Job 的 `add_read_only`/`add_read_write` 实际追加、且后端准备后仍保留的授权（`mode`、`path`），后端移除的授权（例如被 `windows.mxc` glob 拒绝规则覆盖）不计入。批准由调用方 Agent 负责，这里只记录路径。仅在准备成功且仍有追加授权时于 PolicyApplied 之前记录 |
 | `SandboxStarted` | 只有 exec 握手确认后的 started PID 才可产生；`enforcement_installed=true` |
 | `ResourceLimit` | `resource`、`limit`、`observed`。本期记录任务超时和捕获输出预算命中；`limit` 报实际命中的约束：流级 `stdout_max`/`stderr_max` 上限或 job 级 `max_output_bytes` 合计，取触发的那一个 |
 | `SandboxExited` | `reason`、`exit_code`、`reaped`、`elapsed_ms`；这是 Runtime 终态结果，必须读 reaped 才能确认整个进程树已回收 |

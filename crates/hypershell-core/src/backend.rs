@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
     io,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU32, AtomicU8, Ordering},
         Arc, Mutex,
@@ -19,6 +20,22 @@ use std::{
 pub enum Boundary {
     Process,
     GuestKernel,
+}
+
+/// Control a backend reports when it enforces per-job filesystem additions
+/// (`add_read_only`/`add_read_write`), including read-only carve-outs nested
+/// in added writable grants. A backend that omits it (e.g. a future non-PSEC
+/// Windows backend) never receives a job with additions.
+pub const EXPANSION_CONTROL: &str = "filesystem.expansion";
+
+/// Profile-required controls, plus [`EXPANSION_CONTROL`] for a job whose
+/// restrictions add filesystem grants.
+pub(crate) fn required_controls(policy: &crate::policy::PolicySnapshot) -> Vec<String> {
+    let mut controls = policy.declaration().runtime.required_controls.clone();
+    if policy.expansion().is_some() {
+        controls.push(EXPANSION_CONTROL.to_owned());
+    }
+    controls
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -189,6 +206,11 @@ pub trait Backend: Send + Sync {
 pub trait PreparedTask: Send + Debug {
     fn report(&self) -> &PreparationReport;
     fn effective_policy(&self) -> &Value;
+    /// Snapshot grants (exact `fs()` paths) the backend left out of the
+    /// launched policy, such as grants a Windows MXC glob deny covers.
+    fn removed_grants(&self) -> &[PathBuf] {
+        &[]
+    }
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError>;
     fn discard(self: Box<Self>) -> Result<(), ExecutionError>;
 }
@@ -391,7 +413,7 @@ impl BackendRegistry {
             &runtime.backend,
             &runtime.preferred_backends,
             boundary,
-            &runtime.required_controls,
+            &required_controls(policy),
             Some(policy),
         )
     }

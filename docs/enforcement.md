@@ -69,8 +69,18 @@ pid_t、int、ioctl request、fcntl command/flags 按内核取低 32 位，避�
 
 外层已有 listener 时，report 记录 EBUSY 观察；仍安装 flags=0 的普通 filter，不尝试第二根 listener。要求 supervisor 的 profile 明确拒绝，不能静默降级。
 
+## 任务扩展的后端契约
+
+Job 的 `add_read_only`、`add_read_write`（[任务扩展](policy.md#任务扩展)）由编译器并入快照的 `fs()` 授权列表，后端照常执行。实际追加的授权另记录在 `fs().added()`，`PolicySnapshot::expansion()` 由此得出。后端准备时若移除了快照中的授权（例如 `windows.mxc` 的 glob 拒绝规则覆盖的授权），须通过 `PreparedTask::removed_grants()` 报告；`PreparedJob::expansion()` 从快照的追加中去掉这些路径，任务响应的 `expansion` 字段和审计事件 `ExpansionApplied` 均使用该结果。后端只有在 probe 和准备报告中给出 `filesystem.expansion = native|equivalent` 时才会收到带追加授权的任务；Runtime 在选择后端和准备后各检查一次，未报告时以 `policy_unsupported` 拒绝。新后端（例如未来不依赖 PSEC 的 Windows 后端）要支持追加授权，须满足：
+
+- 嵌套在可写授权内的 profile 只读路径（carve-out）必须实际只读，不能被父级可写规则覆盖。
+- deny 优先于任何追加授权。
+- 不能为追加授权放宽 `/`、设备树或已有的路径别名校验。
+
+各平台实现：Linux 依次挂载父级授权，carve-out 以只读 bind mount 覆盖在可写父目录之上（Landlock 规则只做并集，不承担 carve-out）。macOS Seatbelt 按路径深度依次输出写入许可和 carve-out 的 `deny file-write*`，后出现的规则优先。Windows MXC 依赖只读规则对读写规则的优先级，并拒绝把追加的读写路径嵌套在 profile 只读路径之下。
+
 ## macOS Seatbelt 权限
 
 macOS 使用独立的 Seatbelt 后端。sysctl 读取只允许代码中列出的 CPU、内存页和操作系统版本等明确名称。为支持 Darwin `uname()` 和 Python `ctypes` 初始化，也允许精确读取 `kern.hostname` 和 `kern.version`，因此载荷可以看到宿主机名与内核版本。不允许无条件 `sysctl-read` 或 `kern.procargs` / `kern.procargs2`。进程信息隔离还需要显式拒绝 `process-info*`，再仅允许 `same-sandbox` 目标；不能只依赖 `deny default` 和 sysctl 名称白名单。`clean_env` 仍负责清理载荷自身环境，不能替代宿主进程信息隔离。新增 sysctl 名称需单独审查并补充原生平台回归测试。
 
-有效 `fs.deny` 编译为显式 Seatbelt 文件拒绝规则，对内置设备、helper 读取和祖先元数据授权同样生效。设备路径落在 deny 根下时也不再添加其隐式读写规则。已有 stdio 描述符仍是显式传入的能力，路径 deny 不承诺撤销它们。
+嵌套在可写授权中的只读授权编译为后置的 `deny file-write*`，使其保持只读。有效 `fs.deny` 编译为显式 Seatbelt 文件拒绝规则，对内置设备、helper 读取和祖先元数据授权同样生效。设备路径落在 deny 根下时也不再添加其隐式读写规则。已有 stdio 描述符仍是显式传入的能力，路径 deny 不承诺撤销它们。

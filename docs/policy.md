@@ -167,15 +167,25 @@ stderr_max = "1MiB"
 
 - `${WORKSPACE}`（任务目录）和 `${AGENT_ROOT}`（agent 服务与配置树）来自可信调用方显式传入的绝对目录；CLI 的 `profile init` 会把模板 `${AGENT_ROOT}` 占位符按惯例根目录展开成字面量，`${WORKSPACE}` 也可在 init 时钉死，否则运行时绑定（默认为启动目录）。
 - `${SANDBOX_TMP}` 是每个引用它的任务独占目录。授权列表决定该目录在沙箱中可见。策略可显式使用 `TMPDIR` 等环境键。
-- Job 通过文件系统授权替换或 deny、capability drop、syscall additional deny 收紧策略。Job env 可以设置普通键，策略显式的固定值受到保护。Job cwd 在最终授权视图中校验。
+- Job 通过文件系统授权替换或 deny、capability drop、syscall additional deny 收紧策略，也可用 `add_read_only`、`add_read_write` 追加调用方 Agent 已批准的授权，见 [任务扩展](#任务扩展)。Job env 可以设置普通键，策略显式的固定值受到保护。Job cwd 在最终授权视图中校验。
 - `identity.working_directory` 和 Job cwd 支持可信路径变量。应用以用户实际身份验证可达目录和可执行对象。
 - Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows MXC 使用启动器的原生搜索环境。需要固定 Windows 的入口程序时，传入可执行文件的绝对路径。 [Windows 可执行文件查找](cli.md#windows-可执行文件查找)
 
 Linux 对原生可执行文件使用已核验的文件描述符。带 shebang 的脚本由内核将脚本路径交给解释器。直接启动脚本要求其路径由精确文件授权固定，且所在父目录均由沙箱私有路径骨架提供。授权的共享目录不能保证这个条件，运行会在 `ScriptPath` 阶段拒绝。策略可用 `execution.script_launch = "interpret"` 显式选择信任脚本解释：沙箱读取 shebang，以 fd 核验过的解释器为 argv[0]、脚本作为参数启动——与调用方手写 `/bin/sh SCRIPT` 同构；默认 `refuse` 保持拒绝。
 
+### 任务扩展
+
+Job 的 `restrictions.filesystem` 除了用于收窄的 `read_only`、`read_write` 和 `deny`，还可以携带 `add_read_only` 与 `add_read_write`，为本次调用追加 profile 之外的授权。批准由使用 SDK 的 Agent 负责：询问用户，或交给 Auto-Mode 判断请求是否合理。HyperShell 不设上限，也不会询问，而是按收到的路径修改本次任务的策略。
+
+- 编译顺序：profile 授权 → Job 收窄（`read_only`/`read_write` 替换为子集）→ 追加 `add_*` → 为位于追加读写授权内的 profile 只读路径补上只读 carve-out → profile 与 Job 的 deny。追加在收窄之后进行，收窄列表无需重复列出追加的路径。
+- `add_read_write` 可把 profile 只读路径（包括嵌套在追加读写授权内的路径）及其子路径升级为读写，即使同一请求也追加了其父目录。只有在追加前已可写（覆盖它的最深授权为可写）的路径才不重复追加。`add_read_only` 跳过已经可读的路径（包括已存在的 `read_only_if_exists` 授权所覆盖的路径），不会把可写路径降为只读。
+- 路径必须存在（即使已被现有授权覆盖或位于 deny 内），使用规范的绝对路径，不接受策略变量，不能是 `/`，Linux 上不能位于 `/dev`。deny 始终优先，完全落在 deny 内的追加授权会被移除。
+- Windows 后端（`windows.mxc` 和 `windows.legacy`）拒绝把追加的读写路径嵌套在 profile 只读路径之下。后端须报告 `filesystem.expansion` 控制项才会接收带追加授权的任务。Linux、macOS Seatbelt 和 Windows MXC 已支持；未报告该控制项的后端（例如 `windows.legacy`）在选择后端时即被拒绝。
+- 实际追加的授权记录在 `job.started`、`job.done` 和 `job.info` 的 `expansion` 字段，以及审计事件 `ExpansionApplied` 中。追加的授权会改变 `policy_hash`。
+
 ### 路径授权与符号链接
 
-`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`。Linux 的普通 `read_write` 和 `deny` 拒绝 `/dev` 及其子路径。可信 profile 可声明符合条件的只读文件和目录，包括 sysfs 和 cgroup 上的对象。设备节点仍通过专用视图授权。展开变量和解析链接时继续核验路径边界。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
+`read_only` 和 `read_write` 中的路径必须存在。`read_only_if_exists` 是可省略的只读路径列表，语法与 `read_only` 相同。准备时仅在声明路径不存在时跳过可选项。已存在的悬空链接、循环、权限错误或不受支持的对象仍会拒绝准备。Job 可收窄普通路径授权，协议字段为 `read_only`、`read_write` 和 `deny`，并可用 `add_read_only`、`add_read_write` 追加授权（见 [任务扩展](#任务扩展)）。Linux 的普通 `read_write`、`deny` 以及 Job 的 `add_read_only`、`add_read_write` 拒绝 `/dev` 及其子路径。可信 profile 可声明符合条件的只读文件和目录，包括 sysfs 和 cgroup 上的对象。设备节点仍通过专用视图授权。展开变量和解析链接时继续核验路径边界。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 
 Linux 文件系统后端按固定规则处理符号链接，允许在授权列表中声明末组件为符号链接的路径。链接的最终目标必须已被 Job 收紧及 `deny` 处理后的独立授权覆盖，匹配以路径组件为单位。`read_write` 链接要求目标具有有效可写授权。`read_only` 链接的目标有可写授权覆盖，或目标目录下存在可写挂载时，Linux 在链接路径提供递归只读的挂载视图。目标侧各路径按原有授权访问。已授权目录中的普通链接由内核按任务视图解析。
 

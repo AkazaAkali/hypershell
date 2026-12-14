@@ -718,8 +718,24 @@ fn generate_profile(
         rule(&mut profile, "file-read*", p, true)?;
     }
     rule(&mut profile, "file-read*", executable, false)?;
-    for p in writable {
-        rule(&mut profile, "file-write*", p, true)?;
+    // A read-only grant nested in a writable one is a carve-out. SBPL lets the
+    // last matching rule win, so emit write allows and carve-out denies from
+    // the shallowest path to the deepest.
+    let mut writes: Vec<(&PathBuf, bool)> = writable.iter().map(|p| (p, true)).collect();
+    writes.extend(
+        readonly
+            .iter()
+            .filter(|p| writable.iter().any(|w| p.starts_with(w) && *p != w))
+            .map(|p| (p, false)),
+    );
+    writes.sort_by_key(|(p, _)| p.components().count());
+    for (p, allow) in writes {
+        if allow {
+            rule(&mut profile, "file-write*", p, true)?;
+        } else {
+            let escaped = quoted_path(&fs::canonicalize(p)?, "non-UTF8 Seatbelt carve-out")?;
+            profile += &format!("(deny file-write* (subpath {escaped}))\n");
+        }
     }
     for p in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
         let path = Path::new(p);

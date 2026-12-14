@@ -68,7 +68,12 @@ fn check_inner(
                 "policy_check",
                 &snapshot,
                 &probe,
-                Some((&preparation, &hash, diagnostics.job_id)),
+                Some((
+                    &preparation,
+                    &hash,
+                    diagnostics.job_id,
+                    diagnostics.expansion.as_deref(),
+                )),
                 None,
             )?;
             (Some(hash), Some(preparation), None, ExitCode::SUCCESS)
