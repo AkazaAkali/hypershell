@@ -7,6 +7,7 @@ use std::io;
 
 mod backend;
 mod compatibility;
+mod deny_glob;
 mod job;
 mod launcher;
 mod legacy_account_secret;

@@ -228,6 +228,127 @@ def launch_failure_passed(exit_code, stdout, diagnostic):
     return exit_code == 125 and stdout == b"" and bool(diagnostic.strip())
 
 
+def supports_deny_paths(runtime):
+    probe = subprocess.run(
+        [str(runtime), "check", "--probe-only", "--json"],
+        check=True, capture_output=True, timeout=30,
+    )
+    return json.loads(probe.stdout)["probe"]["details"]["deny_paths"] is True
+
+
+def verify_glob_deny(runtime, workspace, cli, shell):
+    denied = (
+        "glob/profile.pem",
+        "glob/tree/nested/PROFILE.PEM",
+        "glob/tree/nested/JOB1.KEY",
+        "glob/cache/marker.txt",
+        "glob/blocked-dir/leaf/marker.txt",
+        "glob/blocked-dir/readonly/marker.txt",
+    )
+    readable = (
+        "glob/profile.pemm",
+        "glob/tree/cache",
+        "glob/tree/job2.key",
+        "glob/tree/nested/deep/job3.key",
+    )
+    for name in (*denied, *readable):
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("marker", encoding="ascii")
+
+    template = Path(__file__).with_name("deny-glob.toml.in").read_text(encoding="utf-8")
+    profile = workspace.parent / "glob-deny.toml"
+    command = [*cli, "--profile", str(profile)]
+
+    def write_profile(patterns):
+        deny = ["${WORKSPACE}/" + pattern for pattern in patterns]
+        profile.write_text(template.replace("@DENY@", json.dumps(deny)), encoding="utf-8")
+
+    def check_report(matches, removed):
+        explained = subprocess.run(
+            [str(runtime), "policy", "explain", str(profile), "--workspace", str(workspace), "--json"],
+            check=True, capture_output=True, timeout=30,
+        )
+        details = json.loads(explained.stdout)["preparation"]["details"]
+        patterns = details["filesystem_deny_globs"]
+        counts = {Path(row["pattern"]).relative_to(workspace).as_posix(): row["matches"] for row in patterns}
+        if len(patterns) != len(matches) or counts != matches:
+            raise RuntimeError(f"unexpected glob match counts: {patterns!r}")
+        if details.get("filesystem_deny_glob_removed_grants") != removed:
+            raise RuntimeError(f"unexpected removed grants in the preparation report: {details!r}")
+        if bool(details.get("filesystem_deny_glob_warnings")) != any(matches.values()):
+            raise RuntimeError(f"unexpected writable ancestor warnings: {details!r}")
+
+    def payload(blocked, allowed):
+        def array(paths):
+            return "@(" + ", ".join(f"'{path}'" for path in paths) + ")"
+        return f"""
+$ErrorActionPreference = 'Stop'
+foreach ($path in {array(allowed)}) {{
+    if ((Get-Content -LiteralPath $path) -ne 'marker') {{
+        throw "Unexpected content: $path"
+    }}
+}}
+foreach ($path in {array(blocked)}) {{
+    try {{
+        Get-Content -LiteralPath $path | Out-Null
+        throw "Expected access denied: $path"
+    }} catch [System.UnauthorizedAccessException] {{}}
+}}
+exit 0
+"""
+
+    warning = b"hypershell: warning: filesystem.deny glob match"
+    zero_counts = {"glob/no-match-*.txt": 0}
+    write_profile(zero_counts)
+    no_matches = subprocess.run(
+        [*command, "--", *shell, payload((), (*denied, *readable))],
+        cwd=workspace, check=True, stderr=subprocess.PIPE, timeout=30,
+    )
+    if warning in no_matches.stderr:
+        raise RuntimeError("zero glob matches produced a warning")
+    check_report(zero_counts, {"read_only": 0, "read_write": 0})
+
+    expected_counts = {
+        "glob/**/profile.p?m": 2,
+        "glob/blocked-*": 1,
+        "glob/**/cache/**": 2,
+        **zero_counts,
+    }
+    write_profile(expected_counts)
+    restrictions = json.dumps({
+        "filesystem": {"deny": [str(workspace / "glob" / "TrEe" / "*" / "job?.key")]},
+    })
+    matched = subprocess.run(
+        [*command, "--restrictions", restrictions, "--", *shell, payload(denied, readable)],
+        cwd=workspace, check=True, stderr=subprocess.PIPE, timeout=30,
+    )
+    if warning not in matched.stderr:
+        raise RuntimeError("a glob match below a read-write grant did not produce a warning")
+    check_report(expected_counts, {"read_only": 1, "read_write": 1})
+
+    junction = workspace / "glob" / "terminal-link"
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/j", junction.name, str(junction.parent / "blocked-dir")],
+        cwd=junction.parent, check=True, capture_output=True, timeout=30,
+    )
+    try:
+        write_profile(["glob/terminal-*"])
+        rejected = subprocess.run(
+            [*command, "--", *shell, "Write-Output 'payload started'"],
+            cwd=workspace, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if (
+            rejected.returncode == 0 or rejected.stdout
+            or "reparse point" not in rejected.stderr or "terminal-*" not in rejected.stderr
+            or str(junction).casefold() not in rejected.stderr.casefold()
+        ):
+            raise RuntimeError(f"expected glob and junction in preparation error: {rejected.stderr}")
+    finally:
+        junction.rmdir()
+    print("PASS: Windows glob deny enforcement, preparation warnings and reparse rejection")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -235,6 +356,8 @@ def main() -> int:
     parser.add_argument("--powershell", type=Path,
                         help="PowerShell executable to use for every backend (default: built-in PowerShell)")
     parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
+    parser.add_argument("--require-deny-glob", action="store_true",
+                        help="require native MXC glob deny coverage for release acceptance")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
         parser.exit(2, "UNVERIFIED: requires a native Windows x64 runtime\n")
@@ -256,6 +379,12 @@ def main() -> int:
     requested = args.profile or "windows-tool-execution"
     profile = Path(requested)
     selector = str(profile.resolve()) if profile.is_file() else requested
+    mxc_profile = selector == "windows-tool-execution"
+    if args.require_deny_glob and not mxc_profile:
+        parser.exit(2, "UNVERIFIED: --require-deny-glob requires the built-in windows-tool-execution profile\n")
+    deny_paths = mxc_profile and supports_deny_paths(runtime)
+    if args.require_deny_glob and not deny_paths:
+        parser.exit(2, "UNVERIFIED: Windows MXC host lacks native deny-path support\n")
     explicit = ["--profile", selector]
     # An explicit run is identical for either backend. Omission additionally
     # tests the platform default; it is not a Legacy fallback request.
@@ -289,9 +418,11 @@ def main() -> int:
                 sys.stderr.buffer.write(failed.stderr)
                 parser.exit(1, f"FAIL: {mode} CLI did not report a process launch failure")
 
-        # This check intentionally exercises the upstream MXC profile only.
-        if selector == "windows-tool-execution":
+        # These checks exercise the MXC profile only.
+        if mxc_profile:
             exec_rules_smoke(runtime, workspace, shell, sdk=args.sdk)
+            if deny_paths:
+                verify_glob_deny(runtime, workspace, cli, shell)
         if args.sdk:
             from hypershell import Executor, HypershellError, Sandbox
 
@@ -383,6 +514,8 @@ def main() -> int:
                 verify_tree_cleanup(runtime, workspace, selector, shell, mode)
             print("PASS: SDK IPv4/IPv6 direct loopback denial, binary stdio and task cleanup")
     print("PASS: workspace write and denial of a host-readable sibling file")
+    if mxc_profile and not deny_paths:
+        print("SKIP: Windows MXC glob deny checks (host lacks native deny-path support)")
     return 0
 
 

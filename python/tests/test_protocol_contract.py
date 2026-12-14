@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -56,3 +57,18 @@ def test_schema_fields_and_required_keys_match_serde(contract):
         assert set(definition["required"]) == set(sample["required"])
     assert schema["$defs"]["jobRun"]["properties"]["max_output_bytes"]["anyOf"][0]["maximum"] == MAX_OUTPUT_BYTES
     assert schema["$defs"]["jobWait"]["properties"]["timeout_ms"]["anyOf"][0]["maximum"] == MAX_WAIT_MS
+
+
+@pytest.mark.parametrize("field", ["read_only", "read_write", "deny"])
+def test_schema_job_filesystem_absolute_paths(field):
+    schema = json.loads((ROOT / "docs/protocol.schema.json").read_text(encoding="utf-8"))
+    fields = schema["$defs"]["jobFilesystemRestrictions"]["properties"]
+    pattern = re.compile(fields[field]["items"]["pattern"])
+    for path in ("/", "/work/data", "/work/*.pem", r"C:\work\data", "d:/work/data"):
+        assert pattern.search(path)
+    for path in ("work/data", "C:work/data", "C:/", "d:\\", "${WORKSPACE}/data"):
+        assert not pattern.search(path)
+    for path in (r"C:\work\**\*.pem", "C:/work/**/*.pem", "d:/work/key?.json"):
+        assert bool(pattern.search(path)) == (field == "deny")
+    if field == "deny":
+        assert not pattern.search("C://work")

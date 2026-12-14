@@ -8,23 +8,30 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const REQUEST_MAX: u64 = 8 * 1024 * 1024;
+const REQUEST_MAX: usize = 8 * 1024 * 1024;
 // The initial word is the workload PID. Zero introduces a bounded diagnostic.
 pub(crate) const LAUNCH_ERROR_PID: u32 = 0;
 pub(crate) const LAUNCH_ERROR_MAX: usize = 4096;
 
-pub(crate) fn start(
-    job: &Job,
-    launch: &LaunchRequest,
-    stdin: &Option<Vec<u8>>,
-) -> io::Result<Child> {
-    let payload = serde_json::to_vec(launch)?;
-    if payload.len() as u64 >= REQUEST_MAX {
+// Validate the exact bytes that will be sent, before acquiring launch resources.
+pub(crate) fn encode_request(request: &LaunchRequest) -> io::Result<Vec<u8>> {
+    let payload = serde_json::to_vec(request)?;
+    check_size(payload.len())?;
+    Ok(payload)
+}
+
+fn check_size(len: usize) -> io::Result<()> {
+    if len >= REQUEST_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "MXC launch request is too large",
+            format!("MXC launch request is too large (must be less than {REQUEST_MAX} bytes)"),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn start(job: &Job, payload: Vec<u8>, stdin: &Option<Vec<u8>>) -> io::Result<Child> {
+    check_size(payload.len())?;
     let mut helper = Command::new(std::env::current_exe()?)
         .arg("--__hypershell-mxc")
         .creation_flags(CREATE_NO_WINDOW)
@@ -58,7 +65,7 @@ pub fn run_helper() -> io::Result<()> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length);
-    if u64::from(length) >= REQUEST_MAX {
+    if length as usize >= REQUEST_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MXC launch request is too large",
@@ -115,5 +122,31 @@ pub fn run_helper() -> io::Result<()> {
     match outcome {
         WaitResult::Exited(code) => std::process::exit(code),
         WaitResult::TimedOut => std::process::exit(124),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_limits_the_encoded_request_including_json_escapes() {
+        let mut request = LaunchRequest {
+            argv: vec!["test".into()],
+            cwd: r"C:\work".into(),
+            environment: Vec::new(),
+            read_only: Vec::new(),
+            read_write: Vec::new(),
+            deny: vec![r"C:\work\test".into()],
+        };
+        let overhead = encode_request(&request).unwrap().len();
+        request.deny[0].push_str(&"x".repeat(REQUEST_MAX - 1 - overhead));
+        assert_eq!(encode_request(&request).unwrap().len(), REQUEST_MAX - 1);
+        request.deny[0].push('x');
+        let error = encode_request(&request).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error
+            .to_string()
+            .contains("MXC launch request is too large"));
     }
 }

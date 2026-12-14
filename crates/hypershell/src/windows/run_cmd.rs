@@ -206,6 +206,13 @@ pub fn run(
             prepared.discard().map_err(io::Error::other)?;
             return Ok(ExitCode::from(130));
         }
+        let details = &prepared.enforcement_report().details;
+        if let Some(warnings) = details["filesystem_deny_glob_warnings"].as_array() {
+            let mut stderr = io::stderr().lock();
+            for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                let _ = writeln!(stderr, "hypershell: warning: {warning}");
+            }
+        }
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
         let mut cancellation_requested = false;
         let result = loop {

@@ -4,6 +4,8 @@
 
 Linux 的 `filesystem::prepare` 直接分派 plain/scratch；没有 PlainBackend/WorkspaceBackend 类型。workspace 策略值仍返回 Unsupported。plain/scratch 管理目录来源与生命周期；Linux 的隔离机制统一为 user/mount namespace，并按 `landlock=auto|required|off` 选择附加限制。macOS 当前仅支持其 Seatbelt scratch/private 组合，不继承下文 Linux namespace 保证。两平台副本与逐文件 commit/discard 的设计、独占前提及部分恢复语义尚未实现。
 
+Windows 的 [MXC 后端](#windows-mxc-文件系统)将每个任务的授权和拒绝规则交给 MXC，由 MXC 在启动容器时按路径执行。[Windows Legacy](windows-legacy.md) 使用独立的隔离机制。
+
 ## 接口与 plain
 
 `filesystem::prepare` 在不受限制的父进程中生成 `PreparedFilesystem`，保存有效只读/可写授权根和工作根。字段私有，只提供 getter；准备成功不是已安装隔离的证明。`LaunchPlan::compile_enforcement` 调用后端，再固定授权对象、构建 namespace 挂载计划、按模式构建可选的 Landlock ruleset；子进程仍须完成安装和 ready/go 握手。namespace 不能建立时拒绝执行，不回退为仅有 Landlock 的路径。
@@ -67,3 +69,51 @@ Linux v1 中，授权树内的目录拒绝通过任务私有 mount namespace 遮
 macOS 在准备阶段固定新建 scratch 的父目录和根目录 FD，并记录 dev/ino/uid。进程组停止后，清理通过固定父 FD 遍历和 unlinkat，使用堆栈处理深层目录；仅对同设备、同 owner 的已核验目录恢复必要的 owner 权限，恢复时不跟随符号链接，重新打开后再次校验身份。普通文件及链接只删除目录项，不修改其内容或权限。根或子目录身份变化、跨设备/owner 边界及系统调用失败继续报告清理错误。
 
 这只修复任务改变自有目录权限后的清理行为，不扩大 macOS 的进程组清理范围；另建 session 的后代、运行时异常死亡和恶意的外部同 UID 进程仍不在完整回收保证内。
+
+## Windows MXC 文件系统
+
+### 授权与拒绝规则
+
+在 `windows.mxc` 后端，Profile 定义基线授权。Job 可以收窄只读和读写授权，并通过 `filesystem.deny` 追加拒绝规则。HyperShell 合并两者的拒绝规则，为本次任务生成一份 MXC 文件系统策略。
+
+直接填写路径时，已存在的拒绝目标须为目录。使用 [glob 拒绝规则](policy.md#windows-glob-拒绝规则)时，可以匹配文件和目录。拒绝目录会覆盖其子树。只要配置了拒绝规则，宿主就必须支持 MXC 原生 deny-path。HyperShell 在展开 glob 之前检查该能力。
+
+### glob 展开与匹配
+
+每次准备任务时，HyperShell 枚举当时匹配的文件和目录，将匹配路径及其解析后的路径加入拒绝列表，去重后交给 MXC。没有匹配项的模式不会导致准备失败。
+
+如果模式命中卷根目录，或 HyperShell 无法读取需要枚举的目录、无法解析匹配项，任务准备失败。若展开过程需要遍历重解析点（如目录联接），或匹配项本身是重解析点，准备也会失败，错误信息会给出模式和相关路径。
+
+### 展开限额
+
+同一任务中，Profile 和 Job 的所有 glob 共享扫描和匹配限额。
+
+| 检查项 | 限额 | 计数范围 |
+|---|---|---|
+| 扫描 | 最多 1,000,000 项 | 固定前缀中检查的各路径组件，以及枚举到的所有目录项，包括未匹配项 |
+| 匹配 | 最多 16,384 项 | 同一路径被不同模式命中时分别计数 |
+| 启动请求 | 严格小于 8 MiB | 发给 MXC 启动助手的完整 JSON 请求，包含参数、环境和文件系统规则等 |
+
+任一检查未通过，整个任务准备失败，HyperShell 不会截断拒绝列表。
+
+### 授权裁剪与准备报告
+
+HyperShell 检查每条显式只读和读写授权的声明路径及其解析后的路径。只要其中一条路径落在 glob 拒绝范围内，HyperShell 就会从提交给 MXC 的规则中移除该授权。例如，`${WORKSPACE}/**` 中的 `**` 可以匹配零层路径，因此会命中工作区根目录。整个工作区的授权都会被移除，任务可能无法启动。
+
+配置 glob 后，可在 `policy explain` 的 `preparation.details` 中查看以下字段。
+
+| 字段 | 含义 |
+|---|---|
+| `filesystem_deny_globs` | 各模式的 `pattern` 和匹配数 `matches`，包括零匹配的模式 |
+| `filesystem_deny_glob_removed_grants` | `read_only` 和 `read_write` 分别记录因 glob 移除的显式授权条数，未移除时为零。统计在添加 Python 运行时授权之前完成 |
+| `filesystem_deny_glob_warnings` | 仅在发现可写祖先目录时出现，每个任务最多记录一条此类告警 |
+
+`windows.mxc` 计算 `policy_hash` 时采用最终提交给 MXC 的文件系统规则，已移除的授权不再影响摘要。升级后，旧版生成的 MXC 策略摘要可能与新版不同。
+
+### 安全边界与已知限制
+
+**准备后新建或移入的文件不会触发重新匹配**，但仍受所在目录已有拒绝规则的约束。任务的 `${SANDBOX_TMP}` 目录在枚举后创建，因此 glob 无法枚举任务随后写入该目录的文件。需要覆盖后续文件时，可直接拒绝其所在目录。
+
+**重命名可写祖先目录可能使原路径上的拒绝规则失效**。如果匹配项的祖先目录仍在读写授权范围内，HyperShell 在准备时发出告警，任务仍可启动。CLI `run` 将告警写入 stderr。
+
+**拒绝规则按路径生效**，硬链接、别名和副本需要分别考虑。HyperShell 只检查显式授权条目和 glob 枚举涉及的路径。若授权目录内的某个联接既未显式授权，又不在枚举范围内，HyperShell 不会检查该联接。据 [MXC #1793](https://github.com/microsoft/mxc/issues/1793) 报告，显式授予联接读写权限可能覆盖其目标上的拒绝规则。仅授权上级目录时，经未列入授权的联接访问目标的行为仍待验证。

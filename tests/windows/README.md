@@ -11,7 +11,7 @@ $runtime = (Resolve-Path 'crates/hypershell-backend-windows/target/x86_64-pc-win
 & $runtime check --probe-only --json
 py -m build --wheel python
 py -m pip install (Get-ChildItem python/dist/*-win_amd64.whl | Select-Object -ExpandProperty FullName)
-py tests/windows/smoke.py --runtime $runtime --sdk
+py tests/windows/smoke.py --runtime $runtime --sdk --require-deny-glob
 ```
 
 Use a clean Python environment for the wheel installation. Both CLI and SDK
@@ -28,8 +28,19 @@ The installed SDK also exercises `Executor.run(code=...)`,
 `Executor.run(path=...)`, and `Executor.call(...)`. The SDK supplies the
 base interpreter of the calling Python environment, and the MXC policy
 grants that interpreter installation read-only access for Python jobs.
-Exit status 2 marks an unavailable prerequisite. Release acceptance also
-requires the remaining native filesystem and network policy scenarios.
+
+Use `--require-deny-glob` for Windows MXC release acceptance. The CLI test
+checks Profile and Job glob denies, unaffected files, per-pattern match counts,
+removal of overlapping read-only and read-write grants, writable ancestor
+warnings and rejection of matching reparse points. The flag requires the
+built-in `windows-tool-execution` profile (also the default) and native
+deny-path support. Missing prerequisites produce `UNVERIFIED` and exit status 2.
+Release acceptance also requires the remaining native filesystem and network
+policy scenarios.
+
+For routine MXC testing, omitting the flag allows the other checks to pass
+on hosts without native deny-path support. The final `SKIP` line identifies
+the unverified glob checks. Legacy runs do not exercise MXC glob denies.
 
 For an apples-to-apples run, use the same candidate build, PowerShell
 executable, and SDK wheel in both invocations. Only the selected profile

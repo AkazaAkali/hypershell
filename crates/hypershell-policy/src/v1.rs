@@ -1040,19 +1040,50 @@ pub fn valid_backend_path(value: &str, backend: &str) -> bool {
     if !windows_process_backend(backend) {
         return valid_path_expression(value);
     }
-    let bytes = value.as_bytes();
-    if value.starts_with("${") {
-        return valid_path_expression(value) && !value.contains(['\\', ':']);
+    if valid_windows_variable_path(value) {
+        return !value.contains(['*', '?']);
     }
-    bytes.len() > 3
+    windows_path_tail(value).is_some_and(|path| valid_windows_path_tail(path, false))
+}
+
+/// Windows deny paths can contain component wildcards. Other path fields keep
+/// the literal path grammar.
+pub fn valid_backend_deny(value: &str, backend: &str) -> bool {
+    if backend != "windows.mxc" || !value.contains(['*', '?']) {
+        return valid_backend_path(value, backend);
+    }
+    let tail = if valid_windows_variable_path(value) {
+        value.split_once("}/").map(|(_, tail)| tail)
+    } else {
+        windows_path_tail(value)
+    };
+    tail.is_some_and(|path| valid_windows_path_tail(path, true))
+}
+
+fn valid_windows_variable_path(value: &str) -> bool {
+    value.starts_with("${") && valid_path_expression(value) && !value.contains(['\\', ':'])
+}
+
+fn windows_path_tail(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    (bytes.len() > 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\')
-        && value[3..].split(['/', '\\']).all(|part| {
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !part.contains([':', '\0', '*', '?', '<', '>', '|', '"', '$'])
-        })
+        && matches!(bytes[2], b'/' | b'\\'))
+    .then(|| &value[3..])
+}
+
+fn valid_windows_path_tail(path: &str, glob: bool) -> bool {
+    path.split(['/', '\\']).all(|part| {
+        !part.is_empty()
+            && !part.ends_with(['.', ' '])
+            && !part.contains([':', '\0', '<', '>', '|', '"', '$'])
+            && if glob {
+                part == "**" || !part.contains("**")
+            } else {
+                !part.contains(['*', '?'])
+            }
+    })
 }
 
 fn read_identity(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Identity {
@@ -1271,7 +1302,22 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
             Vec::new()
         },
         read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && normal_path(value), if linux { "expected a normalized absolute path or approved path variable outside /dev, other than the filesystem root" } else { "expected a normalized absolute path or approved path variable other than the filesystem root" })),
-        deny: sorted_strings(t.strings(v, "deny", normal_path, path_error)),
+        deny: sorted_strings(t.strings(
+            v,
+            "deny",
+            |value| {
+                if backend == "windows.mxc" {
+                    valid_backend_deny(value, backend)
+                } else {
+                    normal_path(value)
+                }
+            },
+            if backend == "windows.mxc" {
+                "expected a normalized Windows absolute path or approved path variable; ** must be a whole component"
+            } else {
+                path_error
+            },
+        )),
         devices_default,
         devices_allow,
     }
@@ -2135,7 +2181,7 @@ rules = []
         assert!(!network.is_offline());
         for modified in [
             profile.replace("dns = \"inherit\"", "dns = \"deny\""),
-            profile.replace("dns = \"inherit\"\n", ""),
+            profile.replace("dns = \"inherit\"", ""),
             profile.replace("dns = \"inherit\"", "dns = \"controlled\""),
             profile.replace("default = \"deny\"", "default = \"allowlist\""),
             profile.replace(
@@ -2159,6 +2205,39 @@ rules = []
                     issue_paths(&modified).contains(&"network.dns".into()),
                     "{backend}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_profile_validates_globs_in_deny() {
+        let profile = include_str!("../../../profiles/windows/tool-execution.toml");
+        let with_deny = |path: &str| profile.replace("deny = []", &format!("deny = ['{path}']"));
+        for path in [r"C:\work\*\secret?.json", "${WORKSPACE}/**/*.pem"] {
+            assert!(PolicyDocumentV1::parse(&with_deny(path)).is_ok());
+        }
+        for path in [
+            "C:/work/prefix**/*.pem",
+            "C:/work/../*.pem",
+            "${WORKSPACE}/bad|name/*.pem",
+            "relative/*.pem",
+        ] {
+            assert!(issue_paths(&with_deny(path)).contains(&"filesystem.deny[0]".into()));
+        }
+        assert!(!valid_backend_deny(
+            "${WORKSPACE}/*.pem",
+            WINDOWS_LEGACY_BACKEND
+        ));
+    }
+
+    #[test]
+    fn windows_grants_reject_wildcards_with_drive_or_variable_prefixes() {
+        let profile = include_str!("../../../profiles/windows/tool-execution.toml");
+        for field in ["read_only", "read_only_if_exists", "read_write"] {
+            for path in ["C:/work/*.pem", "${WORKSPACE}/?.pem", "${WORKSPACE}/**"] {
+                let prefix = format!("{field} = [");
+                let grant = profile.replace(&prefix, &format!("{prefix}'{path}', "));
+                assert!(issue_paths(&grant).contains(&format!("filesystem.{field}[0]")));
             }
         }
     }
