@@ -537,6 +537,45 @@ fn profile_init_workspace_binds_placeholders_for_a_runnable_copy() {
 }
 
 #[test]
+fn profile_init_rejects_literal_placeholder_text_inside_bindings() {
+    let fixture = Fixture::new();
+    // A binding value is literal text, not another template. Binding
+    // ${WORKSPACE} to a path containing ${AGENT_ROOT} must not let the second
+    // replacement rewrite that path. The policy path grammar cannot represent
+    // a literal placeholder, so init must fail closed instead of writing a
+    // silently different (or unusable) profile.
+    let workspace = fixture.root.join("workspace-${AGENT_ROOT}");
+    let agent_root = fixture.root.join("agent-root");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&agent_root).unwrap();
+    let created = fixture.run(&[
+        "profile",
+        "init",
+        "literal",
+        "--from",
+        "hermes",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--agent-root",
+        agent_root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(created.status.code(), Some(126));
+    let stderr = String::from_utf8_lossy(&created.stderr);
+    assert!(
+        stderr.contains("working_directory") || stderr.contains("read_write"),
+        "unexpected rejection: {stderr}"
+    );
+    assert!(
+        !fixture
+            .root
+            .join("config/hypershell/profiles/literal.toml")
+            .exists(),
+        "init wrote a profile for an unrepresentable binding"
+    );
+}
+
+#[test]
 fn profile_init_hermes_shadows_the_builtin_and_runs_under_its_own_name() {
     let fixture = Fixture::new();
     // The conventional root exists in the fixture HOME: init binds it.
