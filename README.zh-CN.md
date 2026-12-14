@@ -17,27 +17,45 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 | macOS 26 arm64 | 原生 Seatbelt Runtime |
 | Windows 11 x64 | MXC 进程容器，launch 时安装策略；Job Object 监管 |
 
-Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)。
-
-Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
-
-可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
-
-Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
+Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。各平台如何映射共享策略——资源模式、命令规则、Windows 的 MXC 映射——见[平台执行细节](#平台执行细节)。
 
 ## 快速开始
 
-一条命令安装最新[发行版](https://gitcode.com/openeuler/hypershell/releases)：按平台选择文件（Linux x86_64/AArch64 的 RPM/DEB、macOS arm64 内嵌 runtime 的 wheel、Windows x64 包），逐个校验 SHA256，安装系统包并创建带 Python SDK 的 `.venv`：
+一条命令安装最新[发行版](https://gitcode.com/openeuler/hypershell/releases)：所有下载逐个校验 SHA256，安装系统包（Linux 为 RPM/DEB），并创建带 Python SDK 的 `.venv`。
+
+Linux x86_64/AArch64 与 macOS arm64：
 
 ```bash
 curl -fsSL https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.sh | bash
 ```
 
-运行第一条沙箱命令（Linux；SDK 示例见 [Python SDK](docs/python-sdk.md)）：
+Windows x64（PowerShell；`-AddPath` 把 `hypershell.exe` 加入用户 PATH、
+对新终端生效，与 Linux 体验一致——纯 `irm ... | iex` 安装相同文件但不改
+PATH）：
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.ps1))) -AddPath
+```
+
+运行第一条沙箱命令。Linux（包内系统 runtime）：
 
 ```bash
-hypershell run /bin/echo hello
+hypershell run /bin/sh -c 'echo hello'
 ```
+
+macOS——SDK wheel 内嵌 runtime；第一条命令即 [Python SDK](#python-sdk)
+的示例（macOS 需派生 no-fork 模板副本，示例中给出）。
+
+Windows——与 Linux 同形态的一行命令（新终端、可写目录内运行）；CLI 默认
+profile 即 Windows tool-execution 模板：
+
+```powershell
+hypershell run -- powershell -NoProfile -NonInteractive -Command "Write-Output hello"
+```
+
+CI 在 Windows runner 上经 SDK 导入验证安装；沙箱执行的权威验收在
+Windows 11 x64（[Windows 验收](tests/windows/README.md)），SDK 示例见
+[Python SDK](docs/python-sdk.md)。
 
 安装器选项（`--version`、`--venv`、`--skip-sdk`、`--apparmor`、`--cli`）与 Windows 安装器（`packaging/install.ps1`）见两个脚本头部说明；手工安装与离线部署见[部署与打包](docs/deployment.md#packaging-and-verification)。
 
@@ -71,6 +89,16 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
 
+## 平台执行细节
+
+Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。Linux Process 是普通用户执行主线，Landlock 可用时作为增强层。macOS 提供 Seatbelt 探测和能力报告，遇到当前 v1 声明要求的私有 namespace 等能力缺口时拒绝启动。详见[策略](docs/policy.md)。
+
+Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
+
+可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
+
+Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。
+
 ## Python SDK
 
 使用 `python tools/build_release.py --artifacts rpm deb wheel` 选择构建交付包。Linux 上先安装匹配版本的 RPM 或 DEB，再运行 SDK 示例。Ubuntu 24.04 默认策略阻止 user namespace 时，由管理员安装可选的 AppArmor 配套包。见[打包、安装与验收](docs/deployment.md#packaging-and-verification)。
@@ -92,6 +120,34 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
     print(result.exit_code, result.stdout)   # result.stdout 为 bytes
 ```
 
+macOS 的 SDK wheel 内嵌 runtime。默认模板允许子进程，运行时按设计无法确认
+后代全部回收（[macOS 支持缺项](docs/macos-support-gaps.md)）；派生一份禁止
+子进程的模板副本，即可获得可确认的首次运行：
+
+```bash
+source .venv/bin/activate
+python - <<'PY'
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+from hypershell import Sandbox
+from hypershell.client import bundled_runtime_path
+
+template = run([str(bundled_runtime_path()), "profile", "show",
+                "macos-tool-execution"], capture_output=True, check=True).stdout
+profile = Path("macos-quickstart.toml")
+profile.write_text(template.decode().replace(
+    "[execution]", "[execution]\nallow_child_processes = false"))
+
+with TemporaryDirectory() as workspace:
+    with Sandbox.from_file(profile, workspace=Path(workspace)) as sandbox:
+        result = sandbox.run(["/bin/sh", "-c", "echo hello"],
+                             timeout=5, max_output_bytes=65536)
+        print("exit:", result.exit_code, "stdout:", result.stdout)
+PY
+```
+
 完整 API 和分阶段支持见 [Python SDK](docs/python-sdk.md)。
 
 ## 从源码构建
@@ -107,7 +163,7 @@ RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+./target/aarch64-unknown-linux-musl/release/hypershell run /bin/sh -c 'echo hello'
 ```
 
 x86_64、macOS、离线构建、系统依赖、权限检查与可选的 Lima/QEMU 见[部署准备](docs/deployment.md)。若 `check` 提示 cgroup 委托不可用，见 [cgroup 委托](docs/cgroup-delegate.md)。Windows 后端的构建与验收见 [Windows 验收](tests/windows/README.md)。

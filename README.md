@@ -17,27 +17,44 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 | macOS 26 arm64 | Native Seatbelt runtime |
 | Windows 11 x64 | MXC process containers with launch-time policy; Job Object supervision |
 
-Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md).
-
-Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
-
-Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
-
-The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
+Policy v1 and the controller are shared; each build links its native backend. How every platform maps the shared policy — resource modes, command rules, the Windows MXC mapping — is covered in [platform enforcement](#platform-enforcement).
 
 ## Quick start
 
-Install the latest [release](https://gitcode.com/openeuler/hypershell/releases) with one command: it picks the right files for the platform (RPM/DEB for Linux x86_64/AArch64, the bundled wheel for macOS arm64, x64 packages for Windows), verifies every SHA256 checksum, installs the native package, and creates a `.venv` with the Python SDK:
+Install the latest [release](https://gitcode.com/openeuler/hypershell/releases) with one command: every download is verified against its SHA256 checksum, the native package (RPM/DEB on Linux) is installed, and a `.venv` with the Python SDK is created.
+
+Linux x86_64/AArch64 and macOS arm64:
 
 ```bash
 curl -fsSL https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.sh | bash
 ```
 
-Run the first sandboxed command (Linux; the SDK example is in [Python SDK](docs/python-sdk.md)):
+Windows x64 (PowerShell; `-AddPath` puts `hypershell.exe` on the user PATH for
+new terminals, matching the Linux experience — plain `irm ... | iex` installs
+the same files without touching PATH):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.ps1))) -AddPath
+```
+
+Run the first sandboxed command. Linux (system runtime from the package):
 
 ```bash
-hypershell run /bin/echo hello
+hypershell run /bin/sh -c 'echo hello'
 ```
+
+macOS — the SDK wheel bundles the runtime; run the SDK example in
+[Python SDK](#python-sdk) (macOS needs a no-fork profile copy, shown there).
+
+Windows — same one-liner shape as Linux (new terminal, from a writable
+directory); the CLI's default profile is the Windows tool-execution template:
+
+```powershell
+hypershell run -- powershell -NoProfile -NonInteractive -Command "Write-Output hello"
+```
+
+CI verifies the Windows install through the SDK import on the runner;
+sandboxed execution is accepted on Windows 11 x64 ([Windows acceptance](tests/windows/README.md)) and the SDK example is covered in [Python SDK](docs/python-sdk.md).
 
 Installer options (`--version`, `--venv`, `--skip-sdk`, `--apparmor`, `--cli`) and the Windows installer (`packaging/install.ps1`) are documented in the script headers; manual and offline installation is covered in [deployment](docs/deployment.md#packaging-and-verification).
 
@@ -71,6 +88,16 @@ The personalized copy shadows the bundled template under its own name; `profile 
 
 Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
 
+## Platform enforcement
+
+Policy v1 and the controller are shared. Each build links its native backend. Linux Process is the ordinary-user execution path and uses Landlock when available. The macOS backend probes Seatbelt and rejects v1 requirements it cannot enforce, such as private namespaces. See [policy](docs/policy.md).
+
+Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
+
+Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
+
+The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
+
 ## Python SDK
 
 Build the requested release packages with `python tools/build_release.py --artifacts rpm deb wheel`. On Linux, install the matching RPM or DEB before running the SDK example. On Ubuntu 24.04, use the opt-in AppArmor package if the default policy blocks user namespaces. See [package installation and verification](docs/deployment.md#packaging-and-verification).
@@ -92,6 +119,35 @@ with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
     print(result.exit_code, result.stdout)   # result.stdout is bytes
 ```
 
+On macOS the SDK wheel bundles the runtime. The default template allows child
+processes, so the runtime cannot confirm full descendant cleanup by design
+([macOS support gaps](docs/macos-support-gaps.md)); deriving a no-fork copy of
+the registered template makes the first run verifiable:
+
+```bash
+source .venv/bin/activate
+python - <<'PY'
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+from hypershell import Sandbox
+from hypershell.client import bundled_runtime_path
+
+template = run([str(bundled_runtime_path()), "profile", "show",
+                "macos-tool-execution"], capture_output=True, check=True).stdout
+profile = Path("macos-quickstart.toml")
+profile.write_text(template.decode().replace(
+    "[execution]", "[execution]\nallow_child_processes = false"))
+
+with TemporaryDirectory() as workspace:
+    with Sandbox.from_file(profile, workspace=Path(workspace)) as sandbox:
+        result = sandbox.run(["/bin/sh", "-c", "echo hello"],
+                             timeout=5, max_output_bytes=65536)
+        print("exit:", result.exit_code, "stdout:", result.stdout)
+PY
+```
+
 See [Python SDK](docs/python-sdk.md) for the API and phase support.
 
 ## Build from source
@@ -107,7 +163,7 @@ RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 export PATH="$(rustc --print sysroot)/lib/rustlib/$RUST_HOST/bin:$PATH"
 cargo build --locked --release --target aarch64-unknown-linux-musl
 ./target/aarch64-unknown-linux-musl/release/hypershell policy check python-code --json
-./target/aarch64-unknown-linux-musl/release/hypershell run /bin/echo hello
+./target/aarch64-unknown-linux-musl/release/hypershell run /bin/sh -c 'echo hello'
 ```
 
 For x86_64, macOS, offline builds, system dependencies, permission checks and optional Lima/QEMU, see [deployment preparation](docs/deployment.md). If `check` reports that cgroup delegation is unavailable, see [cgroup delegation](docs/cgroup-delegate.md). To build and validate the Windows backend, follow [Windows acceptance](tests/windows/README.md).

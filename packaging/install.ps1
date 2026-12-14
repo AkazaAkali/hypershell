@@ -22,14 +22,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = 'openeuler/hypershell'
-$downloadBase = "https://gitcode.com/$repo/releases/download"
+# HYPERSHELL_DOWNLOAD_BASE overrides the package download root (CI serves
+# freshly built artifacts in the release layout from a local HTTP server).
+$downloadBase = if ($env:HYPERSHELL_DOWNLOAD_BASE) { $env:HYPERSHELL_DOWNLOAD_BASE } else { "https://gitcode.com/$repo/releases/download" }
 $apiUrl = "https://api.gitcode.com/api/v5/repos/$repo/releases"
 
 function Fail([string]$Message) { throw "install.ps1: $Message" }
 function Note([string]$Message) { Write-Host "install.ps1: $Message" }
 
 if (-not $Version) {
-    $releases = Invoke-RestMethod -Uri $apiUrl
+    $releases = Invoke-RestMethod -Uri $apiUrl -UseBasicParsing
     if (-not $releases -or $releases.Count -lt 1) { Fail "no release found at $apiUrl" }
     # Prefer the newest stable release; fall back to the newest pre-release.
     $stable = $releases | Where-Object { -not $_.prerelease } | Select-Object -First 1
@@ -42,9 +44,16 @@ if (-not $Version) {
 $versionNumber = $Version.TrimStart('v')
 Note "installing release $Version"
 
-$machine = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
-if ($machine -ne [System.Runtime.InteropServices.Architecture]::X64) {
-    Fail "unsupported architecture $machine; this installer targets x64"
+# Gate on the OS architecture, not the process bitness: a 32-bit PowerShell
+# console on x64 Windows can still install the x64 artifacts, but ARM64
+# Windows cannot (the packages are x64-only). OSArchitecture is the real OS
+# identity regardless of process bitness or emulation.
+$osArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+if ($osArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
+    Fail "this installer targets x64 Windows (OS architecture: $osArchitecture)"
+}
+if (-not [System.Environment]::Is64BitProcess) {
+    Note "running in 32-bit PowerShell; the artifacts are x64"
 }
 
 $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("hypershell-install-" + [guid]::NewGuid().ToString('N')))
@@ -52,13 +61,17 @@ try {
     function Save-File([string]$Name) {
         $destination = Join-Path $work $Name
         Note "downloading $Name"
-        Invoke-WebRequest -Uri "$downloadBase/$Version/$Name" -OutFile $destination
+        Invoke-WebRequest -Uri "$downloadBase/$Version/$Name" -OutFile $destination -UseBasicParsing
         return $destination
     }
 
     function Assert-Checksum([string]$File, [string]$SumsFile) {
         $name = [System.IO.Path]::GetFileName($File)
-        $expected = (Get-Content $SumsFile | Where-Object { $_ -match "(^|/)$([regex]::Escape($name))`$" } |
+        # The sums lines are "<hash>  <name>": GNU-style entries carry a
+        # "./" prefix, the Windows ones a bare name after whitespace.
+        $expected = (Get-Content $SumsFile | Where-Object {
+            $_.TrimEnd() -match "(^|[ /])$([regex]::Escape($name))`$"
+        } |
             Select-Object -First 1) -replace '^\s*([0-9a-f]+).*$', '$1'
         if (-not $expected) { Fail "no checksum recorded for $name" }
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLower()
@@ -103,10 +116,18 @@ try {
         $python = Get-Command python -ErrorAction SilentlyContinue
         if (-not $python) { $python = Get-Command py -ErrorAction SilentlyContinue }
         if (-not $python) { Fail "Python 3.11+ is required for the SDK; install it from python.org" }
-        $version = & $python.Source -c "import sys; print('%d.%d.%d' % sys.version_info[:3])"
-        if ($version -lt '3.11.0') { Fail "the SDK needs Python 3.11 or newer (found $version)" }
 
+        # Verify the interpreter that will actually run pip: an existing
+        # venv wins over the PATH python, and its version and bitness may
+        # differ from it.
         $venvPython = Join-Path $VenvDir 'Scripts\python.exe'
+        $interpreter = if (Test-Path $venvPython) { $venvPython } else { $python.Source }
+        $version = & $interpreter -c "import sys; print('%d.%d.%d' % sys.version_info[:3])"
+        if ([version]$version -lt [version]'3.11.0') { Fail "the SDK needs Python 3.11 or newer (found $version at $interpreter)" }
+        $bits = & $interpreter -c "import struct; print(struct.calcsize('P') * 8)"
+        if ("$bits" -ne '64') {
+            Fail "a 64-bit Python is required for the win_amd64 SDK wheel (found $bits-bit at $interpreter)"
+        }
         if (-not (Test-Path $venvPython)) {
             Note "creating virtualenv $VenvDir"
             & $python.Source -m venv $VenvDir
@@ -115,7 +136,9 @@ try {
         Note "installing the SDK wheel into $VenvDir"
         & $venvPython -m pip install --quiet --upgrade $wheel
         if ($LASTEXITCODE -ne 0) { Fail "pip install failed" }
-        & $venvPython -c 'import hypershell; print("SDK", hypershell.__version__, "ready")'
+        # Inner double quotes are stripped when PS 5.1 passes a single-quoted
+        # argument to a native command; keep the -c code quote-free.
+        & $venvPython -c 'import hypershell; print(hypershell.__version__)'
         if ($LASTEXITCODE -ne 0) { Fail "SDK import verification failed" }
     }
 

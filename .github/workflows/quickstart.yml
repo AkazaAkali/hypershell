@@ -1,0 +1,72 @@
+# Smoke test of the PUBLISHED GitCode release using the exact README quick
+# start path: the installer scripts are fetched from raw.gitcode.com master
+# (as the README documents), packages come from the live release, then the
+# first sandboxed command runs (tests/install/quickstart.py).
+#
+# This complements build.yml's quickstart jobs, which test the packages of
+# the current commit before they are published. Run on demand or nightly;
+# a failure here means the published release or the installer regressed.
+
+name: quickstart
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 19 * * *" # 03:30 CST nightly
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: README quick start (published release, ${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux x86_64
+            os: ubuntu-latest
+            apparmor: "true"
+          - label: linux aarch64
+            os: ubuntu-24.04-arm
+            apparmor: "true"
+          - label: macos arm64
+            os: macos-26
+            apparmor: "false"
+          - label: windows x64
+            os: windows-2025
+            apparmor: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install from the published release
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.sh -o install.sh
+          if [ "${{ matrix.apparmor }}" = "true" ]; then
+            # Ubuntu 24.04 blocks unprivileged user namespaces; the AppArmor
+            # companion (documented in the README) enables them. aa-enabled
+            # must exist for its postinst.
+            sudo apt-get update -qq
+            sudo apt-get install -y apparmor
+            sh install.sh --venv ./.venv --apparmor
+          else
+            sh install.sh --venv ./.venv
+          fi
+
+      - name: Install from the published release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-RestMethod https://raw.gitcode.com/openeuler/hypershell/raw/master/packaging/install.ps1 -OutFile install.ps1
+          powershell -ExecutionPolicy Bypass -File install.ps1 -VenvDir .\.venv
+
+      - name: README quick start
+        if: runner.os != 'Windows'
+        run: python3 tests/install/quickstart.py --venv ./.venv
+
+      - name: README quick start
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\.venv\Scripts\python.exe tests\install\quickstart.py --venv .\.venv
