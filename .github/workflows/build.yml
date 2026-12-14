@@ -129,6 +129,14 @@ jobs:
           "$RUNNER_TEMP/hs-venv/bin/python" -m pip install dist/*-macosx_*_arm64.whl
           "$RUNNER_TEMP/hs-venv/bin/python" -c "import hypershell; print(hypershell.__version__)"
 
+      # The README quick start for macOS: the SDK Sandbox example drives a
+      # real Seatbelt-sandboxed task through the bundled runtime.
+      - name: README quick start (SDK example)
+        run: |
+          "$RUNNER_TEMP/hs-venv/bin/python" tests/install/quickstart.py \
+            --venv "$RUNNER_TEMP/hs-venv" \
+            --cli target/aarch64-apple-darwin/release/hypershell
+
       - name: Checksums
         run: |
           cd dist
@@ -217,11 +225,126 @@ jobs:
             "$hash  $($_.Name)"
           } | Set-Content dist\SHA256SUMS.windows
 
+      - name: Install through 32-bit PowerShell (regression)
+        # Regression for the installer's architecture gate: a 32-bit
+        # PowerShell console on x64 Windows must install cleanly. SysWOW64
+        # hosts the 32-bit Windows PowerShell on every x64 system.
+        shell: pwsh
+        run: |
+          $version = "v$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          New-Item -ItemType Directory -Force "srv/$version" | Out-Null
+          Copy-Item dist/* "srv/$version/"
+          $server = Start-Job { python -m http.server 8099 --directory srv }
+          try {
+            $ready = $false
+            foreach ($i in 1..20) {
+              try {
+                Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8099/$version/SHA256SUMS.windows" | Out-Null
+                $ready = $true
+                break
+              } catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (-not $ready) { throw "local release server not ready" }
+            $env:HYPERSHELL_DOWNLOAD_BASE = "http://127.0.0.1:8099"
+            $ps32 = "$env:windir\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+            & $ps32 -ExecutionPolicy Bypass -File packaging/install.ps1 -Version $version -VenvDir "$env:RUNNER_TEMP\hs32-venv"
+            if ($LASTEXITCODE -ne 0) { throw "install through 32-bit PowerShell failed" }
+          } finally {
+            Remove-Job $server -Force -ErrorAction SilentlyContinue
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-packages
           path: dist/
           if-no-files-found: error
+
+  # README quick start against this run's packages: a local HTTP server
+  # serves the artifacts in the release layout, the real install.sh runs
+  # against it (checksums, apt/dnf, venv SDK), then the first sandboxed
+  # command from the README runs (tests/install/quickstart.py). Hosts
+  # without delegated cgroups use a derived external-resource profile.
+  quickstart:
+    name: README quick start (${{ matrix.runner }})
+    needs: [linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Serve this run's packages in the release layout
+        run: |
+          version="v$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          mkdir -p "srv/$version"
+          # Two cp calls: one command with both architecture directories
+          # trips cp's just-created overwrite guard on the arch=all
+          # AppArmor package name.
+          cp dist/linux-x86_64/* dist/sdk/* dist/SHA256SUMS.linux "srv/$version/"
+          cp dist/linux-aarch64/* "srv/$version/"
+          python3 -m http.server 8099 --directory srv >/dev/null 2>&1 &
+          sleep 1
+          curl -fsS "http://127.0.0.1:8099/$version/SHA256SUMS.linux" >/dev/null
+          echo "local release server ready for $version"
+
+      - name: Install with the release installer
+        env:
+          HYPERSHELL_DOWNLOAD_BASE: http://127.0.0.1:8099
+        run: |
+          # aa-enabled is needed by the AppArmor companion postinst.
+          sudo apt-get update -qq
+          sudo apt-get install -y apparmor
+          version="v$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          sh packaging/install.sh --version "$version" --venv ./.venv --apparmor
+
+      - name: README quick start
+        run: python3 tests/install/quickstart.py --venv ./.venv
+
+  # The RPM install path on the actual target distribution: openEuler 24.03
+  # ships python3 3.11 as the default interpreter, which satisfies the RPM's
+  # python3 >= 3.11 dependency (Rocky 9's default 3.9 cannot). Containers
+  # cannot create user namespaces under the default seccomp policy, so
+  # sandboxed execution is asserted on the native DEB runners above.
+  quickstart-rpm:
+    name: README quick start (RPM install)
+    needs: [linux]
+    runs-on: ubuntu-latest
+    container: openeuler/openeuler:24.03-lts-sp4
+    steps:
+      - name: Prepare the container
+        run: |
+          dnf install -y git python3-pip
+          python3 --version
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Serve this run's packages and install with the release installer
+        env:
+          HYPERSHELL_DOWNLOAD_BASE: http://127.0.0.1:8099
+        run: |
+          version="v$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+          mkdir -p "srv/$version"
+          cp dist/linux-x86_64/*.rpm dist/linux-aarch64/*.rpm dist/sdk/* dist/SHA256SUMS.linux "srv/$version/"
+          python3 -m http.server 8099 --directory srv >/dev/null 2>&1 &
+          sleep 1
+          sh packaging/install.sh --version "$version" --venv ./.venv
+
+      - name: Verify the installation
+        run: |
+          hypershell --version
+          hypershell policy check python-code --json >/dev/null && echo policy-ok
 
   release:
     name: Draft GitHub release

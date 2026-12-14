@@ -19,7 +19,9 @@ set -eu
 
 REPO="openeuler/hypershell"
 API_URL="https://api.gitcode.com/api/v5/repos/${REPO}/releases"
-DOWNLOAD_BASE="https://gitcode.com/${REPO}/releases/download"
+# HYPERSHELL_DOWNLOAD_BASE overrides the package download root (CI serves
+# freshly built artifacts in the release layout from a local HTTP server).
+DOWNLOAD_BASE="${HYPERSHELL_DOWNLOAD_BASE:-https://gitcode.com/${REPO}/releases/download}"
 RAW_BASE="https://raw.gitcode.com/${REPO}/raw/master"
 
 VERSION=""
@@ -248,5 +250,5 @@ echo "install.sh: done."
 if [ "$SKIP_SDK" -eq 0 ]; then
     echo "  Python SDK:      source $VENV/bin/activate"
 fi
-echo "  CLI quick start: hypershell run --profile python-code -- /bin/echo ok"
+echo "  CLI quick start: hypershell run --profile python-code -- /bin/sh -c 'echo ok'"
 echo "  Documentation:   https://gitcode.com/openeuler/hypershell (docs/)"
