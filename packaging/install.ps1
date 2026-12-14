@@ -67,12 +67,16 @@ try {
 
     function Assert-Checksum([string]$File, [string]$SumsFile) {
         $name = [System.IO.Path]::GetFileName($File)
-        # The sums lines are "<hash>  <name>": GNU-style entries carry a
-        # "./" prefix, the Windows ones a bare name after whitespace.
-        $expected = (Get-Content $SumsFile | Where-Object {
-            $_.TrimEnd() -match "(^|[ /])$([regex]::Escape($name))`$"
-        } |
-            Select-Object -First 1) -replace '^\s*([0-9a-f]+).*$', '$1'
+        $expected = $null
+        foreach ($line in Get-Content -LiteralPath $SumsFile) {
+            # Split only once so spaces within a filename remain significant.
+            $hash, $path = $line.Trim() -split '\s+', 2
+            if ($hash -notmatch '^[0-9a-f]{64}$' -or -not $path) { continue }
+            if ([System.IO.Path]::GetFileName($path) -eq $name) {
+                $expected = $hash
+                break
+            }
+        }
         if (-not $expected) { Fail "no checksum recorded for $name" }
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLower()
         if ($actual -ne $expected) { Fail "checksum mismatch for ${name}: expected $expected, got $actual" }

@@ -225,6 +225,10 @@ jobs:
             "$hash  $($_.Name)"
           } | Set-Content dist\SHA256SUMS.windows
 
+      - name: Test Windows installer checksums
+        shell: pwsh
+        run: ./tests/windows/install_checksum.ps1
+
       - name: Install through 32-bit PowerShell (regression)
         # Regression for the installer's architecture gate: a 32-bit
         # PowerShell console on x64 Windows must install cleanly. SysWOW64
