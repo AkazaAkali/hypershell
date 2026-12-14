@@ -56,7 +56,8 @@ def _trusted_mode(
     # would allow pathname substitution and are rejected.
     sticky_root = not require_root and directory and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
     if info.st_mode & 0o022 and not sticky_root:
-        raise RuntimeValidationError(
+        error = RuntimePermissionError if require_root else RuntimeValidationError
+        raise error(
             f"{label} must not be group/other-writable (mode & 0022 must be zero); "
             "fix the directory with `chmod g-w` (see docs/deployment.md on umask 0022)")
 
