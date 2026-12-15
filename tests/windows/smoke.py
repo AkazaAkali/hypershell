@@ -16,12 +16,19 @@ import time
 PAYLOAD = r"""
 $ErrorActionPreference = 'Stop'
 Set-Content -LiteralPath './result.txt' -Value 'workspace-write' -Encoding ASCII
+Set-Content -LiteralPath './disposable.txt' -Value 'workspace fixture' -Encoding ASCII
+Remove-Item -LiteralPath './disposable.txt'
 try {
     Get-Content -LiteralPath '../private.txt' | Out-Null
     exit 19
 } catch [System.UnauthorizedAccessException] {
-    Write-Output 'windows-smoke-passed'
 }
+try {
+    Remove-Item -LiteralPath '../private.txt'
+    exit 20
+} catch [System.UnauthorizedAccessException] {
+}
+Write-Output 'windows-smoke-passed'
 """
 
 
@@ -151,10 +158,14 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
 
 def workspace_smoke_passed(workspace, exit_code, stdout):
     result = workspace / "result.txt"
+    host_fixture = workspace.parent / "private.txt"
     return (exit_code == 0
             and b"windows-smoke-passed" in stdout.splitlines()
             and result.is_file()
-            and result.read_text(encoding="ascii").strip() == "workspace-write")
+            and result.read_text(encoding="ascii").strip() == "workspace-write"
+            and not (workspace / "disposable.txt").exists()
+            and host_fixture.is_file()
+            and host_fixture.read_text(encoding="ascii") == "host fixture")
 
 
 def exec_rules_smoke(runtime, workspace, shell, *, sdk):
