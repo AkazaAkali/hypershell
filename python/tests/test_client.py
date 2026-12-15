@@ -16,7 +16,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hypershell._runtime import RuntimeMissingError, RuntimeValidationError, verified_runtime
+from hypershell._runtime import (
+    RuntimeMissingError,
+    RuntimePermissionError,
+    RuntimeValidationError,
+    verified_runtime,
+)
 from hypershell.client import (
     Client, EXPECTED_RUNTIME_VERSION, MAX_FRAME_BYTES, MAX_REQUEST_ID, STDERR_TAIL_BYTES, runtime_path,
 )
@@ -150,6 +155,7 @@ class ClientTests(unittest.TestCase):
     def test_system_runtime_permission_and_invalid_errors_do_not_suggest_installing(self) -> None:
         for failure, code in (
             (PermissionError("permission denied"), "runtime_permission"),
+            (RuntimePermissionError("writable runtime ancestor"), "runtime_permission"),
             (RuntimeValidationError("wrong ELF architecture"), "runtime_invalid"),
             (FileNotFoundError("descriptor unavailable"), "runtime_invalid"),
         ):
