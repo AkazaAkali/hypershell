@@ -6,7 +6,7 @@ import sys
 import pytest
 
 
-BOOTSTRAP = (Path(__file__).resolve().parents[2]
+BOOTSTRAP = (Path(__file__).resolve().parents[3]
              / "crates/hypershell-backend-windows/src/python_bootstrap.py")
 
 

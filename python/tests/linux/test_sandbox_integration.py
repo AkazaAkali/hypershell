@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import threading
 import time
 
@@ -22,7 +21,7 @@ from hypershell.client import Client
 from hypershell.errors import HypershellError
 
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 SYSTEM_PYTHON = "/usr/bin/python3"
 OFFLINE_NETWORK = """
 [network]
@@ -45,8 +44,6 @@ rules = []
 
 @pytest.fixture
 def sdk_environment(tmp_path, monkeypatch):
-    if sys.platform != "linux":
-        pytest.skip("these SDK execution cases require the Linux backend")
     configured = os.environ.get("HYPERSHELL_TEST_RUNTIME")
     runtime = Path(configured).resolve() if configured else client_module.runtime_path()
     if not runtime.is_file():

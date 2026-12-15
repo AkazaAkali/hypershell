@@ -13,15 +13,8 @@ import warnings
 
 import pytest
 
-if sys.platform != "linux":
-    pytest.skip("strace collector requires Linux", allow_module_level=True)
 
-
-if sys.platform != "linux":
-    pytest.skip("learn collector requires Linux prctl/strace", allow_module_level=True)
-
-
-COLLECTOR = Path(__file__).resolve().parents[1] / "_learn" / "learn.py"
+COLLECTOR = Path(__file__).resolve().parents[2] / "_learn" / "learn.py"
 SOURCE = COLLECTOR.read_text(encoding="utf-8")
 BASELINE = (COLLECTOR.parents[2] / "profiles" / "python-code.toml").read_text(encoding="utf-8")
 SPEC = importlib.util.spec_from_file_location("hypershell_private_learn", COLLECTOR)
@@ -403,7 +396,7 @@ def test_fixed_preexec_failure_exits_without_running_tracer(monkeypatch, prctl_r
 
 @pytest.fixture
 def real_strace():
-    if sys.platform != "linux" or not Path("/usr/bin/strace").is_file():
+    if not Path("/usr/bin/strace").is_file():
         if os.environ.get("HYPERSHELL_REQUIRE_LEARN_TESTS") == "1":
             pytest.fail("required real strace collector tests unavailable")
         pytest.skip("real Linux strace collector unavailable")

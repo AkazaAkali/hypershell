@@ -54,7 +54,7 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm
+          sudo apt-get install -y rpm strace
 
       - name: Install Python build tool
         run: python -m pip install build
@@ -67,6 +67,13 @@ jobs:
 
       - name: Build SDK wheel
         run: python tools/build_release.py --artifacts wheel --output dist/sdk
+
+      - name: Test Python SDK on Linux
+        run: |
+          python -m pip install 'pytest>=8' 'setuptools>=77' wheel
+          export PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH"
+          export HYPERSHELL_TEST_RUNTIME="$PWD/target/x86_64-unknown-linux-musl/release/hypershell"
+          python -m pytest -q python/tests
 
       - name: Checksums
         run: |
@@ -122,6 +129,11 @@ jobs:
 
       - name: Build CLI archive and wheel
         run: python tools/build_release.py --artifacts tar wheel --output dist
+
+      - name: Test Python SDK on macOS
+        run: |
+          python -m pip install 'pytest>=8'
+          python -m pytest -q python/tests
 
       - name: Install and import the bundled-runtime wheel
         run: |
@@ -201,6 +213,14 @@ jobs:
       - name: Verify wheel
         shell: pwsh
         run: python python/tools/verify_wheel.py (Get-ChildItem dist -Filter *-win_amd64.whl | Select-Object -First 1 -ExpandProperty FullName)
+
+      - name: Test Python SDK on Windows
+        shell: pwsh
+        run: |
+          python -m pip install 'pytest>=8'
+          # Protocol tests use the root workspace's core crate in offline mode.
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          python -m pytest -q python/tests
 
       - name: Install and import the wheel
         shell: pwsh

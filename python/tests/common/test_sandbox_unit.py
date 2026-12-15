@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import math
+import sys
 from pathlib import Path
 
 import pytest
@@ -151,7 +152,10 @@ def test_context_owns_one_service_and_preserves_argv():
         result = sandbox.run(argv, timeout=0.0011, max_output_bytes=128)
         client = FakeClient.instances[0]
         registration = next(fields for kind, fields in client.calls if kind == "policy.register")
-        assert registration == {"profile": "python-code"}
+        expected_profile = {
+            "linux": "python-code", "darwin": "macos-tool-execution", "win32": "windows-tool-execution",
+        }[sys.platform]
+        assert registration == {"profile": expected_profile}
         run = next(fields for kind, fields in client.calls if kind == "job.run")
         assert run["argv"] == argv
         assert run["timeout_ms"] == 2
@@ -183,7 +187,7 @@ def test_bindings_and_job_input_are_sent_separately(tmp_path):
 
 def test_explicit_profile_file_is_sent_as_complete_source(tmp_path):
     profile = tmp_path / "custom.toml"
-    source = (Path(__file__).resolve().parents[2] / "profiles/python-code.toml").read_bytes()
+    source = (Path(__file__).resolve().parents[3] / "profiles/python-code.toml").read_bytes()
     profile.write_bytes(source)
     with Sandbox.from_file(profile, workspace=tmp_path) as sandbox:
         sandbox.run(["/bin/true"])
@@ -411,12 +415,12 @@ def test_missing_cleanup_evidence_is_rejected():
         result_from_wire("1", result)
 
 
-def test_run_forwards_cwd_and_env():
+def test_run_forwards_cwd_and_env(tmp_path):
     with Sandbox() as sandbox:
-        sandbox.run(["/bin/true"], cwd="/tmp", env={"FOO": "bar"})
+        sandbox.run(["/bin/true"], cwd=str(tmp_path), env={"FOO": "bar"})
         run = next(fields for kind, fields in FakeClient.instances[0].calls
                    if kind == "job.run")
-    assert run["cwd"] == "/tmp"
+    assert run["cwd"] == str(tmp_path)
     assert run["env"] == {"FOO": "bar"}
 
 
@@ -451,7 +455,7 @@ def test_ok_reflects_cleanup_completed_for_process_group():
     *({"env": {"X": value}} for value in ("bad\0value", "\ud800")),
 ])
 @pytest.mark.parametrize("started", [False, True])
-def test_invalid_cwd_env_are_local_and_sandbox_remains_usable(fields, started):
+def test_invalid_cwd_env_are_local_and_sandbox_remains_usable(fields, started, tmp_path):
     sandbox = Sandbox()
     try:
         if started:
@@ -463,7 +467,7 @@ def test_invalid_cwd_env_are_local_and_sandbox_remains_usable(fields, started):
             assert not client.calls and not client.closed
         else:
             assert not FakeClient.instances
-        assert sandbox.run(["/bin/true"], cwd="/tmp", env={"X": "valid"}).returncode == 0
+        assert sandbox.run(["/bin/true"], cwd=str(tmp_path), env={"X": "valid"}).returncode == 0
         assert len(FakeClient.instances) == 1
     finally:
         sandbox.close()

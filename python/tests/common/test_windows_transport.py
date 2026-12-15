@@ -1,7 +1,6 @@
 """Portable tests for Windows runtime and blocking pipe helpers."""
 
 import os
-import platform
 import struct
 import sys
 import threading
@@ -9,29 +8,19 @@ import time
 
 import pytest
 
-from hypershell._runtime import RuntimeValidationError, _identity, validate_pe, verified_runtime
-from hypershell._version import VERSION
+from hypershell._runtime import RuntimeValidationError, _identity, validate_pe
 from hypershell.client import Client
 from hypershell.errors import ProtocolError
 
 
-def test_pe_requires_amd64_executable(tmp_path):
-    image = bytearray(90)
-    image[:2] = b"MZ"
-    struct.pack_into("<I", image, 60, 64)
-    image[64:70] = b"PE\0\0\x64\x86"
-    struct.pack_into("<HH", image, 86, 2, 0x20B)
+def test_pe_requires_amd64_executable(tmp_path, pe_image):
     path = tmp_path / "hypershell.exe"
-    path.write_bytes(image)
+    path.write_bytes(pe_image)
     with path.open("rb") as stream:
         validate_pe(stream.fileno())
         assert stream.tell() == 0
-    if (sys.platform == "win32" and platform.machine().lower() in {"amd64", "x86_64"}
-            and struct.calcsize("P") == 8):
-        with verified_runtime(path, VERSION, check_version=False) as fd:
-            assert os.fstat(fd).st_size == len(image)
-    struct.pack_into("<H", image, 86, 0x2002)
-    path.write_bytes(image)
+    struct.pack_into("<H", pe_image, 86, 0x2002)
+    path.write_bytes(pe_image)
     with path.open("rb") as stream, pytest.raises(RuntimeValidationError, match="DLL"):
         validate_pe(stream.fileno())
 

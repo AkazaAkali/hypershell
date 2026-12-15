@@ -12,7 +12,7 @@ from hypershell.client import PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_WAIT_MS, RE
 from hypershell.result import STATES, REASONS, MAX_OUTPUT_BYTES
 from test_sandbox_unit import result_from_wire, wire_result
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture(scope="module")
