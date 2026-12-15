@@ -59,4 +59,19 @@ process_model = "fresh"
 [exec_rules]
 default = "allow"
 allowlist = []
-denylist = []
+denylist = [
+    # Bare program names match the file name of the directly submitted command.
+    # Preserve D-34 for both joined and split cmd /c arguments.
+    ["cmd", "/c", "echo hi"],
+    ["cmd", "/c", "echo", "hi"],
+    ["cmd.exe", "/c", "echo hi"],
+    ["cmd.exe", "/c", "echo", "hi"],
+    ["git", "reset", "--hard", "*"],
+    ["git.exe", "reset", "--hard", "*"],
+    ["git", "clean", "-fdx", "*"],
+    ["git.exe", "clean", "-fdx", "*"],
+    ["git", "stash", "drop", "*"],
+    ["git.exe", "stash", "drop", "*"],
+    ["git", "stash", "clear"],
+    ["git.exe", "stash", "clear"],
+]

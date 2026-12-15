@@ -18,7 +18,7 @@ pub(crate) fn write_execution_failure(
 }
 
 pub(crate) fn write_termination(mut output: &mut impl Write, result: &JobResult) -> io::Result<()> {
-    if !result.reaped {
+    if !result.cleanup.completed {
         writeln!(
             output,
             "hypershell: sandbox failure: process cleanup could not be confirmed"

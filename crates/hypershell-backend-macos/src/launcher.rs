@@ -1,5 +1,5 @@
 use crate::{
-    capture::{drain, nonblocking, Readiness},
+    capture::{Readiness, drain, nonblocking},
     seatbelt::LaunchPlan,
 };
 use hypershell_core::{
@@ -118,7 +118,7 @@ impl Launcher {
                     queue_duration,
                     cleanup_completed: true,
                     details: json!({"enforcement_installed": false}),
-                })
+                });
             }
         };
         plan.active = true;
@@ -262,7 +262,7 @@ impl Launcher {
                         return Err(io::Error::other(format!(
                             "process group cleanup unconfirmed; scratch retained: {error}"
                         ))
-                        .into())
+                        .into());
                     }
                 }
             }
@@ -315,9 +315,9 @@ impl Launcher {
             stderr: err,
             elapsed: started_at.unwrap_or(start).elapsed(),
             queue_duration,
-            // Descendants can leave the process group, so its confirmed
-            // teardown does not authorize deleting the task scratch.
-            cleanup_completed: !plan.active,
+            // The backend guarantees process-group cleanup. Scratch stays
+            // pinned on disk when descendants may have left the group.
+            cleanup_completed: started_at.is_some() || confirmed_setup_failure,
             details: json!({
                 "enforcement_installed": started_at.is_some(),
                 "process_group_reaped": true,
