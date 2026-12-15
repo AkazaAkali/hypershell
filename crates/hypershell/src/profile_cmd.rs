@@ -115,6 +115,9 @@ pub fn policy_report(
         .copied()
         .filter(|name| match *name {
             "WORKSPACE" => options.workspace.is_none(),
+            // The CLI binds ${WORKSPACE} but never supplies ${AGENT_ROOT};
+            // only the serve protocol can provide that binding.
+            "AGENT_ROOT" => true,
             _ => false,
         })
         .collect();
