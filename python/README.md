@@ -50,6 +50,14 @@ python -m pip install -e 'python[test]'
 python -m pytest -q python/tests
 ```
 
+Run `python -m pytest -q python/tests` from the repository root on all three platforms.
+Pytest collects `common/` everywhere, `posix/` on Linux and macOS, and the host's
+`linux/`, `macos/` or `windows/` directory. Put tests that simulate another OS in
+the most widely supported directory their dependencies allow. Keep runtime skips
+for missing host capabilities such as insufficient file descriptors.
+
+The protocol tests run Cargo offline. Fetch dependencies in the root workspace
+with `cargo fetch --locked` before the first run, including on Windows.
 For local Linux tests, `HYPERSHELL_TEST_RUNTIME` can point to a trusted release build. On macOS, build the native Runtime before the editable install, or run `python tools/build_release.py --artifacts wheel` for the bundled wheel.
 
 ```bash

@@ -66,6 +66,35 @@ def _mode_label(info: os.stat_result, label: str) -> str:
     return f"{label} (mode={stat.S_IMODE(info.st_mode):04o}, uid={info.st_uid})"
 
 
+def _component_problem(info: os.stat_result, *, directory: bool) -> str | None:
+    if stat.S_ISLNK(info.st_mode):
+        return "symbolic links are not allowed"
+    if directory and not stat.S_ISDIR(info.st_mode):
+        return "must be a directory"
+    return None
+
+
+def _probe_runtime_path(path: Path) -> None:
+    """Diagnose missing files before mode checks, without masking invalid ancestors."""
+    try:
+        path.lstat()
+    except OSError as exc:
+        # lstat does not follow the final link, but still resolves its parents.
+        # This walk is diagnostic only; opening still requires the full fd walk.
+        for parent in reversed(path.parents):
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                break
+            problem = _component_problem(info, directory=True)
+            if problem:
+                label = _mode_label(info, f"runtime path component {parent}")
+                raise RuntimeValidationError(f"{label}: {problem}") from None
+        if isinstance(exc, FileNotFoundError):
+            raise RuntimeMissingError(f"native runtime {path} is missing") from exc
+        raise
+
+
 def _open_component(path: Path, flags: int, *, directory: int | None = None) -> int:
     name = path.name if directory is not None else str(path)
     try:
@@ -79,10 +108,9 @@ def _open_component(path: Path, flags: int, *, directory: int | None = None) -> 
             pass  # Metadata is unavailable; retain the path and original errno.
         else:
             label = _mode_label(info, label)
-            if stat.S_ISLNK(info.st_mode):
-                reason = f"symbolic links are not allowed; {exc}"
-            elif flags & os.O_DIRECTORY and not stat.S_ISDIR(info.st_mode):
-                reason = f"must be a directory; {exc}"
+            problem = _component_problem(info, directory=bool(flags & os.O_DIRECTORY))
+            if problem:
+                reason = f"{problem}; {exc}"
         raise RuntimeValidationError(f"{label}: {reason}") from exc
 
 
@@ -166,14 +194,7 @@ def _open_runtime(path: Path, *, require_root: bool = False) -> int:
         raise RuntimeValidationError("runtime requires native little-endian LP64 Linux x86_64/AArch64 or macOS arm64")
     if not path.is_absolute() or ".." in path.parts:
         raise RuntimeValidationError("runtime path must be absolute; PATH lookup is disabled")
-    # Missing-binary probe for a clear remediation message. It runs before the
-    # strict ancestor walk so an absent runtime is not masked by unrelated
-    # ancestor-mode failures, and it never weakens validation: an existing
-    # file still goes through the full walk below.
-    try:
-        os.stat(path, follow_symlinks=False)
-    except FileNotFoundError as exc:
-        raise RuntimeMissingError(f"native runtime {path} is missing") from exc
+    _probe_runtime_path(path)
     ancestor = Path("/")
     directory = _open_component(ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
