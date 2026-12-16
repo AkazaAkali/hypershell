@@ -24,6 +24,7 @@ on:
   push:
     branches:
       - master
+      - codex/ci-user-cgroup
     tags:
       - "v*"
 
