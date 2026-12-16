@@ -3,6 +3,7 @@
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::path::Path;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,7 +90,7 @@ impl ExecRules {
         if let Some(index) = self
             .deny
             .iter()
-            .position(|rule| rule_matches(rule, argv, ignore_deny_program_case))
+            .position(|rule| rule_matches(rule, argv, Action::Deny, ignore_deny_program_case))
         {
             return Decision {
                 action: Action::Deny,
@@ -99,7 +100,7 @@ impl ExecRules {
         if let Some(index) = self
             .allow
             .iter()
-            .position(|rule| rule_matches(rule, argv, false))
+            .position(|rule| rule_matches(rule, argv, Action::Allow, false))
         {
             return Decision {
                 action: Action::Allow,
@@ -113,7 +114,12 @@ impl ExecRules {
     }
 }
 
-fn rule_matches(rule: &[String], argv: &[OsString], ignore_program_case: bool) -> bool {
+fn rule_matches(
+    rule: &[String],
+    argv: &[OsString],
+    action: Action,
+    ignore_program_case: bool,
+) -> bool {
     let mut rule_index = 0;
     let mut argument_index = 0;
     let mut wildcard = None;
@@ -124,10 +130,15 @@ fn rule_matches(rule: &[String], argv: &[OsString], ignore_program_case: bool) -
                 wildcard = Some((rule_index, argument_index));
             }
             Some(token)
-                if argv[argument_index].as_os_str() == OsStr::new(token)
-                    || (ignore_program_case
-                        && argument_index == 0
-                        && argv[0].eq_ignore_ascii_case(OsStr::new(token))) =>
+                if (argument_index == 0
+                    && action == Action::Deny
+                    && deny_program_matches(
+                        OsStr::new(token),
+                        &argv[0],
+                        rule_index == 0,
+                        ignore_program_case,
+                    ))
+                    || argv[argument_index] == OsStr::new(token) =>
             {
                 rule_index += 1;
                 argument_index += 1;
@@ -146,9 +157,87 @@ fn rule_matches(rule: &[String], argv: &[OsString], ignore_program_case: bool) -
     rule[rule_index..].iter().all(|token| token == "*")
 }
 
+fn deny_program_matches(
+    token: &OsStr,
+    argument: &OsStr,
+    match_program_name: bool,
+    ignore_case: bool,
+) -> bool {
+    let matches =
+        |value: &OsStr| value == token || (ignore_case && value.eq_ignore_ascii_case(token));
+    matches(argument)
+        || (match_program_name
+            && Path::new(token).file_name() == Some(token)
+            && Path::new(argument).file_name().is_some_and(matches))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_deny_rule_matches_executable_name_on_native_paths() {
+        let rules = ExecRules::new(
+            Action::Allow,
+            vec![],
+            vec![vec![
+                "git.exe".into(),
+                "reset".into(),
+                "--hard".into(),
+                "*".into(),
+            ]],
+        )
+        .unwrap();
+        let program = if cfg!(windows) {
+            r"C:\Portable Git\cmd\git.exe"
+        } else {
+            "/portable/git.exe"
+        };
+        let reset = [program, "reset", "--hard"].map(OsString::from);
+        let relative = if cfg!(windows) {
+            r"tools\git.exe"
+        } else {
+            "tools/git.exe"
+        };
+        assert_eq!(
+            rules
+                .evaluate(&[relative, "reset", "--hard"].map(OsString::from))
+                .action,
+            Action::Deny
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            rules
+                .evaluate_with_deny_program_case(
+                    &[r"C:\Git\GIT.EXE", "reset", "--hard"].map(OsString::from),
+                    true
+                )
+                .action,
+            Action::Deny
+        );
+        let status = [program, "status"].map(OsString::from);
+        assert_eq!(rules.evaluate(&reset).action, Action::Deny);
+        assert_eq!(rules.evaluate(&status).action, Action::Allow);
+
+        let exact_path = ExecRules::new(
+            Action::Deny,
+            vec![vec!["git.exe".into(), "*".into()]],
+            vec![vec![program.into(), "*".into()]],
+        )
+        .unwrap();
+        assert_eq!(exact_path.evaluate(&reset).source, RuleSource::Deny(0));
+        let other = if cfg!(windows) {
+            r"C:\Other\git.exe"
+        } else {
+            "/other/git.exe"
+        };
+        assert_eq!(
+            exact_path
+                .evaluate(&[other, "status"].map(OsString::from))
+                .source,
+            RuleSource::Default
+        );
+    }
 
     #[test]
     fn windows_deny_only_folds_ascii_case_of_the_program_argument() {

@@ -149,6 +149,9 @@ jobs:
             --venv "$RUNNER_TEMP/hs-venv" \
             --cli target/aarch64-apple-darwin/release/hypershell
 
+      - name: Default-profile operation regression
+        run: python3 tests/sandbox/default_profile_operations.py --runtime target/aarch64-apple-darwin/release/hypershell --output operations.json
+
       - name: Checksums
         run: |
           cd dist
@@ -330,6 +333,29 @@ jobs:
 
       - name: README quick start
         run: python3 tests/install/quickstart.py --venv ./.venv
+
+      - name: Default-profile operation regression
+        run: |
+          # Hypershell only accepts delegation under the caller's user manager.
+          uid="$(id -u)"
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
+            /usr/bin/bash -e -c '
+              probe=$("$1" check --probe-only --json)
+              if ! jq -e ".probe.details.cgroup_writable == true" <<< "$probe"; then
+                printf "%s\n" "$probe" >&2
+                exit 1
+              fi
+              /usr/bin/python3 tests/sandbox/default_profile_operations.py \
+                --runtime "$1" --output operations.json
+            ' bash "$(command -v hypershell)" || {
+              if [ -f operations.json ]; then
+                jq -r '.[] | select(.status == "FAIL") | [.ids, (.stderr // .error // "")] | @tsv' operations.json >&2
+              fi
+              exit 1
+            }
 
   # The RPM install path on the actual target distribution: openEuler 24.03
   # ships python3 3.11 as the default interpreter, which satisfies the RPM's

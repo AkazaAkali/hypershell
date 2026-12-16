@@ -71,13 +71,14 @@ fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
         .arg(&outside)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "3");
     assert!(workspace.join("count").is_file());
     assert!(!outside.exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("runtime shutdown could not confirm cleanup"),
+        !stderr.contains("cleanup could not be confirmed")
+            && !stderr.contains("could not confirm cleanup"),
         "{stderr}"
     );
     let audit = fs::read_to_string(audit).unwrap();
@@ -85,8 +86,46 @@ fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
         audit
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|event| event["event"] == "SandboxExited" && event["exit_code"] == 0),
+            .any(|event| event["event"] == "SandboxExited"
+                && event["exit_code"] == 0
+                && event["reaped"] == false),
         "{audit}"
+    );
+}
+
+#[test]
+fn default_agent_profile_preserves_payload_exit_status() {
+    let fixture = Fixture::new();
+    for code in [0, 7] {
+        let output = fixture
+            .cli()
+            .args(["run", "--workspace"])
+            .arg(fixture.0.join("workspace"))
+            .args(["--", "/bin/bash", "-c", &format!("exit {code}")])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("cleanup"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn default_agent_profile_preserves_timeout_status_after_group_cleanup() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli()
+        .args(["run", "--workspace"])
+        .arg(fixture.0.join("workspace"))
+        .args(["--timeout-ms", "250", "--", "/bin/sleep", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("could not be confirmed"),
+        "{output:?}"
     );
 }
 
