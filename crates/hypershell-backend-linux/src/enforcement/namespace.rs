@@ -170,7 +170,9 @@ impl NamespacePlan {
         let private_pid = isolation & libc::CLONE_NEWPID != 0;
         let (devices_mode, devices_allow) = filesystem.devices();
         let has_device_view = devices_mode != DevicesDefault::Deny || !devices_allow.is_empty();
-        let host_shm = if isolation & libc::CLONE_NEWIPC != 0 {
+        let host_shm = if isolation & libc::CLONE_NEWIPC != 0
+            || devices::requests_private_shm(devices_mode, devices_allow)
+        {
             match fs::canonicalize("/dev/shm") {
                 Ok(path) => Some(path),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -414,6 +416,22 @@ impl NamespacePlan {
             terminal,
             memory_max,
         )?;
+        if self.devices.requires_procfs() {
+            // Resolving /proc/self during policy compilation identifies the launcher,
+            // while the device links resolve it in the workload.
+            if filesystem.denies_path(Path::new("/proc/self/fd")) {
+                return Err(invalid(
+                    "explicit /dev/fd and standard stream links conflict with a deny on /proc/self/fd or its ancestors",
+                ));
+            }
+            let procfs = self
+                .grants
+                .iter()
+                .any(|grant| grant.path == Path::new("/proc") && !grant.writable);
+            if !self.private_pid() && !procfs {
+                return Err(invalid("explicit /dev/fd and standard stream links require a private PID namespace or read-only /proc"));
+            }
+        }
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 
 #[path = "support/inherited.rs"]
 mod support;
+use hypershell_core::execution::ExecutionBackend;
 use std::{fs, process::Command};
 
 #[test]
@@ -40,6 +41,98 @@ print('INHERITED_PROC_OK')
     assert_eq!(result.exit_code, 0, "{result:?}");
     assert_eq!(result.stdout, b"INHERITED_PROC_OK\n");
     assert!(result.enforcement_installed && result.workload_executed && result.reaped);
+}
+
+fn with_devices(selected: &[&str]) -> support::Fixture {
+    let mut fixture = support::Fixture::new();
+    fixture.source = fixture
+        .source
+        .replace("devices_default = \"allow\"", "devices_default = \"deny\"")
+        .replace(
+            "devices_allow = []",
+            &format!("devices_allow = {selected:?}"),
+        );
+    fixture
+}
+
+#[test]
+fn deny_mode_rejects_fd_links_when_proc_self_is_denied() {
+    if !support::available() {
+        return;
+    }
+    let runtime = support::runtime();
+    for denied in ["/proc/self", "/proc/self/fd"] {
+        for device in [
+            "/dev/fd",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+            "/dev/shm",
+        ] {
+            let mut fixture = with_devices(&[device]);
+            fixture.source =
+                fixture
+                    .source
+                    .replacen("deny = []", &format!("deny = [{denied:?}]"), 1);
+            let result = runtime.prepare(&fixture.job("pass"));
+            if device == "/dev/shm" {
+                result.unwrap();
+            } else {
+                let err = result.expect_err("denied procfs link was accepted");
+                assert!(
+                    err.to_string().contains("/proc/self/fd"),
+                    "{device} {denied}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deny_mode_installs_only_requested_shm_and_fd_entries() {
+    if !support::available() {
+        return;
+    }
+    let runtime = support::runtime();
+    let entries = [
+        "/dev/shm",
+        "/dev/fd",
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+    ];
+    for selected in entries.chunks(1).chain([entries.as_slice()]) {
+        let fixture = with_devices(selected);
+        let payload = format!(
+            r#"
+import os
+expected = {selected:?}
+assert sorted('/dev/' + name for name in os.listdir('/dev')) == sorted(expected)
+assert os.statvfs('/dev').f_flag & os.ST_RDONLY
+for path in expected:
+    if path == '/dev/shm':
+        fs = os.statvfs(path)
+        flags = os.ST_NODEV | os.ST_NOEXEC | os.ST_NOSUID
+        assert fs.f_flag & flags == flags and not fs.f_flag & os.ST_RDONLY
+        assert fs.f_blocks * fs.f_frsize == 64 * 1024 * 1024
+        with open('/dev/shm/check', 'xb') as f:
+            f.write(b'ok')
+        os.unlink('/dev/shm/check')
+    elif path == '/dev/fd':
+        read, write = os.pipe()
+        os.write(write, b'ok')
+        with open('/dev/fd/' + str(read), 'rb', buffering=0) as stream:
+            assert stream.read(2) == b'ok'
+        os.close(read)
+        os.close(write)
+    elif path != '/dev/null':
+        fd = ['/dev/stdin', '/dev/stdout', '/dev/stderr'].index(path)
+        assert os.path.samefile(path, '/proc/self/fd/' + str(fd))
+"#
+        );
+        let result = runtime.run(fixture.job(&payload)).unwrap();
+        assert_eq!(result.exit_code, 0, "{selected:?}: {result:?}");
+    }
 }
 
 #[test]
@@ -112,7 +205,6 @@ print('MASKS_PRESERVED')
             );
             assert_eq!(result.stdout, b"MASKS_PRESERVED\n");
         } else {
-            use hypershell_core::execution::ExecutionBackend;
             if case == "non-proc" {
                 assert!(Command::new("mount")
                     .args(["-t", "tmpfs", "none", "/proc"])
@@ -174,9 +266,8 @@ print('MASKS_PRESERVED')
 
 #[test]
 fn fixed_group_cleanup_requires_an_effective_proc_grant_and_noninteractive_io() {
-    use hypershell_core::{
-        execution::ExecutionBackend,
-        policy::{JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration},
+    use hypershell_core::policy::{
+        JobFilesystemRestrictions, JobRestrictions, PolicyCompiler, PolicyDeclaration,
     };
 
     if !support::available() {

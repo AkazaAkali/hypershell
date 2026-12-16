@@ -47,7 +47,7 @@ ABI1 不请求 REFER，跨目录重命名/链接仍受该 ABI 的限制；ABI1/2
 
 挂载源路径从 `/` 开始逐级 `openat(O_PATH|O_NOFOLLOW)`，逐级固定目录 fd，末端也拒绝符号链接 inode。显式授权的链接以已经授权的真实目标为基础构建，Landlock 使用同一批已固定的源对象。准备后的源缺失、链接替换、无效规则或 syscall 错误都使任务启动失败。Landlock 规则随已打开对象生效，宿主并发 rename 仍可能改变对象的名字。详见 [文件系统后端](filesystem.md#namespace-文件系统视图)。
 
-Linux 的设备对象由 `devices_default` 和 `devices_allow` 选定。内置 Linux profile 通过 `allow` 提供包括 `/dev/null` 在内的标准设备。显式设备列表在准备时核验固定对象为真实字符或块设备。设备挂载与 Landlock 使用同一个有效设备视图，设备可见性不授予设备节点创建权限。详见 [Linux 设备视图](filesystem.md#linux-设备视图)。
+Linux 的设备对象由 `devices_default` 和 `devices_allow` 选定。内置 Linux profile 通过 `allow` 提供包括 `/dev/null` 在内的标准设备。在 `deny` 模式下，显式选择的私有共享内存和标准描述符链接由 Runtime 在任务内创建。其余显式设备在准备时核验固定对象为真实字符或块设备。设备挂载与 Landlock 使用同一个有效设备视图，设备可见性不授予设备节点创建权限。详见 [Linux 设备视图](filesystem.md#linux-设备视图)。
 
 预先打开的文件 fd 不受路径规则或新根可达性约束，因此对额外 `keep_fds` 暂时拒绝。stdio 是调用方显式提供的能力，不能指向不应交给载荷的宿主文件；明确允许的现有设备也属于调用方授予的能力。Landlock ABI3 本身不覆盖所有 ioctl 或 chmod/chown/xattr 等元数据操作；只读挂载补足通过该挂载路径的写入限制，但不撤销 stdio 等预先授予的能力，也不阻止宿主修改共享文件。
 

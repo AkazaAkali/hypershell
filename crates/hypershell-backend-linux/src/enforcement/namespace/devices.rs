@@ -20,6 +20,14 @@ use std::{
 #[path = "devices_host.rs"]
 mod host;
 
+const SHM_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+const FD_LINKS: &[(&str, &str)] = &[
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
+];
+
 const STANDARD: &[(&str, u32, u32)] = &[
     ("/dev/null", 1, 3),
     ("/dev/zero", 1, 5),
@@ -193,6 +201,10 @@ impl Default for DevicePlan {
     }
 }
 
+pub(super) fn requests_private_shm(mode: DevicesDefault, explicit: &[PathBuf]) -> bool {
+    mode == DevicesDefault::Deny && explicit.iter().any(|path| path == Path::new("/dev/shm"))
+}
+
 impl DevicePlan {
     pub(super) fn prepare(
         mode: DevicesDefault,
@@ -214,14 +226,23 @@ impl DevicePlan {
         if mode == DevicesDefault::Deny && explicit.is_empty() {
             return Ok(plan);
         }
+        let mut shm_limit = memory_max;
         if mode == DevicesDefault::All {
             plan.private_shm = private_ipc || private_tmp;
             let host = host::prepare(plan.private_shm, private_ipc, terminal.is_some())?;
             plan.host = Some(host);
-            if plan.private_shm {
-                plan.shm_limit = memory_max
-                    .map(|limit| CString::new(limit.to_string()).expect("decimal has no NUL"));
+        } else if requests_private_shm(mode, explicit) {
+            plan.private_shm = true;
+            // A zero tmpfs size disables the limit. Required budgets are page-aligned.
+            let limit = memory_max.unwrap_or(SHM_LIMIT_BYTES).min(SHM_LIMIT_BYTES);
+            if limit == 0 {
+                return Err(invalid("private /dev/shm requires a positive memory limit"));
             }
+            shm_limit = Some(limit);
+        }
+        if plan.private_shm {
+            plan.shm_limit =
+                shm_limit.map(|limit| CString::new(limit.to_string()).expect("decimal has no NUL"));
         }
         if mode == DevicesDefault::Allow {
             for &(name, major, minor) in STANDARD {
@@ -235,16 +256,14 @@ impl DevicePlan {
                 }
                 plan.devices.push(source);
             }
-            for (name, target) in [
-                ("/dev/fd", "/proc/self/fd"),
-                ("/dev/stdin", "/proc/self/fd/0"),
-                ("/dev/stdout", "/proc/self/fd/1"),
-                ("/dev/stderr", "/proc/self/fd/2"),
-                ("/dev/core", "/proc/kcore"),
-            ] {
+            for &(name, target) in FD_LINKS {
                 plan.links
                     .push(Link::new(Path::new(name), OsStr::new(target))?);
             }
+            plan.links.push(Link::new(
+                Path::new("/dev/core"),
+                OsStr::new("/proc/kcore"),
+            )?);
         }
         let mut directories = std::collections::BTreeSet::new();
         for path in explicit {
@@ -261,6 +280,9 @@ impl DevicePlan {
             if mode == DevicesDefault::Allow
                 && STANDARD.iter().any(|entry| path == Path::new(entry.0))
             {
+                continue;
+            }
+            if mode == DevicesDefault::Deny && plan.prepare_private_entry(path, explicit)? {
                 continue;
             }
             let source = Source::pin(path, path, false, DEVICE_ATTRIBUTES)?;
@@ -301,8 +323,35 @@ impl DevicePlan {
         Ok(plan)
     }
 
+    // Private entries use sandbox targets only, never the host's device or symlink.
+    fn prepare_private_entry(
+        &mut self,
+        path: &Path,
+        explicit: &[PathBuf],
+    ) -> Result<bool, LaunchError> {
+        if let Some(&(_, target)) = FD_LINKS.iter().find(|(name, _)| path == Path::new(name)) {
+            self.links.push(Link::new(path, OsStr::new(target))?);
+        } else if path != Path::new("/dev/shm") {
+            return Ok(false);
+        }
+        if explicit
+            .iter()
+            .any(|child| child != path && child.starts_with(path))
+        {
+            return Err(invalid(format!(
+                "{} cannot contain device grants",
+                path.display()
+            )));
+        }
+        Ok(true)
+    }
+
     fn needs_pts(&self) -> bool {
         self.mode != DevicesDefault::Deny
+    }
+
+    pub(super) fn requires_procfs(&self) -> bool {
+        self.mode == DevicesDefault::Deny && !self.links.is_empty()
     }
 
     /// Pre-create the procfs mountpoint in the scaffold. The mount itself
@@ -316,7 +365,7 @@ impl DevicePlan {
             paths.iter().map(|path| path.to_string_lossy()).collect()
         }
         let host = self.host.as_ref();
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "mode": self.mode,
             "devices": self.devices.iter().map(|source| format!("/{}", source.target.to_string_lossy())).collect::<Vec<_>>(),
             "private_devpts": self.needs_pts(),
@@ -327,7 +376,20 @@ impl DevicePlan {
             "masked": host.map(|plan| display(&plan.masked)),
             "absent": host.map(|plan| display(&plan.absent)),
             "warnings": host.map(|plan| plan.warnings.as_slice()).unwrap_or_default(),
-        })
+        });
+        if self.requires_procfs() {
+            report["fd_links"] = serde_json::json!(self
+                .links
+                .iter()
+                .map(|link| format!("/{}", link.path.to_string_lossy()))
+                .collect::<Vec<_>>());
+        }
+        if self.mode == DevicesDefault::Deny {
+            if let Some(limit) = &self.shm_limit {
+                report["shm_mount_option"] = format!("size={}", limit.to_string_lossy()).into();
+            }
+        }
+        report
     }
 
     pub(super) unsafe fn install(
@@ -337,7 +399,11 @@ impl DevicePlan {
         abi: u32,
         mask_source: &CStr,
     ) -> Result<(), i32> {
-        if self.mode == DevicesDefault::Deny && self.devices.is_empty() {
+        if self.mode == DevicesDefault::Deny
+            && self.devices.is_empty()
+            && self.links.is_empty()
+            && !self.private_shm
+        {
             return Ok(());
         }
         unsafe {
@@ -712,6 +778,27 @@ mod tests {
             libc::close(fd as RawFd);
             Ok(())
         }
+    }
+
+    #[test]
+    fn explicit_shm_is_bounded_and_cannot_contain_device_grants() {
+        let prepare = |paths: &[&str], limit| {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            DevicePlan::prepare(DevicesDefault::Deny, &paths, false, false, None, limit)
+        };
+        for limit in [None, Some(32 << 20), Some(128 << 20)] {
+            let plan = prepare(&["/dev/shm"], limit).unwrap();
+            assert!(plan.private_shm && plan.host.is_none() && !plan.needs_pts());
+            assert!(!plan.requires_procfs());
+            let expected = limit.unwrap_or(64 << 20).min(64 << 20);
+            assert_eq!(
+                plan.report()["shm_mount_option"],
+                format!("size={expected}")
+            );
+        }
+        assert!(prepare(&["/dev/shm"], Some(0)).is_err());
+        assert!(prepare(&["/dev/shm", "/dev/shm/nested"], None).is_err());
+        assert!(prepare(&["/dev/fd", "/dev/fd/0"], None).is_err());
     }
 
     #[test]
