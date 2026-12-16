@@ -26,7 +26,9 @@ stderr_max = "1MiB"
 
 `external` 不核验外层配额是否已安装；cgroup v1/v2 均须由部署方实际启用相应控制器并配置限额。审计中的 `outer_limits_verified=false` 不代表外层没有限制，也不代表已经确认限制有效。
 
-当设备配置需要创建私有 `/dev/shm` 时，`external` 不传入内层 `memory_max` 作为 tmpfs 的 `size`。省略 `size` 使用内核默认容量（通常为物理内存的 50%），不是完全无限，也不是 Pod 的内存预算。共享内存的外层内存保护依赖有效的 memory controller 和限额；没有该控制时，不能假定任务受容器级内存上限保护。此行为不意味着所有 `external` 任务都会创建私有 `/dev/shm`。
+`devices_default = "deny"` 显式选择 `/dev/shm` 时，每个任务获得一个独立的 tmpfs。`external` 模式容量为 64 MiB，`required` 模式取 64 MiB 与 `memory_max` 中较小的值。容量按需使用，不预留内存。同一长驻任务的子进程共用该挂载，业务应及时释放对象。实际使用仍可能触及外层内存上限。
+
+`devices_default = "all"` 按 IPC 或临时目录策略创建私有 `/dev/shm` 时，`external` 不传入内层 `memory_max` 作为 tmpfs 的 `size`。省略 `size` 使用内核默认容量（通常为物理内存的 50%），不是完全无限，也不是 Pod 的内存预算。共享内存的外层内存保护依赖有效的 memory controller 和限额；没有该控制时，不能假定任务受容器级内存上限保护。此行为不意味着所有 `external` 任务都会创建私有 `/dev/shm`。
 
 后端探测的 `details.resource_mode` 表示当前检查采用 `required` 还是 `external`。`cgroup_writable` 始终保留实际探测结果；在 `external` 下，它为 `false` 不构成 cgroup 委派阻断，其他必需隔离能力仍须满足。不带 profile 的原始探测按 `required` 报告，不能代替按 profile 的准备检查。
 

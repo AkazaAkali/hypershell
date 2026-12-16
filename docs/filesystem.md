@@ -62,7 +62,19 @@ Linux v1 中，授权树内的目录拒绝通过任务私有 mount namespace 遮
 - `ipc_scope = "inherit"` 沿用启动器挂载视图中的 `/dev/shm` tmpfs 和 `/dev/mqueue`，保留源挂载的访问属性。继承的队列挂载可能来自另一个 IPC namespace。私有临时目录要求优先于宿主共享内存的继承。
 - `/dev/pts` 和 `/dev/ptmx` 始终使用任务私有 devpts。Runtime 遮盖宿主控制台、虚拟终端、`/dev/hugepages` 和其他宿主子挂载，并在准备报告中记录。串口不属于虚拟终端遮盖范围。可选子挂载缺失时继续准备，无法可靠遮盖或替换时拒绝启动。
 
-`deny` 只在 `devices_allow` 非空时创建私有路径骨架，并装入列表中的精确设备。设备节点与普通路径授权分别安装。 `devices_allow` 中的设备验证以固定对象为准，类型须为字符或块设备。限额、终端租约和系统访问控制继续作用于实际设备访问。 [Policy v1 设备配置](policy.md#设备视图)
+`deny` 只在 `devices_allow` 非空时创建只读的私有 `/dev` 骨架。普通设备必须是真实字符或块设备，准备时核验固定对象。以下精确路径由 Runtime 按需创建，不绑定宿主的同名对象，也不允许同时授权其下级设备。
+
+| 显式路径 | 任务内行为 |
+|---|---|
+| `/dev/shm` | 挂载独立可写 tmpfs，权限 `1777`，标志 `nodev,nosuid,noexec`。即使继承 IPC namespace，也不共享外层挂载。容量见[资源说明](resources.md) |
+| `/dev/fd` | 指向 `/proc/self/fd`，支持 Bash 进程替换 |
+| `/dev/stdin`、`/dev/stdout`、`/dev/stderr` | 分别指向 `/proc/self/fd/0`、`1`、`2`，单独选择时不创建其他入口 |
+
+这些链接要求私有 PID 视图或继承 PID 时显式只读授权 `/proc`。缺少所需视图，或 `filesystem.deny` 的声明路径或解析路径覆盖 `/proc/self/fd`（如拒绝 `/proc/self`）时，启动会被拒绝。单独授权 `/dev/shm` 不依赖这些链接。
+
+链接不增加已打开的描述符，重新打开仍受系统权限约束。创建 `/dev/fd` 后可通过编号引用已有标准流，省略标准流别名不能限制对应编号。
+
+设备节点与普通路径授权分别安装。限额、终端租约和系统访问控制继续作用于实际设备访问。 [Policy v1 设备配置](policy.md#设备视图)
 
 ## macOS scratch 清理
 

@@ -59,21 +59,23 @@ impl PreparedFilesystem {
         &self.denied
     }
 
+    pub(crate) fn denies_path(&self, path: &Path) -> bool {
+        self.denied
+            .iter()
+            .any(|deny| path.starts_with(&deny.declared) || path.starts_with(&deny.resolved))
+            || self
+                .missing_denies
+                .iter()
+                .any(|deny| path.starts_with(deny))
+    }
+
     pub(crate) fn validate_readonly_link(
         &self,
         declared: &Path,
         source: &Path,
     ) -> Result<(), LaunchError> {
         for path in [declared, source] {
-            if self
-                .denied
-                .iter()
-                .any(|deny| path.starts_with(&deny.declared) || path.starts_with(&deny.resolved))
-                || self
-                    .missing_denies
-                    .iter()
-                    .any(|deny| path.starts_with(deny))
-            {
+            if self.denies_path(path) {
                 return Err(LaunchError::InvalidPlan(format!(
                     "read-only file {} targets denied path {}",
                     declared.display(),

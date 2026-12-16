@@ -162,11 +162,32 @@ fn inherited_pid_without_proc_grant_closes_unwanted_fds() {
             let inherited =
                 base.replace("process_view = \"private\"", "process_view = \"inherit\"");
             let with_proc = inherited.replacen("read_only = [", "read_only = [\"/proc\", ", 1);
+            let with_fd = |source: &str| {
+                source
+                    .replace("devices_default = \"allow\"", "devices_default = \"deny\"")
+                    .replace(
+                        "devices_allow = []",
+                        "devices_allow = [\"/dev/null\", \"/dev/fd\"]",
+                    )
+            };
+            let spec = LaunchSpec::new(["/usr/bin/python3", "-V"]);
+            let err = prepare_plan(workspace, &with_fd(&inherited), spec)
+                .compile_enforcement(&probe)
+                .unwrap_err();
+            assert!(err.to_string().contains("/dev/fd"), "{err}");
+            let denied = with_fd(base).replacen("deny = []", "deny = [\"/proc/self/fd\"]", 1);
+            let spec = LaunchSpec::new(["/usr/bin/python3", "-V"]);
+            let err = prepare_plan(workspace, &denied, spec)
+                .compile_enforcement(&probe)
+                .unwrap_err();
+            assert!(err.to_string().contains("/proc/self/fd"), "{err}");
             let launcher = Launcher::new().unwrap();
             for (source, proc_visible) in [
                 (inherited.as_str(), false),
                 (with_proc.as_str(), true),
                 (base, true),
+                (with_fd(&with_proc).as_str(), true),
+                (with_fd(base).as_str(), true),
             ] {
                 let payload = fd_cleanup::verify_descriptors(fd, proc_visible);
                 let mut spec = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", &payload]);
