@@ -2265,10 +2265,6 @@ denylist = []"#
             ("default", include_str!("../../../profiles/default.toml")),
             ("python-code", PYTHON),
             ("macos-tool-execution", MACOS),
-            (
-                "windows-tool-execution",
-                include_str!("../../../profiles/windows/tool-execution.toml"),
-            ),
         ] {
             let table: Table = source.parse().unwrap();
             assert_eq!(
@@ -2284,6 +2280,46 @@ denylist = []"#
                     source: RuleSource::Default,
                 },
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_builtin_checks_direct_command_arguments() {
+        use hypershell_exec_rules::Action;
+
+        let policy = PolicyDocumentV1::parse(include_str!(
+            "../../../profiles/windows/tool-execution.toml"
+        ))
+        .unwrap();
+        let rules = policy.exec_rules.unwrap();
+
+        for argv in [
+            &["cmd", "/c", "echo", "hi"][..],
+            #[cfg(windows)]
+            &[r"C:\Windows\System32\cmd.exe", "/c", "echo hi"],
+            &["git", "reset", "--hard"],
+            &["git.exe", "clean", "-fdx", "target"],
+            &["/portable/bin/git.exe", "clean", "-fdx", "target"],
+            &["git", "stash", "drop"],
+            &["git.exe", "stash", "clear"],
+        ] {
+            assert_eq!(
+                rules.evaluate(&argv.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>()).action,
+                Action::Deny,
+                "{argv:?}"
+            );
+        }
+
+        for argv in [
+            &["git", "status", "--short"][..],
+            &["git.exe", "stash", "list"],
+            &["cmd", "/c", "echo", "hello"],
+        ] {
+            assert_eq!(
+                rules.evaluate(&argv.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>()).action,
+                Action::Allow,
+                "{argv:?}"
             );
         }
     }

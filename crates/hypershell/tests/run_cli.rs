@@ -15,8 +15,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output},
     sync::{
-        atomic::{AtomicU64, Ordering},
         OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -726,6 +726,49 @@ fn builtins_fail_closed_on_unusable_default_binding_and_unavailable_host() {
             assert!(!fixture.workspace.join("marker").exists());
         }
     }
+}
+
+#[test]
+fn default_profile_blocks_deleting_a_host_file_outside_the_workspace() {
+    let Some(_) = kernel() else { return };
+    let fixture = Fixture::new();
+    let inside = fixture.workspace.join("disposable.txt");
+    let outside = fixture.root.join("disposable.txt");
+    fs::write(&inside, b"workspace fixture").unwrap();
+    fs::write(&outside, b"host fixture").unwrap();
+    let host_control = fixture.root.join("host-control.txt");
+    fs::write(&host_control, b"host fixture").unwrap();
+    assert!(
+        Command::new("/bin/rm")
+            .arg(&host_control)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = fixture
+        .command()
+        .args(["run", "--workspace"])
+        .arg(&fixture.workspace)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"rm -- "$1" || exit 1
+error=$(LC_ALL=C rm -- "$2" 2>&1) && exit 1
+case "$error" in
+    *"Permission denied"*|*"Operation not permitted"*|*"No such file or directory"*) exit 0 ;;
+    *) printf '%s\n' "$error" >&2; exit 1 ;;
+esac"#,
+            "sh",
+        ])
+        .arg(&inside)
+        .arg(&outside)
+        .output()
+        .unwrap();
+    code(&output, 0);
+    assert!(!inside.exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"host fixture");
 }
 
 #[test]

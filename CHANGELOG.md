@@ -7,6 +7,7 @@ All notable changes to this project are documented here.
 - Per-job filesystem additions: Job restrictions accept `filesystem.add_read_only` and `filesystem.add_read_write`, which add grants for one tool call after narrowing. The calling Agent approves them; HyperShell applies them as sent. Profile read-only paths nested in added writable paths stay read-only, and denies still win. `job.started`, `job.done` and `job.info` report the added grants as `expansion`.
 - Backends opt in through the `filesystem.expansion` control: Linux, macOS Seatbelt and Windows MXC. Seatbelt now enforces read-only grants nested in writable ones.
 - Python SDK: `Sandbox.run(filesystem={"add_read_only": [...], "add_read_write": [...]})` and `Result.expansion`. CLI: the same keys in `run --restrictions JSON`. Audit: `ExpansionApplied`.
+- Bare executable names in command deny rules now match the file name in submitted executable paths on all platforms. Existing bare-name rules may deny invocations by absolute path that previously passed. Use a path in the first rule element to limit the match to that path. Allow rules retain their existing matching behavior.
 
 ## 0.1.0
 

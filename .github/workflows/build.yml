@@ -149,6 +149,9 @@ jobs:
             --venv "$RUNNER_TEMP/hs-venv" \
             --cli target/aarch64-apple-darwin/release/hypershell
 
+      - name: Default-profile operation regression
+        run: python3 tests/sandbox/default_profile_operations.py --runtime target/aarch64-apple-darwin/release/hypershell --output operations.json
+
       - name: Checksums
         run: |
           cd dist
@@ -330,6 +333,13 @@ jobs:
 
       - name: README quick start
         run: python3 tests/install/quickstart.py --venv ./.venv
+
+      - name: Default-profile operation regression
+        run: |
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
+            --property=Delegate=yes --working-directory="$PWD" \
+            /usr/bin/python3 tests/sandbox/default_profile_operations.py \
+            --runtime "$(command -v hypershell)" --output operations.json
 
   # The RPM install path on the actual target distribution: openEuler 24.03
   # ships python3 3.11 as the default interpreter, which satisfies the RPM's

@@ -36,9 +36,9 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 ## 命令权限
 
-Linux、macOS 和 Windows 的内置默认 profile 都包含 `[exec_rules]`。初始配置是 `default = "allow"`，`allowlist` 和 `denylist` 均为空列表，原有沙箱约束照常生效。可用 `hypershell profile show default` 查看模板，或用 `hypershell profile init my-agent` 创建可编辑的副本。
+Linux、macOS 和 Windows 的内置默认 profile 都包含 `[exec_rules]`。默认动作为 `allow`，Windows 模板另有直接调用的拒绝规则。文件系统和进程隔离照常生效。可用 `hypershell profile show default` 查看模板，或用 `hypershell profile init my-agent` 创建可编辑的副本。
 
-`[exec_rules]` 检查通过 CLI `run` 或 IPC `job.run` 提交的外层 `argv`。`[execution]` 继续配置任务的启动和运行选项。`allowlist` 和 `denylist` 里的每条规则必须是 TOML 字符串数组，程序名和各个参数分别占一个元素。Claude Code 的 `Bash(git push *)` 规则在 HyperShell 中写作 `["git", "push", "*"]`。
+`[exec_rules]` 检查通过 CLI `run` 或 IPC `job.run` 提交的外层 `argv`。`[execution]` 继续配置任务的启动和运行选项。`allowlist` 和 `denylist` 里的每条规则是 TOML 字符串数组，程序名和各个参数分别占一个元素。Claude Code 的 `Bash(git push *)` 规则在 HyperShell 中写作 `["git", "push", "*"]`。
 
 下面的配置可以替换模板中的 `[exec_rules]`，将 `git status` 和 `git diff` 的参数模式列为允许规则。
 
@@ -51,7 +51,8 @@ denylist = [["git", "push", "*"]]
 
 - 省略整张表时沿用原有沙箱行为。添加表后必须设置 `default`，取值为 `"allow"` 或 `"deny"`。省略的 `allowlist` 和 `denylist` 均视为空列表。
 - 规则匹配完整参数序列。普通字符串匹配一个参数，独立的 `"*"` 匹配零个或多个连续参数。任一 `denylist` 命中即拒绝，其次匹配 `allowlist`，都未命中则使用 `default`。因此 `default = "allow"` 适合只禁止指定命令，`default = "deny"` 适合只允许指定命令。
-- 按提交的 `argv` 匹配，不做 `PATH` 解析、别名展开或 Git 全局选项归一化。Linux 和 macOS 可按实际调用写 `git` 或 `/usr/bin/git`，Windows 可写 `git.exe` 或提交的绝对路径。带空格的单独参数仍是一个元素。实际可执行文件由后端按其启动规则确定。Windows 的 `denylist` 比较整个 `argv[0]` 时忽略 ASCII 大小写，`allowlist` 和其余参数继续逐字比较。匹配保留完整路径。
+- 规则检查直接提交的 `argv`，不做 `PATH` 解析、别名展开或 Git 全局选项归一化。`denylist` 的首项为裸文件名时，在所有平台也会按本机路径规则匹配提交路径的最后一个文件名。首项包含路径时仍匹配整个程序参数。`allowlist` 始终按原有规则比较整个程序参数。Windows 的拒绝规则忽略程序参数的 ASCII 大小写，其余参数保持逐字比较。
+- 裸文件名拒绝规则的匹配范围扩大了。升级后，原来通过绝对路径启动的命令可能被拦截。如需只拒绝一个安装位置，请在规则首项写明路径。`git` 和 `git.exe` 分别匹配，因此跨平台规则可写成 `denylist = [["git", "reset", "--hard", "*"], ["git.exe", "reset", "--hard", "*"]]`。
 
 > **配置提示：`default` 决定未命中名单时的动作，允许规则不能覆盖拒绝规则。**
 >
@@ -68,9 +69,9 @@ denylist = [["git", "push", "*"]]
 
 下面的示例按参数匹配 `npm run`、`git commit`、最后一个参数为 `main` 的 Git 命令，以及直接调用的复制程序。`--help` 和 `--version` 规则匹配命令中的对应参数，实际行为由程序决定。拒绝名单匹配 `git push`、`rm` 及 Windows 示例中的对应程序名。未匹配的命令由 `default = "deny"` 拒绝。例如 `git push origin main` 同时匹配允许规则和拒绝规则，最终按拒绝规则处理。`["*", "--help", "*"]` 也匹配以 `--help` 结尾的命令，因为末尾的 `"*"` 可以匹配零个参数。
 
-`["git", "push", "*"]` 不匹配 `git --no-pager push origin main` 或 `/usr/bin/git push origin main`；`["rm", "*"]` 也不匹配 `/bin/rm a.txt`。未命中拒绝规则后仍检查 `allowlist` 和 `default`，并不直接放行。下面的 `["git", "*", "main"]` 会允许 `git --no-pager push origin main` 通过命令检查。若用 `["git", "*", "push", "*"]` 覆盖前置选项，仍需为实际提交的程序路径分别配置规则，且它也会匹配 `git branch push` 等参数序列。
+在拒绝名单中，`["git", "push", "*"]` 匹配 `/usr/bin/git push origin main`。`git --no-pager push origin main` 仍因参数顺序不同而不匹配。若添加前置通配符，例如 `["git", "*", "push", "*"]`，它也可能匹配 `git branch push` 等参数序列。
 
-将对应平台的示例替换到完整 profile 的 `[exec_rules]` 表中，然后用 `hypershell profile validate NAME_OR_PATH` 校验配置。内置模板的两张名单默认均为空。
+将对应平台的示例替换到完整 profile 的 `[exec_rules]` 表中，然后用 `hypershell profile validate NAME_OR_PATH` 校验配置。Windows 默认模板包含少量直接调用的拒绝规则。
 
 #### Linux 和 macOS
 
