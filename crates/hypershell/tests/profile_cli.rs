@@ -163,6 +163,44 @@ fn profile_show_exposes_complete_standalone_sources() {
 }
 
 #[test]
+fn agent_root_reference_remains_a_missing_cli_binding() {
+    let fixture = Fixture::new();
+    let policy = fixture.write(
+        "agent-root.toml",
+        &source("agent-root").replace("${WORKSPACE}", "${AGENT_ROOT}"),
+    );
+    let checked = json(&fixture.run(&[
+        "policy",
+        "check",
+        policy.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(checked["missing_bindings"], serde_json::json!(["AGENT_ROOT"]));
+    assert_eq!(checked["task_context"], "unbound");
+
+    let workspace = fixture.root.join("workspace");
+    let explained = fixture.run(&[
+        "policy",
+        "explain",
+        policy.to_str().unwrap(),
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(explained.status.code(), Some(126));
+    let explained = json(&explained);
+    assert_eq!(
+        explained["missing_bindings"],
+        serde_json::json!(["AGENT_ROOT"])
+    );
+    assert!(explained["preparation_error"]
+        .as_str()
+        .unwrap()
+        .contains("AGENT_ROOT"));
+    assert!(explained.get("probe").is_none());
+}
+
+#[test]
 fn binding_state_does_not_change_document_hash_or_claim_execution() {
     let fixture = Fixture::new();
     let baseline = json(&fixture.run(&["policy", "check", "python-code", "--json"]));
