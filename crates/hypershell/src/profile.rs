@@ -409,19 +409,22 @@ pub fn init(
             None => None,
         },
     };
-    let source = match (&workspace, &agent_root) {
-        (workspace, agent_root) => {
-            let mut source = source.clone();
-            if let Some(path) = workspace {
-                source = source.replace("${WORKSPACE}", &escape_binding_path(path, "--workspace")?);
-            }
-            if let Some(path) = agent_root {
-                source =
-                    source.replace("${AGENT_ROOT}", &escape_binding_path(path, "--agent-root")?);
-            }
-            source
-        }
-    };
+    let workspace_binding = workspace
+        .as_deref()
+        .map(|path| escape_binding_path(path, "--workspace"))
+        .transpose()?;
+    let agent_root_binding = agent_root
+        .as_deref()
+        .map(|path| escape_binding_path(path, "--agent-root"))
+        .transpose()?;
+    let bindings = [
+        ("${WORKSPACE}", workspace_binding.as_deref()),
+        ("${AGENT_ROOT}", agent_root_binding.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(placeholder, value)| value.map(|value| (placeholder, value)))
+    .collect::<Vec<_>>();
+    let source = bind_placeholders(&source, &bindings);
     let (rendered, self_contained) = render_named_template(&source, &name)?;
 
     {
@@ -455,6 +458,34 @@ pub fn init(
         binding_notes: (!notes.is_empty()).then_some(notes),
         self_contained,
     })
+}
+
+/// Substitute template placeholders in one scan.
+///
+/// A binding value is literal text, not another template. Replacing one
+/// placeholder and then scanning the result for the other rewrites a path that
+/// happens to contain the second placeholder's text. Selecting the earliest
+/// match from the original remainder keeps inserted bytes out of the scan.
+fn bind_placeholders(source: &str, bindings: &[(&str, &str)]) -> String {
+    let mut rendered = String::with_capacity(source.len());
+    let mut rest = source;
+    loop {
+        let next = bindings
+            .iter()
+            .filter_map(|(placeholder, value)| {
+                rest.find(placeholder)
+                    .map(|index| (index, *placeholder, *value))
+            })
+            .min_by_key(|(index, _, _)| *index);
+        let Some((index, placeholder, value)) = next else {
+            rendered.push_str(rest);
+            break;
+        };
+        rendered.push_str(&rest[..index]);
+        rendered.push_str(value);
+        rest = &rest[index + placeholder.len()..];
+    }
+    rendered
 }
 
 fn bind_absolute(path: &OsStr, flag: &str) -> Result<std::path::PathBuf, Error> {
@@ -539,4 +570,25 @@ fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Err
     }
     PolicyDeclaration::parse(&rendered)?;
     Ok((rendered, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_placeholders;
+
+    #[test]
+    fn inserted_binding_text_is_not_scanned_for_another_placeholder() {
+        let source = "workspace = \"${WORKSPACE}\"\nagent_root = \"${AGENT_ROOT}\"\n";
+        let rendered = bind_placeholders(
+            source,
+            &[
+                ("${WORKSPACE}", "/tmp/ws-${AGENT_ROOT}"),
+                ("${AGENT_ROOT}", "/tmp/agent-root"),
+            ],
+        );
+        assert_eq!(
+            rendered,
+            "workspace = \"/tmp/ws-${AGENT_ROOT}\"\nagent_root = \"/tmp/agent-root\"\n"
+        );
+    }
 }
