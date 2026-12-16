@@ -198,6 +198,7 @@ fn run_plan(
         plan.resource_budget,
         plan.terminal.as_mut(),
         stdin.as_deref(),
+        control.task.clone(),
     )?;
     let mut result = run_plan_inner(
         plan,
@@ -248,8 +249,8 @@ fn run_plan(
             outcome.reason = LaunchReason::OutputLimit;
             outcome.exit_code = 125;
         }
-        outcome.stdout = std::mem::take(&mut output.stdout);
-        outcome.stderr = std::mem::take(&mut output.stderr);
+        outcome.stdout = output.stdout.take_local();
+        outcome.stderr = output.stderr.take_local();
         outcome.elapsed = control.elapsed().unwrap_or_default();
     }
     result

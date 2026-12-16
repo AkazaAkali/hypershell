@@ -65,6 +65,22 @@ impl ControlSupport {
 mod tests {
     use super::*;
 
+    #[test]
+    fn streamed_bytes_count_toward_limits_without_a_local_copy() {
+        let mut task = TaskControl::new(None, 10, false);
+        let mut ordinary = CapturedStream::default();
+        ordinary.append(Some(&task), OutputStream::Stdout, b"abc");
+        assert_eq!(ordinary.len(), 3);
+        assert_eq!(ordinary.take_local(), b"abc");
+
+        task.output = Some(Box::default());
+        let mut streamed = CapturedStream::default();
+        streamed.append(Some(&task), OutputStream::Stdout, b"abc");
+        streamed.append(Some(&task), OutputStream::Stdout, b"de");
+        assert_eq!(streamed.len(), 5);
+        assert_eq!(streamed.take_local().capacity(), 0);
+    }
+
     struct Fake {
         descriptor: BackendDescriptor,
         filesystem: ControlSupport,
@@ -190,6 +206,10 @@ pub enum Stage {
 
 pub trait Backend: Send + Sync {
     fn descriptor(&self) -> BackendDescriptor;
+    /// Whether captured tasks publish retained stdout and stderr during execution.
+    fn supports_output_streaming(&self) -> bool {
+        false
+    }
     fn probe(&self) -> Result<BackendProbe, ExecutionError>;
     /// Resource prerequisites may depend on a validated policy, never Job overrides.
     fn probe_for_policy(
@@ -241,6 +261,46 @@ pub enum TaskStop {
     Revoked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Per-pipe accounting after the backend applies its stream and combined limits.
+/// Streaming jobs retain their bytes in LiveOutput until the result is sealed.
+#[derive(Default)]
+pub struct CapturedStream {
+    local: Vec<u8>,
+    published: usize,
+}
+
+impl CapturedStream {
+    pub fn append(&mut self, task: Option<&TaskControl>, stream: OutputStream, bytes: &[u8]) {
+        if let Some(control) = task {
+            if let Some(output) = &control.output {
+                self.published += output.publish(stream, bytes, control.output_limit);
+                return;
+            }
+        }
+        self.local.extend_from_slice(bytes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.local.len() + self.published
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Streaming jobs leave these vectors empty. The core moves their buffers
+    /// into TaskOutcome when it seals the live output.
+    pub fn take_local(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.local)
+    }
+}
+
 /// Parent-side handle to the job's interactive terminal. The backend
 /// allocates a PTY for terminal jobs, gives the payload its slave as a
 /// controlling terminal, and publishes this handle so the caller can
@@ -264,6 +324,7 @@ pub struct TaskControl {
     signals: AtomicU8,
     pid: AtomicU32,
     terminal: Mutex<Option<Arc<dyn JobTerminal>>>,
+    pub(crate) output: Option<Box<crate::execution::LiveOutput>>,
 }
 
 impl fmt::Debug for TaskControl {
@@ -288,6 +349,7 @@ impl TaskControl {
             signals: AtomicU8::new(0),
             pid: AtomicU32::new(0),
             terminal: Mutex::new(None),
+            output: None,
         }
     }
 

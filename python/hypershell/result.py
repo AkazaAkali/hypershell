@@ -54,6 +54,16 @@ def duration(value: Any, name: str) -> float:
     return integer(value.get("secs"), name) + integer(value.get("nanos"), name, maximum=999_999_999) / 1e9
 
 
+def decode_output(data: dict[str, Any], name: str, limit: int) -> bytes:
+    value = data.get(name)
+    if not isinstance(value, str) or len(value) > 4 * ((limit + 2) // 3):
+        raise ProtocolError(f"invalid result {name}")
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ProtocolError(f"invalid result {name} base64") from error
+
+
 @dataclass(frozen=True)
 class Result:
     job_id: str
@@ -121,16 +131,8 @@ class Result:
                 raise ProtocolError("invalid job.done expansion")
             expansion = tuple(dict(entry) for entry in expansion)
         try:
-            streams = []
-            for name in ("stdout", "stderr"):
-                values = data[name]
-                if not isinstance(values, str) or len(values) > 4 * ((MAX_OUTPUT_BYTES + 2) // 3):
-                    raise ProtocolError(f"invalid result {name}")
-                try:
-                    streams.append(base64.b64decode(values, validate=True))
-                except (ValueError, binascii.Error) as error:
-                    raise ProtocolError(f"invalid result {name} base64") from error
             budget = integer(data["max_output_bytes"], "max_output_bytes", 1, MAX_OUTPUT_BYTES)
+            streams = [decode_output(data, name, budget) for name in ("stdout", "stderr")]
             if sum(map(len, streams)) > budget:
                 raise ProtocolError("result exceeds combined output budget")
             reason = data["reason"]

@@ -4,7 +4,7 @@
 
 ## 传输与握手
 
-每帧为 4 字节无符号大端长度及该长度的 UTF-8 JSON，范围 1 至 8,388,608 字节。请求含 `id`（u64）和 `type`（字符串），响应原样回传 `id`。服务按请求顺序响应。载荷的 stdout 和 stderr 放在任务结果中。
+每帧为 4 字节无符号大端长度及该长度的 UTF-8 JSON，范围 1 至 8,388,608 字节。请求含 `id`（u64）和 `type`（字符串），响应原样回传 `id`。服务按请求顺序逐一响应。任务结果包含 stdout 和 stderr，客户端还可选择在执行中[增量读取输出](#增量读取输出)。
 
 一条连接的首帧为 `hello`。客户端用 `hello_ok` 的 `proto`、`version` 和 `features` 验证兼容性。`probe` 提供本机后端探测证据。实际准备由选中的后端验证。
 
@@ -45,6 +45,7 @@ Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通�
 | 请求 | 响应及效果 |
 |---|---|
 | `job.run` | 成功时返回 `job.started`，含 `job_id`、注册引用、两个摘要、准备报告及 `expansion`。 |
+| `job.output` | 按两路字节偏移量读取开启了 `stream_output` 的任务，返回一帧 `job.output`。 |
 | `job.wait` | 按 `job_id` 等待。可选 `timeout_ms` 范围 0 至 1000。等待未完成为 `job.pending`，完成后返回 `job.done` 及结果。 |
 | `job.kill` | `job.killed` 确认停止请求。用 `job.wait` 检查结果和清理。 |
 | `job.inspect` | 返回当前任务摘要。 |
@@ -55,6 +56,38 @@ Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通�
 `job_id` 是不透明标识。`job.started` 表示已提交，安装和载荷执行状态按结果报告。`job.done` 的外层保留相同的注册引用和两个摘要。结果携退出原因、耗时、进程回收证据、准备报告和实际执行信息。`stdout`、`stderr` 采用标准带填充 Base64。结果的 `cleanup.completed` 和 `cleanup.scope` 表明后端确认的清理范围。等待预算耗尽不改变任务本身的执行超时。
 
 Linux Process 在单次受限 Worker 中执行 Python 载荷。`call` 使用 `module:qualified_function` 和 JSON 对象形式的关键字参数。`job.run.pool`、`pool.ensure` 和 `pool.drop` 返回 `policy_unsupported`，策略中的 `execution.*` 仍仅解析。macOS 对 Python Worker 请求继续拒绝执行。
+
+## 增量读取输出
+
+检查 `hello_ok.features` 中是否有 `job.output`。有此能力时，提交任务可设置 `stream_output=true`，默认关闭。Linux Process、macOS Seatbelt 和 Windows MXC 支持此功能。选用不支持的后端时，开启流式输出会在准备阶段返回 `policy_unsupported`。连接使用原有的 proto=3 请求响应顺序，服务不会主动发送事件帧。
+
+```json
+{"id":3,"type":"job.run","instance_id":"<current instance>","generation":1,"argv":["/bin/sh","-c","printf hello; sleep 1; printf done"],"stream_output":true}
+```
+
+假设 `job.started` 返回的 `job_id` 为 `"2"`，客户端可发出下列请求。
+
+```json
+{"id":4,"type":"job.output","job_id":"2","stdout_offset":0,"stderr_offset":0,"max_bytes":65536,"timeout_ms":200}
+```
+
+如果此时只写出了 `hello`，服务将返回以下内容。
+
+```json
+{"id":4,"type":"job.output","job_id":"2","stdout":"aGVsbG8=","stderr":"","stdout_offset":5,"stderr_offset":0,"eof":false}
+```
+
+| 参数 | 默认值 | 含义 |
+|---|---|---|
+| `stdout_offset`、`stderr_offset` | 各为 0 | 从该路的第几个原始字节开始读。不得超过已捕获长度。 |
+| `max_bytes` | 65536 | 每次响应两路原始字节合计上限，范围 1 至 1048576。 |
+| `timeout_ms` | 0 | 两路都没有未读数据时最多等待 0 至 1000 毫秒。0 表示立即返回。 |
+
+下一次请求把两路偏移量分别更新为响应中的值（本例为 5 和 0）。偏移量按 Base64 解码后的字节计算。每路独立保序，分块可跨行、跨字符，两路之间没有全局顺序。输出到达或任务结束即唤醒等待。等待到期可以返回两个空串和 `eof=false`。同一连接上的其他请求会排在本次读取之后，需及时取消任务时宜使用较短的等待时间。
+
+即使 `eof=true`，也应先处理这一帧的数据。该标志表示任务输出已经结束且本页已读到两路末尾。用 `job.wait` 获取完整结果、退出原因和清理状态，再依次调用 `job.forget` 和 `policy.forget`。任务结束后到释放前仍可按原偏移量重读。未开启流式输出、偏移量越界或参数超出范围会返回 `invalid_request`，任务已释放则返回 `unknown_job`。
+
+读取不会重置任务的累计输出预算。`max_output_bytes` 及各路策略上限仍然生效，超限时保留限额内的字节。子进程必须将数据写入管道，仍在应用缓冲区中的内容无法提前读取。
 
 ## 错误
 

@@ -75,6 +75,34 @@ $stdout.Flush()
 """
 
 
+def verify_mxc_streaming(sdk, workspace, shell):
+    # The workload cannot finish until both prompts arrive without a newline.
+    payload = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::Out.Write('out')
+[Console]::Out.Flush()
+[Console]::Error.Write('err')
+[Console]::Error.Flush()
+while (!(Test-Path -LiteralPath 'stream.release')) {
+    Start-Sleep -Milliseconds 50
+}
+[Console]::Out.Write('-tail')
+[Console]::Error.Write('-tail')
+"""
+    output = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def receive(stream, data):
+        output[stream].extend(data)
+        if output["stdout"] == b"out" and output["stderr"] == b"err":
+            (workspace / "stream.release").touch()
+
+    result = sdk.run([*shell, payload], timeout=15, on_output=receive)
+    if (result.exit_code or not result.cleanup_completed
+            or result.stdout != b"out-tail" or result.stderr != b"err-tail"
+            or output["stdout"] != result.stdout or output["stderr"] != result.stderr):
+        raise RuntimeError(f"MXC streamed output mismatch: {result.reason}; {output!r}")
+
+
 def wait_job(client, job_id):
     from hypershell.result import Result
 
@@ -497,6 +525,8 @@ def main() -> int:
                 echoed = sdk.run([*shell, BINARY_PAYLOAD], cwd=workspace, stdin=data)
                 if echoed.exit_code or echoed.stdout != data or not echoed.cleanup_completed:
                     raise RuntimeError("SDK binary stdio round-trip failed")
+                if mxc_profile:
+                    verify_mxc_streaming(sdk, workspace, shell)
             # Agent-approved addition: a writable grant outside the profile,
             # with a profile read-only path nested inside it kept read-only.
             # The fixture is derived from the MXC profile, so like the other

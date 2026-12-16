@@ -60,6 +60,22 @@ pub(crate) fn start(job: &Job, payload: Vec<u8>, stdin: &Option<Vec<u8>>) -> io:
     Ok(helper)
 }
 
+// The helper's stdout can buffer partial lines. Forward each read before
+// blocking for more input so callers can react to prompts without a newline.
+fn relay(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        output.write_all(&buffer[..n])?;
+        output.flush()?;
+    }
+}
+
 pub fn run_helper() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut length = [0; 4];
@@ -94,10 +110,10 @@ pub fn run_helper() -> io::Result<()> {
             return output.flush();
         }
     };
-    let mut stdout = child
+    let stdout = child
         .take_stdout()
         .ok_or_else(|| io::Error::other("missing workload stdout"))?;
-    let mut stderr = child
+    let stderr = child
         .take_stderr()
         .ok_or_else(|| io::Error::other("missing workload stderr"))?;
     {
@@ -105,8 +121,8 @@ pub fn run_helper() -> io::Result<()> {
         output.write_all(&child.id().to_le_bytes())?;
         output.flush()?;
     }
-    let stdout = thread::spawn(move || io::copy(&mut stdout, &mut io::stdout()));
-    let stderr = thread::spawn(move || io::copy(&mut stderr, &mut io::stderr()));
+    let stdout = thread::spawn(move || relay(stdout, io::stdout()));
+    let stderr = thread::spawn(move || relay(stderr, io::stderr()));
     if let Some(mut pipe) = child.take_stdin() {
         thread::spawn(move || {
             let _ = pipe.write_all(&payload);
@@ -128,6 +144,32 @@ pub fn run_helper() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_flushes_each_binary_chunk_without_waiting_for_a_newline() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            flushed: Vec<usize>,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed.push(self.bytes.len());
+                Ok(())
+            }
+        }
+
+        let mut sink = Sink::default();
+        let input = b"first".as_slice().chain(b"\x00\xff".as_slice());
+        relay(input, &mut sink).unwrap();
+        assert_eq!(sink.bytes, b"first\x00\xff");
+        assert_eq!(sink.flushed, [5, 7]);
+    }
 
     #[test]
     fn preparation_limits_the_encoded_request_including_json_escapes() {

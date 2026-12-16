@@ -85,13 +85,69 @@ with Sandbox(profile="windows-tool-execution", workspace=Path(r"C:\work")) as sa
 
 在支持原生 deny-path 的 Windows MXC 宿主上，可向 `sandbox.run` 传入 `filesystem={"deny": ["C:/work/**/*.pem"]}`，限制本次任务访问准备时匹配的路径。任务级 glob 须使用本地盘符绝对路径。可在 `result.enforcement["details"]["filesystem_deny_globs"]` 查看各模式的匹配数量。详见 [Windows glob 拒绝规则](policy.md#windows-glob-拒绝规则)。
 
+## 流式输出
+
+在 Linux、macOS Seatbelt 和 Windows MXC 上，`Sandbox.run(..., on_output=callback)` 会在运行期间调用 `callback(stream, data)`。`stream` 为 `"stdout"` 或 `"stderr"`，`data` 是非空的 `bytes`。返回的 `Result` 仍包含预算内的完整输出。下面的 Linux 示例用 `-u` 让子进程立即刷新输出。
+
+```python
+import sys
+from tempfile import TemporaryDirectory
+from hypershell import Sandbox
+
+def display(stream, data):
+    target = sys.stdout.buffer if stream == "stdout" else sys.stderr.buffer
+    target.write(data)
+    target.flush()
+
+argv = ["/usr/bin/python3", "-u", "-c",
+        "import time; print('start'); time.sleep(1); print('end')"]
+with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
+    result = sandbox.run(argv, timeout=5, on_output=display)
+    print(result.exit_code)
+```
+
+需要后台运行、主动取消或重读时，使用 `Sandbox.start()`。它接受和 `run()` 相同的命令与任务选项，返回一个 `Job`。下面复用上面的 `argv` 和 `display`。
+
+```python
+with TemporaryDirectory() as workspace, Sandbox(workspace=workspace) as sandbox:
+    with sandbox.start(argv, timeout=5) as job:
+        for chunk in job.iter_output():
+            display(chunk.stream, chunk.data)
+        result = job.wait()
+        first_page = job.read_output(stdout_offset=0, stderr_offset=0)
+```
+
+| 方法 | 行为 |
+|---|---|
+| `job.read_output(timeout=0, max_bytes=65536)` | 返回 `OutputBatch`。等待时间以秒计，范围 0 到 1。两路数据合计最多读取 `max_bytes` 字节，范围 1 到 1048576。 |
+| `job.iter_output(max_bytes=65536)` | 从当前读取位置开始，依次产出 `OutputChunk(stream, data)`，直到两路输出都读完。 |
+| `job.wait()` | 等待执行结束，确认清理并核对已读取的字节，返回完整 `Result`。不改变读取位置。 |
+| `job.kill()` | 请求终止任务，可继续读取已捕获的内容，用 `wait()` 确认终态。 |
+| `job.close()` | 退出 `with` 时自动调用。仍在运行的任务会被取消，确认清理后释放任务和策略。 |
+
+`OutputBatch.stdout`、`stderr` 是本次读取的原始字节。`stdout_offset`、`stderr_offset` 是下次读取位置，SDK 自动保存。向 `read_output()` 显式传入其中一个或两个位置可以重读，成功后游标随之更新。两路都为空时仍可能有后续输出，先处理本批数据，再检查 `eof`。只有同一流内的字节顺序有保证。一个分块可能包含半个字符或多行文本，文本应用可以为两路分别使用增量解码器。
+
+流式读取使用 [job.output](protocol.md#增量读取输出)。子进程自身的缓冲可能延迟输出。读取不会增加 `max_output_bytes` 规定的累计额度。旧服务缺少该能力时，SDK 在提交流式任务前抛出 `HypershellError`，普通调用沿用原流程。
+
+`on_output` 必须是同步回调。协程函数、生成器函数和异步生成器函数会在提交前触发 `TypeError`。如果回调抛出异常，或调用后返回协程或生成器对象，SDK 会停止当前任务并确认清理。建议在回调里快速处理或转交数据。
+
+SDK 会核对重读位置上的字节与先前读取的内容，并在收到最终结果时检查已读取的所有片段。内容不一致时会抛出 `ProtocolError` 并关闭服务。`wait()` 成功后，直到关闭任务，`read_output()` 和 `iter_output()` 都直接从本地 `Result` 读取，无需再向服务发送请求。
+
+同一 `Sandbox` 的任务共享一条串行连接。只要有流式任务尚未取得最终结果，SDK 就将这条连接上每次 `job.wait` 的等待时间限制在 50 毫秒以内。在线读取时，`read_output(timeout=0)` 只要求服务端立即返回，仍可能需要等待前面的请求完成。
+
 ## 结果和生命周期
 
 `Result.stdout` 和 `Result.stderr` 为 `bytes`。`Result` 还包含 `instance_id`、`generation`、`document_hash` 和 `policy_hash`。前两项共同定位注册。后两项分别标识完整声明和本次准备的有效策略。正常退出和任务超时返回结果。准备、协议和清理错误抛出 `HypershellError` 或相应子类。
 
 `Sandbox` 在首次运行或进入上下文时启动一个自有服务。每次运行登记一份声明，并在任务确认清理后按顺序释放任务和注册。退出上下文或调用 `close()` 关闭自有服务并等待清理。连接中断时 SDK 关闭自有服务，避免重试可能已经提交的任务。未确认的清理以 `CleanupError` 报告。
 
+服务端明确拒绝策略或命令时，SDK 会释放本次已登记的策略，其他任务可继续运行。如果无法确认提交状态、响应身份或资源回收结果，SDK 仍会关闭整个服务。
+
 ## 执行 Python 任务
+
+支持 Python Worker 的后端可在 `Executor.run()`、`call()`、`submit()` 和 `run_async()` 中传入同步的 `on_output` 回调。`submit()` 和 `run_async()` 由 SDK 工作线程调用回调，若要更新 asyncio 对象，可用 `loop.call_soon_threadsafe()` 转交事件循环。`call()` 中的 Python 标准输出会被重定向到 stderr，stdout 用于 JSON 返回值。
+
+取消 `run_async()` 时，尚在排队的任务会被取消。已开始的任务会等当前同步回调返回，停止后续回调，并在工作线程中终止任务和确认清理。调用方等待清理完成后收到 `asyncio.CancelledError`，清理失败时会收到相应异常。
 
 ```python
 from pathlib import Path

@@ -3,10 +3,12 @@ use super::{
     input::stdin_file, internal_fd, launcher::pipe, resource_budget::ResourceBudget,
     terminal::TerminalLease, TerminalIo,
 };
+use hypershell_core::backend::{CapturedStream, OutputStream, TaskControl};
 use std::{
     fs::File,
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
+    sync::Arc,
 };
 
 pub(crate) struct OutputCapture {
@@ -16,11 +18,12 @@ pub(crate) struct OutputCapture {
     out_write: Option<OwnedFd>,
     err_write: Option<OwnedFd>,
     terminal: Option<TerminalIo>,
+    task: Option<Arc<TaskControl>>,
     limit: u64,
     stdout_limit: u64,
     stderr_limit: u64,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    pub stdout: CapturedStream,
+    pub stderr: CapturedStream,
     pub exceeded: bool,
 }
 
@@ -31,6 +34,7 @@ impl OutputCapture {
         budget: Option<ResourceBudget>,
         terminal: Option<&mut TerminalLease>,
         stdin: Option<&[u8]>,
+        task: Option<Arc<TaskControl>>,
     ) -> io::Result<Self> {
         let mut capture = Self {
             input: None,
@@ -39,6 +43,7 @@ impl OutputCapture {
             out_write: None,
             err_write: None,
             terminal: None,
+            task,
             limit,
             stdout_limit: budget
                 .and_then(|budget| budget.stdout_max)
@@ -46,8 +51,8 @@ impl OutputCapture {
             stderr_limit: budget
                 .and_then(|budget| budget.stderr_max)
                 .map_or(limit, |max| max.min(limit)),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+            stdout: CapturedStream::default(),
+            stderr: CapturedStream::default(),
             exceeded: false,
         };
         if let Some(lease) = terminal {
@@ -128,7 +133,8 @@ impl OutputCapture {
                 consumed += count;
                 let remaining = self.remaining(self.stdout.len(), self.stdout_limit);
                 let keep = count.min(remaining);
-                self.stdout.extend_from_slice(&bytes[..keep]);
+                self.stdout
+                    .append(None, OutputStream::Stdout, &bytes[..keep]);
                 terminal.retain_output(&bytes[..keep]);
                 if count > remaining {
                     self.exceeded = true;
@@ -137,24 +143,23 @@ impl OutputCapture {
             }
             return Ok(consumed);
         }
+        let task = self.task.as_deref();
         let mut consumed = 0;
         if let Some(fd) = &self.out_read {
             let remaining = self.remaining(self.stdout.len(), self.stdout_limit);
-            consumed += super::capture::drain(
-                fd.as_raw_fd(),
-                &mut self.stdout,
-                remaining,
-                &mut self.exceeded,
-            )?;
+            consumed +=
+                super::capture::drain(fd.as_raw_fd(), remaining, &mut self.exceeded, |bytes| {
+                    self.stdout.append(task, OutputStream::Stdout, bytes)
+                })?;
         }
         if !self.exceeded {
             if let Some(fd) = &self.err_read {
                 let remaining = self.remaining(self.stderr.len(), self.stderr_limit);
                 consumed += super::capture::drain(
                     fd.as_raw_fd(),
-                    &mut self.stderr,
                     remaining,
                     &mut self.exceeded,
+                    |bytes| self.stderr.append(task, OutputStream::Stderr, bytes),
                 )?;
             }
         }
@@ -200,14 +205,14 @@ mod tests {
             ..Default::default()
         };
         let budget = ResourceBudget::new(&resources).unwrap();
-        let mut capture = OutputCapture::new(true, 8, Some(budget), None, None).unwrap();
+        let mut capture = OutputCapture::new(true, 8, Some(budget), None, None, None).unwrap();
         let fds = capture.child_fds().unwrap();
         assert_eq!(
             unsafe { libc::write(fds[1], b"hello!".as_ptr().cast(), 6) },
             6
         );
         capture.pump().unwrap();
-        assert_eq!(capture.stdout, b"hello!");
+        assert_eq!(capture.stdout.len(), 6);
         assert!(!capture.exceeded);
         assert_eq!(
             unsafe { libc::write(fds[2], b"four".as_ptr().cast(), 4) },
@@ -216,14 +221,15 @@ mod tests {
         capture.pump().unwrap();
         assert!(capture.exceeded);
         assert_eq!(capture.stdout.len() + capture.stderr.len(), 8);
-        assert_eq!(capture.stderr, b"fo");
+        assert_eq!(capture.stdout.take_local(), b"hello!");
+        assert_eq!(capture.stderr.take_local(), b"fo");
     }
 
     #[test]
     fn terminal_mirror_obeys_lifetime_budget_even_after_drain() {
         let terminal = TerminalIo::new(24, 80).unwrap();
         let mut lease = terminal.claim().unwrap();
-        let mut capture = OutputCapture::new(true, 8, None, Some(&mut lease), None).unwrap();
+        let mut capture = OutputCapture::new(true, 8, None, Some(&mut lease), None, None).unwrap();
         let slave = capture.child_fds().unwrap()[1];
         assert_eq!(capture.child_fds().unwrap(), [slave; 3]);
         assert_eq!(
@@ -235,7 +241,7 @@ mod tests {
         assert_eq!(unsafe { libc::write(slave, b"ghi".as_ptr().cast(), 3) }, 3);
         capture.pump().unwrap();
         assert!(capture.exceeded);
-        assert_eq!(capture.stdout, b"abcdefgh");
+        assert_eq!(capture.stdout.take_local(), b"abcdefgh");
         assert_eq!(terminal.read_output(16), b"gh");
         assert!(capture.stderr.is_empty());
         capture.after_spawn();
@@ -247,7 +253,8 @@ mod tests {
     fn last_slave_close_is_terminal_eof_instead_of_launch_failure() {
         let terminal = TerminalIo::new(24, 80).unwrap();
         let mut lease = terminal.claim().unwrap();
-        let mut capture = OutputCapture::new(true, 128, None, Some(&mut lease), None).unwrap();
+        let mut capture =
+            OutputCapture::new(true, 128, None, Some(&mut lease), None, None).unwrap();
         capture.after_spawn();
         capture.finish().unwrap();
         assert!(terminal.is_finished());
@@ -256,7 +263,7 @@ mod tests {
 
     #[test]
     fn stdin_bytes_are_materialized_for_child_fd_zero() {
-        let capture = OutputCapture::new(true, 16, None, None, Some(b"hello")).unwrap();
+        let capture = OutputCapture::new(true, 16, None, None, Some(b"hello"), None).unwrap();
         let fd0 = capture.child_fds().unwrap()[0];
         let mut buf = [0_u8; 8];
         let count = unsafe { libc::read(fd0, buf.as_mut_ptr().cast(), buf.len()) };

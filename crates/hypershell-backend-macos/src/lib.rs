@@ -49,6 +49,10 @@ impl MacosBackend {
 }
 
 impl Backend for MacosBackend {
+    fn supports_output_streaming(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> BackendDescriptor {
         BackendDescriptor {
             id: BACKEND,

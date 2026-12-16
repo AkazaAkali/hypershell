@@ -17,7 +17,8 @@ def test_worker_count_type_and_range(workers):
 
 @pytest.fixture
 def recorded_jobs(monkeypatch):
-    def capture(self, fields):
+    def capture(self, fields, *, on_output=None, cancelled=None):
+        assert on_output is None
         return fields
 
     monkeypatch.setattr(Sandbox, "_run_job", capture)

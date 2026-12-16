@@ -92,8 +92,8 @@ class FakeClient:
                     "document_hash": DOCUMENT_HASH, "policy_hash": None}
         if kind == "job.run":
             assert fields["instance_id"] == INSTANCE_ID
-            assert fields["generation"] == self.generation
-            job_id = str(self.generation)
+            assert fields["generation"] in self.live_policies
+            job_id = str(fields["generation"])
             self.live_jobs.add(job_id)
             return {"type": "job.started", "job_id": job_id,
                     "generation": self.generation, "instance_id": INSTANCE_ID,
@@ -105,14 +105,14 @@ class FakeClient:
                 return {"type": "job.pending", "job_id": fields["job_id"],
                         "state": "running"}
             result = copy.deepcopy(self.done)
-            result["generation"] = self.generation
-            result["id"] = self.generation
+            result["generation"] = int(fields["job_id"])
+            result["id"] = int(fields["job_id"])
             return done_response(fields["job_id"], result)
         if kind == "job.forget":
             self.live_jobs.remove(fields["job_id"])
             return {"type": "job.forgotten", "job_id": fields["job_id"]}
         if kind == "policy.forget":
-            assert not self.live_jobs, "forget jobs before their policy"
+            assert str(fields["generation"]) not in self.live_jobs, "forget jobs before their policy"
             self.live_policies.remove(fields["generation"])
             assert fields["instance_id"] == INSTANCE_ID
             return {"type": "policy.forgotten", "instance_id": INSTANCE_ID, "generation": fields["generation"]}
@@ -248,19 +248,18 @@ def test_bad_output_limit_is_rejected_before_ipc(limit):
         assert not client.calls and not client.closed
 
 
-def test_runtime_rejection_closes_service_and_prevents_reuse():
-    sandbox = Sandbox()
-    sandbox.__enter__()
-    client = FakeClient.instances[0]
-    client.failure = ("policy.register", HypershellError(
-        "invalid v1 declaration", code="policy_rejected", exit_code=126))
-    with pytest.raises(HypershellError) as caught:
-        sandbox.run(["/bin/true"])
-    assert caught.value.code == "policy_rejected"
-    assert caught.value.exit_code == 126
-    assert client.closed
-    with pytest.raises(HypershellError):
-        sandbox.run(["/bin/true"])
+def test_registration_rejection_leaves_service_reusable():
+    with Sandbox() as sandbox:
+        client = FakeClient.instances[0]
+        client.failure = ("policy.register", HypershellError(
+            "invalid v1 declaration", code="policy_rejected", exit_code=126))
+        with pytest.raises(HypershellError) as caught:
+            sandbox.run(["/bin/true"])
+        assert caught.value.code == "policy_rejected"
+        assert caught.value.exit_code == 126
+        assert not client.closed and not client.live_policies
+        client.failure = None
+        assert sandbox.run(["/bin/true"]).ok
 
 
 @pytest.mark.parametrize("operation,field,value", [

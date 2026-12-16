@@ -18,8 +18,9 @@ if sys.platform == "darwin":
         raise RuntimeUnavailable(str(exc)) from exc
 
 from .executor import Executor
+from .job import Job, OutputBatch, OutputChunk
 from .result import Result
 from .sandbox import Sandbox
 
-__all__ = ["__version__", "Sandbox", "Executor", "Result", "HypershellError",
-           "ProtocolError", "RuntimeUnavailable", "CleanupError"]
+__all__ = ["__version__", "Sandbox", "Executor", "Job", "OutputBatch", "OutputChunk",
+           "Result", "HypershellError", "ProtocolError", "RuntimeUnavailable", "CleanupError"]

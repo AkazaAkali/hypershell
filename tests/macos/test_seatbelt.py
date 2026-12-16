@@ -219,6 +219,37 @@ class SeatbeltTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.stderr)
             self.assertEqual(result.stdout, b"one argument\n")
 
+    def test_no_fork_job_streams_both_pipes_before_exit(self):
+        from unittest.mock import patch
+
+        from hypershell import Sandbox
+        from hypershell.client import Client
+
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        policy = self.root / "stream.toml"
+        policy.write_text(source.replace("[execution]", "[execution]\nallow_child_processes = false"))
+        # /bin/sh may emit a Seatbelt denial for /private/var/select/sh on stderr.
+        # Run bash directly and use only builtins until the reader signals release.
+        # Keep both ends open so the test can signal before bash enters read.
+        fifo = self.root / "release"
+        os.mkfifo(fifo)
+        release = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, release)
+        script = "printf out; printf err >&2; read -r signal < release && printf tail"
+        argv = ["/bin/bash", "--noprofile", "--norc", "-c", script]
+        seen = {"stdout": bytearray(), "stderr": bytearray()}
+        with patch("hypershell.sandbox.Client", lambda: Client(binary=RUNTIME)):
+            with Sandbox.from_file(policy, workspace=self.root) as sandbox:
+                with sandbox.start(argv, timeout=5) as job:
+                    for chunk in job.iter_output():
+                        seen[chunk.stream].extend(chunk.data)
+                        if seen["stdout"] == b"out" and seen["stderr"] == b"err":
+                            os.write(release, b"go\n")
+                    result = job.wait()
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual((result.stdout, result.stderr), (b"outtail", b"err"))
+        self.assertEqual((seen["stdout"], seen["stderr"]), (result.stdout, result.stderr))
+
     def test_sandbox_refuses_unsupported_isolation_and_closes_cleanly(self):
         from unittest.mock import patch
 

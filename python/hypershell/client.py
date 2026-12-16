@@ -36,6 +36,7 @@ _RESPONSE_TYPES = {
     "policy.register": {"policy_ok"},
     "policy.forget": {"policy.forgotten"},
     "job.run": {"job.started"},
+    "job.output": {"job.output"},
     "job.wait": {"job.pending", "job.done"},
     "job.kill": {"job.killed"},
     "job.list": {"job.list"},
@@ -44,7 +45,10 @@ _RESPONSE_TYPES = {
     "pool.ensure": {"pool.ready"},
     "pool.drop": {"pool.dropped"},
 }
-REQUIRED_FEATURES = frozenset({"exec"} | (_RESPONSE_TYPES.keys() - {"hello", "pool.ensure", "pool.drop"}))
+# Older proto=3 services can still run jobs without incremental output.
+REQUIRED_FEATURES = frozenset({"exec"} | (
+    _RESPONSE_TYPES.keys() - {"hello", "pool.ensure", "pool.drop", "job.output"}
+))
 
 
 def bundled_runtime_path() -> Path:

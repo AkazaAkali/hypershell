@@ -443,10 +443,106 @@ fn stdio_hello_reports_the_frozen_version_and_clean_eof_exits() {
     expect_type(&response, "hello_ok");
     assert_eq!(response["proto"], 3);
     assert!(response["version"].as_str().is_some());
-    assert!(response["features"].is_array());
+    assert!(response["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("job.output")));
     assert!(response["probe"].is_object());
     server.client.take();
     assert_eq!(server.wait().code(), Some(0), "{}", server.diagnostics());
+    fixture.clean(server.child.id());
+}
+
+#[test]
+fn output_can_be_read_before_exit_and_replayed_until_forget() {
+    // Exercise the real service even on hosts without a delegated cgroup.
+    if unsafe { libc::geteuid() } == 0
+        || ["namespace_ok", "nnp_ok", "seccomp_ok"]
+            .iter()
+            .any(|key| probe()[*key] != true)
+    {
+        assert!(std::env::var_os("HYPERSHELL_REQUIRE_SERVE_CGROUP").is_none());
+        eprintln!("SKIP reason=requires ordinary-user isolation");
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut server = Server::stdio(&fixture);
+    let client = server.client();
+    expect_type(&client.hello(), "hello_ok");
+    let mut source: toml::Table = PROFILE.parse().unwrap();
+    source["resources"] = toml::Value::Table(
+        "mode='external'\nwall_time='15s'\nstdout_max='1MiB'\nstderr_max='1MiB'"
+            .parse()
+            .unwrap(),
+    );
+    let policy = Registration::from_reply(&client.request(json!({
+        "type":"policy.register", "source":toml::to_string(&source).unwrap(), "workspace":fixture.root
+    })));
+    let started = client.request(json!({
+        "type":"job.run", "instance_id":policy.instance_id, "generation":policy.generation,
+        "stream_output":true, "argv":["/bin/sh","-c",
+            "printf out; printf err >&2; while [ ! -f release ]; do sleep 0.02; done; printf '\\000\\377'"]
+    }));
+    expect_type(&started, "job.started");
+    let job = Started {
+        id: started["job_id"].as_str().unwrap().to_owned(),
+        policy_hash: started["policy_hash"].as_str().unwrap().to_owned(),
+    };
+    let mut request = json!({"type":"job.output", "job_id":job.id, "timeout_ms":500});
+    let deadline = Instant::now() + Duration::from_secs(7);
+    loop {
+        let page = client.request(request.clone());
+        expect_type(&page, "job.output");
+        assert_eq!(page["eof"], false, "{page}");
+        assert_eq!(page["job_id"], job.id);
+        request["stdout_offset"] = page["stdout_offset"].clone();
+        request["stderr_offset"] = page["stderr_offset"].clone();
+        if page["stdout_offset"] == 3 && page["stderr_offset"] == 3 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no live output: {page}");
+    }
+    let replay = client.request(json!({"type":"job.output", "job_id":job.id}));
+    assert_eq!(replay["stdout"], "b3V0");
+    assert_eq!(replay["stderr"], "ZXJy");
+    request["timeout_ms"] = 10.into();
+    let empty = client.request(request.clone());
+    assert_eq!(empty["stdout"], "");
+    assert_eq!(empty["stderr"], "");
+    assert_eq!(empty["eof"], false);
+    expect_error(
+        &client.request(json!({"type":"job.output", "job_id":job.id, "stdout_offset":4})),
+        "invalid_request",
+    );
+    expect_type(
+        &client.request(json!({"type":"job.wait", "job_id":job.id, "timeout_ms":0})),
+        "job.pending",
+    );
+    fs::write(fixture.root.join("release"), []).unwrap();
+    let result = done(client, &policy, &job);
+    assert_eq!(result["stdout"], "b3V0AP8=");
+    assert_eq!(result["stderr"], "ZXJy");
+    request["max_bytes"] = 1.into();
+    let page = client.request(request.clone());
+    assert_eq!(page["stdout"], "AA==");
+    assert_eq!(page["eof"], false);
+    request["stdout_offset"] = page["stdout_offset"].clone();
+    let tail = client.request(request.clone());
+    assert_eq!(tail["stdout"], "/w==");
+    assert_eq!(tail["eof"], true);
+    expect_type(
+        &client.request(json!({"type":"job.forget", "job_id":job.id})),
+        "job.forgotten",
+    );
+    expect_error(&client.request(request), "unknown_job");
+    let plain = run(client, &policy, "printf plain");
+    expect_error(
+        &client.request(json!({"type":"job.output", "job_id":plain.id})),
+        "invalid_request",
+    );
+    assert_eq!(done(client, &policy, &plain)["stdout"], "cGxhaW4=");
+    server.client.take();
+    assert_eq!(server.wait().code(), Some(0));
     fixture.clean(server.child.id());
 }
 
@@ -585,6 +681,9 @@ fn register_and_run_reject_invalid_declarations_unknown_instances_and_job_fields
         json!({"type":"policy.register", "snapshot":{"version":1,"generation":999}}),
         json!({"type":"job.run", "generation":999, "argv":["/bin/true"]}),
         json!({"type":"job.wait", "job_id":"not-issued", "timeout_ms":1001}),
+        json!({"type":"job.output", "job_id":"not-issued", "timeout_ms":1001}),
+        json!({"type":"job.output", "job_id":"not-issued", "max_bytes":0}),
+        json!({"type":"job.output", "job_id":"not-issued", "max_bytes":1048577}),
     ] {
         expect_type(&server.client().request(request), "error");
     }

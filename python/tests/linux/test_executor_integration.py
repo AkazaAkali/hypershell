@@ -148,6 +148,21 @@ def test_timeout_and_output_budget_clean_up_one_use_workers(unprivileged_executi
     assert_reaped(limited)
 
 
+def test_streamed_workers_keep_independent_output_budgets(unprivileged_execution):
+    streams = [bytearray(), bytearray()]
+    with Executor(workspace=unprivileged_execution["root"], workers=2) as executor:
+        jobs = [
+            executor.submit(code=f"print({char!r} * 65536)", max_output_bytes=64,
+                            on_output=lambda stream, data, output=output: output.extend(data))
+            for char, output in zip(("a", "b"), streams)
+        ]
+        for job, output, char in zip(jobs, streams, (b"a", b"b")):
+            result = job.result(timeout=10)
+            assert result.reason["kind"] == "output_limit"
+            assert output == result.stdout == char * 64
+            assert_reaped(result)
+
+
 def test_startup_denial_never_runs_worker_user_code(unprivileged_execution):
     root = unprivileged_execution["root"]
     with Executor(workspace=root) as executor:

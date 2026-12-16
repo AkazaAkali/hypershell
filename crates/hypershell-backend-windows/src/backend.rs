@@ -7,8 +7,9 @@ use super::{
 };
 use hypershell_core::{
     backend::{
-        Backend, BackendDescriptor, BackendProbe, Boundary, ControlSupport, PreparationReport,
-        PreparedTask, TaskControl, TaskOutcome, TaskStop, EXPANSION_CONTROL,
+        Backend, BackendDescriptor, BackendProbe, Boundary, CapturedStream, ControlSupport,
+        OutputStream, PreparationReport, PreparedTask, TaskControl, TaskOutcome, TaskStop,
+        EXPANSION_CONTROL,
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
     policy::v1::{
@@ -22,6 +23,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     io::Read,
+    os::windows::io::AsRawHandle,
     path::{Component, Path, PathBuf, Prefix},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -343,6 +345,10 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn supports_output_streaming(&self) -> bool {
+        true
+    }
+
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
         let native = capabilities()?;
         let mut details = json!({
@@ -594,10 +600,13 @@ fn capture(
     limit: usize,
     exceeded: Arc<AtomicBool>,
     budget: Arc<AtomicUsize>,
-    handshake: Option<Arc<TaskControl>>,
+    control: Arc<TaskControl>,
+    stream: OutputStream,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
-        if let Some(control) = handshake {
+        // The helper's stdout starts with a PID or a launch diagnostic.
+        // Neither is workload output or counts against its byte budget.
+        if matches!(stream, OutputStream::Stdout) {
             let mut pid = [0; 4];
             if let Err(error) = pipe.read_exact(&mut pid) {
                 return if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -617,12 +626,12 @@ fn capture(
             }
             control.mark_started(pid);
         }
-        let mut captured = Vec::new();
+        let mut captured = CapturedStream::default();
         let mut buffer = [0; 8192];
         loop {
             let n = pipe.read(&mut buffer)?;
             if n == 0 {
-                return Ok(captured);
+                return Ok(captured.take_local());
             }
             let requested = n.min(limit.saturating_sub(captured.len()));
             let mut remaining = budget.load(Ordering::Acquire);
@@ -638,12 +647,48 @@ fn capture(
                 }
             }
             let keep = remaining.min(requested);
-            captured.extend_from_slice(&buffer[..keep]);
             if keep < n {
                 exceeded.store(true, Ordering::Release);
             }
+            if keep > 0 {
+                captured.append(Some(&control), stream, &buffer[..keep]);
+            }
         }
     })
+}
+
+type PipeReader = thread::JoinHandle<io::Result<Vec<u8>>>;
+
+// Dropping the job may close the last pipe writers even when termination could
+// not be confirmed. Give both readers a shared grace period to collect the tail.
+// If a writer survives, cancel pending synchronous reads without blocking forever.
+fn drain_after_failure(readers: [&PipeReader; 2], grace: Duration) -> [bool; 2] {
+    let start = Instant::now();
+    let mut incomplete = [false; 2];
+    loop {
+        let pending = readers.map(|reader| !reader.is_finished());
+        if !pending.contains(&true) {
+            break;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= grace {
+            for (i, reader) in readers.iter().enumerate() {
+                if pending[i] {
+                    incomplete[i] = true;
+                    // SAFETY: this is a live handle to our dedicated capture thread.
+                    // Retry if cancellation raced with the next read.
+                    unsafe {
+                        windows_sys::Win32::System::IO::CancelSynchronousIo(reader.as_raw_handle());
+                    }
+                }
+            }
+            if elapsed >= grace + Duration::from_millis(100) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    incomplete
 }
 
 impl PreparedTask for Prepared {
@@ -693,14 +738,16 @@ impl PreparedTask for Prepared {
             per_stream(self.stdout_max),
             Arc::clone(&exceeded),
             Arc::clone(&budget),
-            Some(Arc::clone(&control)),
+            Arc::clone(&control),
+            OutputStream::Stdout,
         );
         let stderr = capture(
             stderr,
             per_stream(self.stderr_max),
             Arc::clone(&exceeded),
             budget,
-            None,
+            Arc::clone(&control),
+            OutputStream::Stderr,
         );
         let mut reason = loop {
             if let Some(stop) = control.stop_reason() {
@@ -740,22 +787,34 @@ impl PreparedTask for Prepared {
         };
         let drained = job.terminate_and_confirm(Duration::from_secs(5));
         drop(job);
-        let collect = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
-            if drained.is_err() && !reader.is_finished() {
-                return Ok(Vec::new());
+        let [out_incomplete, err_incomplete] = if drained.is_err() {
+            drain_after_failure([&stdout, &stderr], Duration::from_millis(200))
+        } else {
+            [false; 2]
+        };
+        let collect = |reader: PipeReader, incomplete: bool| {
+            if incomplete {
+                // The core seals the published prefix. Cancellation can fail if
+                // the reader is not in a system call, so never join a stuck reader.
+                if !reader.is_finished() {
+                    return Ok(Vec::new());
+                }
+                // A read may have reached EOF just as cancellation was issued.
+                return Ok(reader.join().ok().and_then(Result::ok).unwrap_or_default());
             }
             reader
                 .join()
                 .map_err(|_| io::Error::other("MXC pipe reader panicked"))?
         };
-        let stdout = collect(stdout);
+        let stdout = collect(stdout, out_incomplete);
+        let stderr = collect(stderr, err_incomplete);
         let pid = control.started_pid();
         let (stdout, launch_error) = match stdout {
             Ok(output) => (output, None),
             Err(error) if pid.is_none() => (Vec::new(), Some(error.to_string())),
             Err(error) => return Err(error.into()),
         };
-        let stderr = collect(stderr)?;
+        let stderr = stderr?;
         if matches!(reason, TerminationReason::Exited { .. }) {
             if pid.is_none() {
                 reason = TerminationReason::RuntimeError {
@@ -766,6 +825,10 @@ impl PreparedTask for Prepared {
             } else if exceeded.load(Ordering::Acquire) {
                 reason = TerminationReason::OutputLimit;
             }
+        }
+        let mut details = json!({"job_drain_confirmed": drained.is_ok()});
+        if out_incomplete || err_incomplete {
+            details["output_drain_confirmed"] = json!(false);
         }
         let cleanup_completed = drained.is_ok() && remove_scratch(&self.scratch).is_ok();
         let exit_code = reason.lifecycle_exit_code();
@@ -778,7 +841,94 @@ impl PreparedTask for Prepared {
             elapsed: started.elapsed(),
             queue_duration: Duration::ZERO,
             cleanup_completed,
-            details: json!({"job_drain_confirmed": drained.is_ok()}),
+            details,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_cleanup_accepts_finished_readers_and_bounds_stalled_ones() {
+        let complete = thread::spawn(|| Ok(b"tail".to_vec()));
+        let (release, wait) = std::sync::mpsc::channel();
+        let stalled = thread::spawn(move || {
+            let _ = wait.recv();
+            Ok(Vec::new())
+        });
+        let start = Instant::now();
+        let incomplete = drain_after_failure([&complete, &stalled], Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        release.send(()).unwrap();
+        stalled.join().unwrap().unwrap();
+        assert_eq!(incomplete, [false, true]);
+        assert_eq!(complete.join().unwrap().unwrap(), b"tail");
+        assert!(elapsed >= Duration::from_millis(200));
+        assert!(elapsed < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn failed_cleanup_cancels_a_pipe_read_while_the_writer_is_open() {
+        use std::os::windows::io::FromRawHandle;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+
+        let (mut read, mut write) = (null_mut(), null_mut());
+        // SAFETY: CreatePipe initializes two owned handles on success.
+        let (mut pipe, writer) = unsafe {
+            assert_ne!(CreatePipe(&mut read, &mut write, null(), 0), 0);
+            (
+                fs::File::from_raw_handle(read),
+                fs::File::from_raw_handle(write),
+            )
+        };
+        let (started, ready) = std::sync::mpsc::channel();
+        let blocked = thread::spawn(move || {
+            started.send(()).unwrap();
+            pipe.read_exact(&mut [0u8]).map(|_| Vec::new())
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let other = thread::spawn(|| Ok(Vec::new()));
+        let incomplete = drain_after_failure([&blocked, &other], Duration::from_millis(50));
+        let stopped = blocked.is_finished();
+        drop(writer);
+        other.join().unwrap().unwrap();
+        assert!(incomplete[0]);
+        assert!(stopped);
+        assert!(blocked.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn capture_excludes_helper_metadata_and_limits_both_streams() {
+        let control = Arc::new(TaskControl::new(None, 5, false));
+        let budget = Arc::new(AtomicUsize::new(control.output_limit()));
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let read = |stream, data: &'static [u8], limit| {
+            capture(
+                data,
+                limit,
+                Arc::clone(&exceeded),
+                Arc::clone(&budget),
+                Arc::clone(&control),
+                stream,
+            )
+            .join()
+            .unwrap()
+        };
+        let error = read(OutputStream::Stdout, b"\0\0\0\0failed", 2).unwrap_err();
+        assert_eq!(error.to_string(), "failed");
+        assert_eq!(control.started_pid(), None);
+        assert_eq!(budget.load(Ordering::Acquire), 5);
+
+        let out = read(OutputStream::Stdout, b"*\0\0\0abc", 2).unwrap();
+        assert_eq!(control.started_pid(), Some(42));
+        assert_eq!(out, b"ab");
+        assert!(exceeded.swap(false, Ordering::AcqRel));
+        let err = read(OutputStream::Stderr, b"\0\xffcd", 4).unwrap();
+        assert_eq!(err, b"\0\xffc");
+        assert!(exceeded.load(Ordering::Acquire));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
     }
 }
