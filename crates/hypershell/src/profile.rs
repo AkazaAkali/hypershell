@@ -7,8 +7,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hypershell_core::policy::{
-    CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration, PolicyError,
-    PolicySnapshot, DEFAULT_PROFILE,
+    v1::PATH_VARIABLES, CompileContext, JobRestrictions, PolicyCompiler, PolicyDeclaration,
+    PolicyError, PolicySnapshot, DEFAULT_PROFILE,
 };
 use serde::Serialize;
 
@@ -347,6 +347,7 @@ pub fn init(
     let target = directory.join(format!("{name}.toml"));
 
     let (from_name, source, origin) = source(&selector)?;
+    let template = parse_template(&source)?;
     // Two bindings, two lives. ${WORKSPACE} is the task directory the payload
     // works in: it stays runtime-bound (the launch directory, or an explicit
     // --workspace) unless the user pins it to a literal at init. ${AGENT_ROOT}
@@ -377,8 +378,8 @@ pub fn init(
             ));
             Some(path)
         }
-        None => match template_agent_root(&source) {
-            Some(hint) => match expand_home(&hint) {
+        None => match template_agent_root(&template) {
+            Some(hint) => match expand_home(hint) {
                 Some(path) if path.is_absolute() => {
                     if path.exists() {
                         notes.push(format!(
@@ -409,22 +410,14 @@ pub fn init(
             None => None,
         },
     };
-    let workspace_binding = workspace
-        .as_deref()
-        .map(|path| escape_binding_path(path, "--workspace"))
-        .transpose()?;
-    let agent_root_binding = agent_root
-        .as_deref()
-        .map(|path| escape_binding_path(path, "--agent-root"))
-        .transpose()?;
-    let bindings = [
-        ("${WORKSPACE}", workspace_binding.as_deref()),
-        ("${AGENT_ROOT}", agent_root_binding.as_deref()),
-    ]
-    .into_iter()
-    .filter_map(|(placeholder, value)| value.map(|value| (placeholder, value)))
-    .collect::<Vec<_>>();
-    let source = bind_placeholders(&source, &bindings);
+    let mut bindings = Vec::new();
+    if let Some(path) = &workspace {
+        bindings.push(("${WORKSPACE}", binding_text(path, "--workspace")?));
+    }
+    if let Some(path) = &agent_root {
+        bindings.push(("${AGENT_ROOT}", binding_text(path, "--agent-root")?));
+    }
+    let source = bind_template(&template, &bindings)?;
     let (rendered, self_contained) = render_named_template(&source, &name)?;
 
     {
@@ -460,6 +453,92 @@ pub fn init(
     })
 }
 
+/// Only environment values are expanded again at launch. Bind everything
+/// outside their source spans as raw TOML, including comments and exec rules.
+fn bind_template(
+    template: &toml_edit::ImDocument<&str>,
+    bindings: &[(&str, &str)],
+) -> Result<String, Error> {
+    let source = template.raw();
+    let Some(env) = template
+        .get("identity")
+        .and_then(|identity| identity.get("environment"))
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return Ok(bind_placeholders(source, bindings));
+    };
+    let mut values = env
+        .iter()
+        .filter_map(|(_, value)| Some((value.span()?, value.as_str()?)))
+        .filter(|(_, text)| bindings.iter().any(|(key, _)| text.contains(key)))
+        .collect::<Vec<_>>();
+    values.sort_unstable_by_key(|(span, _)| span.start);
+    let mut rendered = String::with_capacity(source.len());
+    let mut start = 0;
+    for (span, text) in values {
+        rendered.push_str(&bind_placeholders(&source[start..span.start], bindings));
+        start = span.end;
+        let bound = bind_environment(text, bindings)?;
+        if bound == text {
+            rendered.push_str(&source[span]);
+        } else {
+            write!(rendered, "\"{}\"", escape_string(&bound))
+                .expect("writing to a String cannot fail");
+        }
+    }
+    rendered.push_str(&bind_placeholders(&source[start..], bindings));
+    Ok(rendered)
+}
+
+// Escape each complete literal run, including references formed at a path
+// boundary. An unbound variable must remain active in the generated profile.
+fn bind_environment(text: &str, bindings: &[(&str, &str)]) -> Result<String, Error> {
+    let mut result = String::new();
+    let mut literal = String::new();
+    let mut start = 0;
+    for (offset, _) in text.match_indices("${") {
+        let Some((name, _)) = text[offset + 2..].split_once('}') else {
+            break;
+        };
+        if !PATH_VARIABLES.contains(&name) {
+            continue;
+        }
+        let prefix = &text[start..offset];
+        start = offset + name.len() + 3;
+        let token = &text[offset..start];
+        if let Some(prefix) = prefix.strip_suffix('$') {
+            literal.push_str(prefix);
+            literal.push_str(token);
+            continue;
+        }
+        literal.push_str(prefix);
+        if let Some((_, path)) = bindings.iter().find(|(key, _)| *key == token) {
+            literal.push_str(path);
+        } else {
+            if literal.ends_with('$') {
+                return Err(Error::Rejected(format!(
+                    "profile init cannot preserve a literal '$' immediately before deferred {token} in identity.environment"
+                )));
+            }
+            result.push_str(&escape_environment_literal(std::mem::take(&mut literal)));
+            result.push_str(token);
+        }
+    }
+    literal.push_str(&text[start..]);
+    result.push_str(&escape_environment_literal(literal));
+    Ok(result)
+}
+
+fn escape_environment_literal(mut text: String) -> String {
+    if text.contains("${") {
+        for name in PATH_VARIABLES {
+            let token = format!("${{{name}}}");
+            text = text.replace(&token, &format!("${token}"));
+        }
+    }
+    text
+}
+
 /// Substitute template placeholders in one scan.
 ///
 /// A binding value is literal text, not another template. Replacing one
@@ -482,7 +561,7 @@ fn bind_placeholders(source: &str, bindings: &[(&str, &str)]) -> String {
             break;
         };
         rendered.push_str(&rest[..index]);
-        rendered.push_str(value);
+        rendered.push_str(&escape_string(value));
         rest = &rest[index + placeholder.len()..];
     }
     rendered
@@ -498,14 +577,13 @@ fn bind_absolute(path: &OsStr, flag: &str) -> Result<std::path::PathBuf, Error> 
     Ok(path.to_path_buf())
 }
 
-/// The template's declared conventional `${WORKSPACE}` root, if any.
-fn template_agent_root(source: &str) -> Option<String> {
-    let value: toml::Value = toml::from_str(source).ok()?;
-    value
-        .get("metadata")?
-        .get("agent_root")?
-        .as_str()
-        .map(str::to_owned)
+fn parse_template(source: &str) -> Result<toml_edit::ImDocument<&str>, Error> {
+    toml_edit::ImDocument::parse(source)
+        .map_err(|error| Error::Rejected(format!("cannot parse source profile TOML: {error}")))
+}
+
+fn template_agent_root(template: &toml_edit::Table) -> Option<&str> {
+    template.get("metadata")?.get("agent_root")?.as_str()
 }
 
 /// Expand a leading `~` or `~/` against the invoking user's home.
@@ -518,14 +596,7 @@ fn expand_home(hint: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join(rest))
 }
 
-/// Escape a trusted binding path for insertion inside a TOML basic string.
-///
-/// `profile init` replaces `${WORKSPACE}`/`${AGENT_ROOT}` textually so every
-/// occurrence (including the commented template options) keeps its source
-/// formatting. The inserted bytes must therefore be TOML string content, not
-/// TOML source: a backslash in a Linux path is a literal backslash, not the
-/// start of `\t`/`\u` escape, and a quote must not close the value early.
-fn escape_binding_path(path: &Path, flag: &str) -> Result<String, Error> {
+fn binding_text<'a>(path: &'a Path, flag: &str) -> Result<&'a str, Error> {
     let text = path
         .to_str()
         .ok_or_else(|| Error::Rejected(format!("profile init {flag} requires a UTF-8 path")))?;
@@ -534,6 +605,10 @@ fn escape_binding_path(path: &Path, flag: &str) -> Result<String, Error> {
             "profile init {flag} cannot contain NUL"
         )));
     }
+    Ok(text)
+}
+
+fn escape_string(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -551,7 +626,7 @@ fn escape_binding_path(path: &Path, flag: &str) -> Result<String, Error> {
             character => escaped.push(character),
         }
     }
-    Ok(escaped)
+    escaped
 }
 
 fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Error> {
@@ -560,9 +635,7 @@ fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Err
     // and change only the metadata.name value node. A full parse/serialize
     // round-trip would silently drop every comment, including the documented
     // HERMES_HOME option and the agent-gateway warning in the header.
-    let mut document: toml_edit::DocumentMut = source
-        .parse()
-        .map_err(|error| Error::Rejected(format!("cannot parse source profile TOML: {error}")))?;
+    let mut document = parse_template(source)?.into_mut();
     document["metadata"]["name"] = toml_edit::value(name);
     let mut rendered = document.to_string();
     if !rendered.ends_with('\n') {
@@ -574,7 +647,20 @@ fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Err
 
 #[cfg(test)]
 mod tests {
-    use super::bind_placeholders;
+    use super::{bind_placeholders, bind_template, parse_template};
+
+    #[test]
+    fn environment_binding_preserves_escapes_and_deferred_variables() {
+        let template = parse_template(
+            r#"identity.environment = { DIR = "${WORKSPACE}:$${WORKSPACE}:${AGENT_ROOT}" }"#,
+        )
+        .unwrap();
+        let bindings = [("${WORKSPACE}", "/tmp/${SANDBOX_TMP}/${OTHER}")];
+        assert_eq!(
+            bind_template(&template, &bindings).unwrap(),
+            r#"identity.environment = { DIR = "/tmp/$${SANDBOX_TMP}/${OTHER}:$${WORKSPACE}:${AGENT_ROOT}" }"#
+        );
+    }
 
     #[test]
     fn inserted_binding_text_is_not_scanned_for_another_placeholder() {

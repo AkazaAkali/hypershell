@@ -772,6 +772,84 @@ esac"#,
 }
 
 #[test]
+fn profile_init_keeps_bound_environment_paths_literal_at_runtime() {
+    let fixture = Fixture::new();
+    let script = r#"printf "%s %s" "$JOB_DIR" "$ENCODED""#;
+    let template = POLICY
+        .replace("${WORKSPACE}", fixture.workspace.to_str().unwrap())
+        .replace(
+            "[identity.environment]",
+            r#"[identity.environment]
+JOB_DIR = '${WORKSPACE}:${AGENT_ROOT}'
+ENCODED = "\u0024{WORKSPACE}:\u0024${AGENT_ROOT}""#,
+        )
+        .replace(
+            "default = \"allow\"\nallowlist = []",
+            &format!(
+                r#"default = "deny"
+allowlist = [["/bin/sh", "-c", '{script}', "sh", "\u0024{{WORKSPACE}}"]]"#
+            ),
+        );
+    let workspace = r#"/tmp/a"b'c\dir${AGENT_ROOT}"#;
+    let agent = "/tmp/agent-${WORKSPACE}";
+    let args = ["--workspace", workspace, "--agent-root", agent];
+    code(&init_env_profile(&fixture, &template, &args), 0);
+    let check = fixture
+        .command()
+        .args(["policy", "check", "envtest", "--json"])
+        .output()
+        .unwrap();
+    code(&check, 0);
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["missing_bindings"], serde_json::json!([]));
+
+    let Some(_) = kernel() else { return };
+    let run = |arg: &str| {
+        fixture
+            .command()
+            .args(["run", "--profile", "envtest", "--"])
+            .args(["/bin/sh", "-c", script, "sh", arg])
+            .output()
+            .unwrap()
+    };
+    // The encoded argument in the allowlist must remain literal.
+    let denied = run(workspace);
+    code(&denied, 126);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("exec_rules.default"));
+    let output = run("${WORKSPACE}");
+    code(&output, 0);
+    let expected = format!("{workspace}:{agent} {workspace}:${{AGENT_ROOT}}");
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn profile_init_rejects_a_dollar_before_a_deferred_variable() {
+    let fixture = Fixture::new();
+    let template = POLICY.replace(
+        "[identity.environment]",
+        "[identity.environment]\nJOB_DIR = \"${AGENT_ROOT}${WORKSPACE}\"",
+    );
+    let output = init_env_profile(&fixture, &template, &["--agent-root", "/tmp/root$"]);
+    code(&output, 126);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("${WORKSPACE}"));
+    assert!(!fixture
+        .root
+        .join("config/hypershell/profiles/envtest.toml")
+        .exists());
+}
+
+fn init_env_profile(fixture: &Fixture, template: &str, args: &[&str]) -> Output {
+    fs::write(&fixture.policy, template).unwrap();
+    fixture
+        .command()
+        .args(["profile", "init", "envtest", "--from"])
+        .arg(&fixture.policy)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
 fn builtin_python_profile_executes_python_on_a_delegated_host() {
     let Some(_) = kernel() else { return };
     let fixture = Fixture::new();
