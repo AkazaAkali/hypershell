@@ -7,7 +7,7 @@ import os
 import ntpath
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .client import Client
@@ -192,6 +192,8 @@ class Sandbox:
         self._closed = False
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
+        # Serialize stream starts with job.wait. Always acquire before _state_lock.
+        self._stream_lock = threading.Lock()
         self._streaming_jobs = set()
 
     @classmethod
@@ -285,30 +287,36 @@ class Sandbox:
         client = self._get_client()
         with self._transaction():
             reference = None
+            submitted = False
             try:
                 policy = client.request("policy.register", **registration)
                 reference = policy_reference(policy)
                 instance_id, generation, _ = reference
                 if "policy_hash" not in policy or policy["policy_hash"] is not None:
                     raise ProtocolError("policy_ok must report a null policy_hash before job preparation")
-                started = client.request("job.run", instance_id=instance_id, generation=generation, **fields)
+
+                # Publish the stream before any waiter can choose a long timeout.
+                with self._stream_lock if stream_output else nullcontext():
+                    started = client.request("job.run", instance_id=instance_id, generation=generation, **fields)
+                    # After job.started, a malformed reply requires closing the service.
+                    submitted = True
+                    job_id = started.get("job_id")
+                    if not isinstance(job_id, str) or not job_id:
+                        raise ProtocolError("expected an opaque job_id")
+                    if policy_reference(started) != reference:
+                        raise ProtocolError("job.started policy identity mismatch")
+                    expected_hash = digest(started.get("policy_hash"), "policy_hash")
+                    if stream_output:
+                        with self._state_lock:
+                            self._streaming_jobs.add(job_id)
             except (HypershellError, ValueError) as error:
-                if not _submission_rejected(error):
+                if submitted or not _submission_rejected(error):
                     raise
                 if reference is not None:
                     self._forget_policy(client, reference)
                 # Raise outside the recovery boundary only after confirmed rollback.
                 rejected = error
             else:
-                job_id = started.get("job_id")
-                if not isinstance(job_id, str) or not job_id:
-                    raise ProtocolError("expected an opaque job_id")
-                if policy_reference(started) != reference:
-                    raise ProtocolError("job.started policy identity mismatch")
-                expected_hash = digest(started.get("policy_hash"), "policy_hash")
-                if stream_output:
-                    with self._state_lock:
-                        self._streaming_jobs.add(job_id)
                 return Job(self, client, job_id, reference, expected_hash,
                            fields.get("max_output_bytes", MAX_OUTPUT_BYTES))
         raise rejected
