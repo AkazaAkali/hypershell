@@ -1,0 +1,41 @@
+[package]
+name = "hypershell-gateway"
+description = "Hypershell in-process HTTP/HTTPS gateway with policy filtering and audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# 测试注入缝门禁（facade::testing / logging::testing——生产构建完全编译
+# 排除；仅经下方自引用 dev-dependency 对测试构建启用）。
+test-util = []
+
+[dependencies]
+hypershell-policy = { path = "../hypershell-policy" }
+base64 = "0.22"
+libc.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+socket2 = { workspace = true }
+# 仅 lock_util 锁毒化告警使用：绕开 logging::emit 的 CALLBACK 锁防重入
+# 死锁（见 lock_util.rs 文档；非日志交付路径）。
+log = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rcgen = { workspace = true }
+x509-parser = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+# 单星 glob 匹配（domain/method/uri 中间星形态；特殊字符转义保字面）。
+globset = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+
+[dev-dependencies]
+# 自引用：仅测试构建启用 test-util（fake registry / 日志捕获缝）。
+hypershell-gateway = { path = ".", features = ["test-util"] }

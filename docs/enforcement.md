@@ -15,7 +15,7 @@ let plan = LaunchPlan::prepare(snapshot, spec)?.compile_enforcement(&probe)?;
 let result = Launcher::new()?.execute(plan)?;
 ```
 
-当前支持 plain/scratch、host/private tmp、v1 继承宿主网络或显式离线网络，以及非交互或私有 PTY 计划。见 [文件系统后端](filesystem.md)、[网络边界](network.md)和 [PTY](pty.md)。已接入 memory/pids 硬限制。见 [cgroup 委托与限额](cgroup-delegate.md)。Runtime 提供 output/timeout 限额和进程树回收。见 [Lifecycle](lifecycle.md)。需要选择性出站或 supervisor 时返回 `Unsupported`。
+当前支持 plain/scratch、host/private tmp、v1 继承宿主网络、显式离线网络、Linux 受管代理白名单（可按 `network.proxy_backend` 选择进程内 Rust gateway 或进程级共享 mitmdump），以及非交互或私有 PTY 计划。受管代理使用私有 netns、loopback listener FD handoff 和宿主 bridge；UDP/DPU 等无法保真的控制仍在准备阶段拒绝。见 [文件系统后端](filesystem.md)、[网络边界](network.md)和 [PTY](pty.md)。已接入 memory/pids 硬限制。见 [cgroup 委托与限额](cgroup-delegate.md)。Runtime 提供 output/timeout 限额和进程树回收。见 [Lifecycle](lifecycle.md)。
 
 公开的无限制入口 `experimental_true` 和 `experimental-unconfined` feature 已移除。只有 crate 内的 `cfg(test)` 测试可构造无限制子进程。
 
@@ -61,7 +61,7 @@ Linux 的设备对象由 `devices_default` 和 `devices_allow` 选定。内置 L
 - 非交互 kill 的非正 pid（包括当前进程组）拒绝；交互允许组信号，但拒绝 `kill(-1)`、Runtime pid 和负 Runtime PGID。tkill 全部拒绝，tgkill 与 queued signals 保护 Runtime。pidfd 发信号/getfd 拒绝，避免以 fd 绕过 pid 检查。嵌入者在 Runtime 使用期间不得改变编译策略时的 Runtime PGID。
 - `prlimit64`、`sched_setparam`、`sched_setscheduler`、`sched_setaffinity` 和 `sched_setattr` 仅允许目标 `pid=0`；`setpriority` / `ioprio_set` 仅允许 PROCESS 选择器与 `who=0`。显式 PID/TID（包括自身的数值 ID）及按进程组/UID 批量修改均返回 EPERM，防止通过 Runtime 或 Zygote 模板的非主线程 TID 修改限额、调度或 I/O 优先级。自身操作仍按内核权限执行；classic BPF 无法证明任意数值 TID 属于当前任务。
 - TIOCSTI/TIOCLINUX；异步 FD owner/signal 配置、O_ASYNC 启用和相关 ioctl，防止借内核异步通知向 Runtime 发信号。普通 NONBLOCK 配置仍允许。
-- Unix deny 时拒绝 `socket(AF_UNIX)`，socketpair 只保留 AF_UNIX STREAM/SEQPACKET。DGRAM pair 可改投外部服务，故拒绝；未经捕获替换的 AF_UNIX stdio 也拒绝。省略 `[network]` 时不安装这组 Unix socket 规则。文件路径上的 Unix socket 继续受文件系统授权约束。
+- Unix deny 时拒绝 `socket(AF_UNIX)`，socketpair 只保留 AF_UNIX STREAM/SEQPACKET。DGRAM pair 可改投外部服务，故拒绝；未经捕获替换的 AF_UNIX stdio 也拒绝。省略 `[network]` 时不安装这组 Unix socket 规则。Managed proxy 模式默认 Unix deny；profile 显式设置 `network.unix_socket_clients = "allow"` 时，仅放开 AF_UNIX 客户端供同一沙箱内的 agent IPC 使用，文件路径上的 Unix socket 继续受文件系统授权约束。离线模式不会接受该例外。
 - mknod/mknodat 的字符与块设备创建请求拒绝，避免在关闭 Landlock 时失去这项边界；普通 FIFO 等合法对象仍按文件系统权限处理。
 - 实际执行计划依赖 namespace 只读挂载提供截断保护；可写文件允许正常 truncate/ftruncate/O_TRUNC，与 Landlock ABI 无关。内部旧 ABI 补偿构造器仍可用于针对 BPF 的独立测试，不代表默认执行行为。
 

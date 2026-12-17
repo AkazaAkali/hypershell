@@ -223,7 +223,7 @@ impl PolicySnapshot {
         if backend == "linux.process" && !self.fs.devices_allow().is_empty() {
             filesystem["devices_allow_paths_hex"] = encoded_paths(self.fs.devices_allow());
         }
-        digest::policy_hash(&json!({
+        let mut effective_policy = json!({
             "backend": backend,
             "native": effective,
             "identity_environment": {
@@ -236,7 +236,11 @@ impl PolicySnapshot {
             },
             "filesystem": filesystem,
             "isolation": self.declaration.isolation,
-        }))
+        });
+        if let Some(network) = &self.declaration.network {
+            effective_policy["network"] = json!(network);
+        }
+        digest::policy_hash(&effective_policy)
     }
 }
 

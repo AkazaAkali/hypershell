@@ -425,6 +425,7 @@ mod tests {
                 writable,
                 directory: true,
                 device: false,
+                runtime: false,
                 nested_mounts: Vec::new(),
             }
         };

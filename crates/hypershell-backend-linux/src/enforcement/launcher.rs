@@ -13,6 +13,7 @@ use super::{
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::unix::net::UnixStream,
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -163,9 +164,12 @@ fn run_plan(
     // Socket stdio is an inherited network capability. Offline tasks use
     // managed stdio so that an inherited socket cannot bypass the policy.
     let isolate_network_stdio = plan.enforcement_ready
-        && plan
-            .enforcement_report()
-            .is_some_and(|report| report.network_mode == crate::capabilities::NetMode::None);
+        && plan.enforcement_report().is_some_and(|report| {
+            matches!(
+                report.network_mode,
+                crate::capabilities::NetMode::None | crate::capabilities::NetMode::Proxy
+            )
+        });
     let stdin = plan.stdin.clone();
     // Interactive jobs run on a PTY: the payload gets the slave as its
     // controlling terminal (its own foreground process group, so tcsetattr
@@ -238,6 +242,9 @@ fn run_plan(
         filesystem.cleanup()?;
     }
     output.finish()?;
+    if let Some(network) = plan.managed_network.as_mut() {
+        network.finish();
+    }
     if let Ok(outcome) = &mut result {
         if output.exceeded
             && matches!(
@@ -298,6 +305,16 @@ fn run_plan_inner(
     let (error_read, error_write) = pipe()?;
     let (ready_read, ready_write) = pipe()?;
     let (go_parent, go_child) = socketpair()?;
+    let (mut proxy_parent, mut proxy_child) = if plan.managed_network.is_some() {
+        let (parent, child) = UnixStream::pair()?;
+        parent.set_nonblocking(true)?;
+        (
+            Some(super::internal_fd(parent.into())?),
+            Some(super::internal_fd(child.into())?),
+        )
+    } else {
+        (None, None)
+    };
     nonblocking(error_read.as_raw_fd())?;
     nonblocking(ready_read.as_raw_fd())?;
     let mut parent_close = vec![
@@ -305,6 +322,9 @@ fn run_plan_inner(
         ready_read.as_raw_fd(),
         go_parent.as_raw_fd(),
     ];
+    if let Some(proxy_parent) = &proxy_parent {
+        parent_close.push(proxy_parent.as_raw_fd());
+    }
     parent_close.extend(output.parent_fds());
     let mut signal_mask = SignalMask::block_all()?;
     let cgroup_before_fork = plan.cgroup.is_some()
@@ -328,6 +348,7 @@ fn run_plan_inner(
         envp: &envp,
         keep_fds: &keep_fds,
         namespace: plan.namespace.as_ref(),
+        proxy_control: proxy_child.as_ref().map(AsRawFd::as_raw_fd),
         landlock_fd: plan.landlock_fd.as_ref().map(AsRawFd::as_raw_fd),
         seccomp: &plan.seccomp,
         stdio: output.child_fds(),
@@ -363,6 +384,7 @@ fn run_plan_inner(
     drop(error_write);
     drop(ready_write);
     drop(go_child);
+    drop(proxy_child.take());
     if plan.inject_failure == Some(Stage::CgroupAttach) {
         return finish_setup(
             &mut child,
@@ -410,6 +432,10 @@ fn run_plan_inner(
         .is_some_and(|namespace| namespace.needs_controller_mapping());
     let mut go_sent = false;
     let mut execution_deadline = None;
+    let mut proxy_received = proxy_parent.is_none();
+    // Keep the bridge alive until the launcher returns: dropping it stops the
+    // connection worker and closes any remaining handoff connections.
+    let mut _proxy_bridge = None;
     loop {
         if let Some(reason) = control.stop_reason() {
             child.kill_and_wait()?;
@@ -478,7 +504,44 @@ fn run_plan_inner(
                 ReadyRead::Pending => {}
             }
         }
-        if ready && !go_sent {
+        if !proxy_received {
+            match proxy_parent
+                .as_ref()
+                .map(|control| {
+                    crate::network_bridge::receive_listener(
+                        control,
+                        hypershell_gateway::managed_proxy::SANDBOX_PROXY_PORT,
+                    )
+                })
+                .transpose()
+            {
+                Ok(Some(listener)) => {
+                    let target = plan
+                        .managed_network
+                        .as_ref()
+                        .expect("proxy mode has managed network")
+                        .bridge_target();
+                    _proxy_bridge = Some(
+                        crate::network_bridge::SandboxBridge::start(listener, target)
+                            .map_err(LaunchError::Io)?,
+                    );
+                    proxy_parent.take();
+                    proxy_received = true;
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    return finish_setup(
+                        &mut child,
+                        plan,
+                        used_clone3,
+                        Stage::Namespace,
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    )
+                }
+            }
+        }
+        if ready && proxy_received && !go_sent {
             execution_deadline = timeout
                 .map(|duration| {
                     Instant::now().checked_add(duration).ok_or_else(|| {
@@ -510,7 +573,7 @@ fn run_plan_inner(
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .min(WAIT_SLICE);
-        let mut watched = [
+        let mut watched = vec![
             libc::pollfd {
                 fd: error_read.as_raw_fd(),
                 events: libc::POLLIN,
@@ -522,6 +585,13 @@ fn run_plan_inner(
                 revents: 0,
             },
         ];
+        if !proxy_received {
+            watched.push(libc::pollfd {
+                fd: proxy_parent.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let count = unsafe {
             libc::poll(
                 watched.as_mut_ptr(),
@@ -537,6 +607,16 @@ fn run_plan_inner(
         }
         if watched.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
             return finish_setup(&mut child, plan, used_clone3, Stage::Protocol, libc::EBADF);
+        }
+        if !proxy_received
+            && watched.last().is_some_and(|fd| {
+                fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            })
+            && !watched
+                .last()
+                .is_some_and(|fd| fd.revents & libc::POLLIN != 0)
+        {
+            return finish_setup(&mut child, plan, used_clone3, Stage::Namespace, libc::EPIPE);
         }
     }
     // CLOEXEC EOF is accepted only after the Ready/Go handshake and a complete

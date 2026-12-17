@@ -1,5 +1,6 @@
 use super::{
     cgroup::{CgroupLease, CgroupResourceLimits},
+    namespace::RuntimeReadOnlyRoot,
     resource_budget::ResourceBudget,
     terminal::TerminalLease,
     LaunchError, LaunchSpec, Stage,
@@ -12,6 +13,7 @@ use crate::{
     filesystem,
     policy::PolicySnapshot,
 };
+use hypershell_gateway::managed_proxy::ManagedProxyJob;
 use hypershell_policy::v1::ResourceMode;
 use serde::Serialize;
 use std::{
@@ -107,6 +109,7 @@ pub struct OptionalReadOnlyReport {
 pub struct KernelEnforcementReport {
     pub filesystem_isolation: &'static str,
     pub network_mode: NetMode,
+    pub network_proxy: Option<serde_json::Value>,
     pub namespace_views: NamespaceObservations,
     pub requested_hostname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +171,7 @@ pub struct LaunchPlan {
     pub(super) namespace: Option<super::namespace::NamespacePlan>,
     pub(super) terminal: Option<TerminalLease>,
     pub(super) stdin: Option<Vec<u8>>,
+    pub(crate) managed_network: Option<ManagedProxyJob>,
     landlock_rules: Vec<LandlockRuleSpec>,
     pub(super) landlock_fd: Option<OwnedFd>,
     pub(super) seccomp: Vec<libc::sock_filter>,
@@ -278,6 +282,7 @@ impl LaunchPlan {
                 })
                 .transpose()?,
             stdin: spec.stdin,
+            managed_network: spec.managed_network,
             landlock_rules,
             landlock_fd: None,
             seccomp: Vec::new(),
@@ -347,14 +352,17 @@ impl LaunchPlan {
         let net_mode = match &declaration.network {
             None => NetMode::Host,
             Some(network) if network.is_offline() => NetMode::None,
-            Some(_) => {
-                return Err(LaunchError::Unsupported(
-                    "Linux network policy supports only offline mode: deny ingress, DNS, and egress, with no egress or HTTP rules and passthrough TLS",
-                ));
-            }
+            Some(_) => NetMode::Proxy,
         };
-        let namespace_flags =
-            super::namespace::NamespacePlan::task_flags(task, net_mode == NetMode::None);
+        if net_mode == NetMode::Proxy && self.managed_network.is_none() {
+            return Err(LaunchError::InvalidPlan(
+                "managed proxy mode has no prepared policy".into(),
+            ));
+        }
+        let namespace_flags = super::namespace::NamespacePlan::task_flags(
+            task,
+            matches!(net_mode, NetMode::None | NetMode::Proxy),
+        );
         let namespace_views = NamespaceObservations {
             user: true,
             mount: true,
@@ -386,6 +394,17 @@ impl LaunchPlan {
             }
         }
         let mut filesystem = filesystem::prepare(&self.snapshot)?;
+        let runtime_read_only = match self.managed_network.as_ref() {
+            Some(network) => {
+                let path = network
+                    .ca_runtime_root()
+                    .ok_or_else(|| invalid("managed proxy CA runtime root is missing"))?;
+                vec![RuntimeReadOnlyRoot {
+                    path: path.to_path_buf(),
+                }]
+            }
+            None => Vec::new(),
+        };
         if subject.switched {
             filesystem.set_scratch_owner(subject.uid, subject.gid)?;
         }
@@ -402,6 +421,7 @@ impl LaunchPlan {
             namespace_flags,
             task.hostname.clone(),
             inherited_procfs,
+            &runtime_read_only,
         )?;
         namespace.configure_identity(&subject)?;
         namespace.configure_devices(
@@ -493,6 +513,10 @@ impl LaunchPlan {
         // Namespace read-only mounts enforce truncation in every mode.
         let mut program = super::seccomp::compile(
             requirements.net_mode,
+            declaration
+                .network
+                .as_ref()
+                .is_some_and(|network| network.unix_socket_clients == "allow"),
             false,
             self.terminal.is_some(),
             &syscalls,
@@ -578,6 +602,7 @@ impl LaunchPlan {
         self.enforcement_report = Some(KernelEnforcementReport {
             filesystem_isolation: "namespace",
             network_mode: net_mode,
+            network_proxy: self.managed_network.as_ref().map(ManagedProxyJob::report),
             namespace_views: namespace_views.clone(),
             requested_hostname: task.hostname.clone(),
             procfs_mode: inherited_procfs.then_some("inherit-readonly"),
@@ -618,7 +643,7 @@ impl LaunchPlan {
             .unwrap()
             .remove("warnings");
         self.effective = serde_json::json!({
-            "backend_revision": 8,
+            "backend_revision": 10,
             "filesystem_devices": effective_devices,
             "architecture": std::env::consts::ARCH,
             "abi": "native",
@@ -635,6 +660,11 @@ impl LaunchPlan {
             "ipc_namespace": namespace_views.ipc,
             "uts_namespace": namespace_views.uts,
             "network_mode": net_mode,
+            "network_proxy_revision": self.managed_network.as_ref().map(|_| 3),
+            "network_proxy_backend": self
+                .managed_network
+                .as_ref()
+                .map(|job| job.backend().as_str()),
             "hostname": task.hostname,
             "landlock_abi": abi,
             "filesystem_deny": {

@@ -13,12 +13,23 @@ use hypershell_core::{
     },
     execution::{CleanupScope, ExecutionError, JobSpec, TerminationReason},
 };
+use hypershell_gateway::managed_proxy::{ManagedProxyJob, ProxyProcessLease};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct LinuxBackend {
     probe: ProbeReport,
     launcher: Arc<Launcher>,
+    _proxy_process_lease: ProxyProcessLease,
 }
 
 impl LinuxBackend {
@@ -27,14 +38,19 @@ impl LinuxBackend {
             std::io::Error::other(format!("native capability probe failed: {error}"))
         })?;
         let launcher = Arc::new(Launcher::new()?);
-        Ok(Self { probe, launcher })
+        let _proxy_process_lease = ProxyProcessLease::acquire();
+        Ok(Self {
+            probe,
+            launcher,
+            _proxy_process_lease,
+        })
     }
 }
 
 impl LinuxBackend {
     fn probe_options(&self, external_resources: bool) -> Result<BackendProbe, ExecutionError> {
         let probe = &self.probe;
-        let offline_network = probe.namespaces.network && probe.seccomp_ok;
+        let managed_network = probe.namespaces.network && probe.seccomp_ok;
         let controls = [
             ("identity", supported(probe.namespaces.user && probe.nnp_ok)),
             ("filesystem", supported(probe.namespaces.mount)),
@@ -47,7 +63,7 @@ impl LinuxBackend {
             ),
             ("capabilities.linux", supported(probe.namespace_ok)),
             ("syscalls", supported(probe.seccomp_ok)),
-            ("network", supported(offline_network)),
+            ("network", supported(managed_network)),
             ("resources", ControlSupport::Partial),
             ("execution", ControlSupport::Unsupported),
             ("workspace", ControlSupport::Unsupported),
@@ -86,8 +102,13 @@ impl LinuxBackend {
             "required"
         });
         details["default_network_mode"] = json!(NetMode::Host);
-        details["network_modes"] = if offline_network {
-            json!(["offline"])
+        details["network_modes"] = if managed_network {
+            json!(["offline", "proxy"])
+        } else {
+            json!([])
+        };
+        details["proxy_backends"] = if managed_network {
+            json!(hypershell_gateway::managed_proxy::available_backends())
         } else {
             json!([])
         };
@@ -154,6 +175,29 @@ impl Backend for LinuxBackend {
         spec.cwd = job.cwd.clone();
         spec.env = job.env.clone();
         spec.stdin = job.stdin.clone();
+        if let Some(network) = job
+            .snapshot
+            .declaration()
+            .network
+            .as_ref()
+            .filter(|network| !network.is_offline())
+        {
+            let container_id = format!(
+                "hypershell-{}-{}",
+                job.snapshot.generation(),
+                NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            let managed = ManagedProxyJob::prepare(
+                network,
+                container_id,
+                job.snapshot.declaration().audit.record_allowed,
+            )
+            .map_err(network_error)?;
+            for (key, value) in managed.env() {
+                spec.env.insert(key.clone(), value.clone());
+            }
+            spec.managed_network = Some(managed);
+        }
         let plan = LaunchPlan::prepare(Arc::clone(&job.snapshot), spec).map_err(backend_error)?;
         let plan = match &job.python {
             Some(python) => plan.with_worker_packet(python).map_err(backend_error)?,
@@ -212,10 +256,24 @@ impl PreparedTask for LinuxTask {
 
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
         let control = Arc::new(LaunchControl::for_task(control));
-        let outcome = self
+        let network_audit_handle = self
+            .plan
+            .managed_network
+            .as_ref()
+            .map(ManagedProxyJob::audit_handle);
+        let execution = self
             .launcher
             .execute_controlled(self.plan, Arc::clone(&control))
-            .map_err(backend_error)?;
+            .map_err(backend_error);
+        let network_audit = network_audit_handle
+            .map(|capture| {
+                capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default();
+        let outcome = execution?;
         let reason = portable_reason(outcome.reason);
         // Ready plus exec confirmation establishes that the child verified
         // all five capability sets before launching the executable.
@@ -235,6 +293,8 @@ impl PreparedTask for LinuxTask {
                 details["resource_setup"] = setup;
             }
         }
+        details["network_proxy_audit"] = json!(network_audit.entries);
+        details["network_proxy_audit_errors"] = json!(network_audit.errors);
         Ok(TaskOutcome {
             pid: (outcome.pid != 0).then_some(outcome.pid),
             reason,
@@ -307,6 +367,13 @@ fn backend_error(error: LaunchError) -> ExecutionError {
     }
 }
 
+fn network_error(error: hypershell_gateway::managed_proxy::NetworkError) -> ExecutionError {
+    match error {
+        hypershell_gateway::managed_proxy::NetworkError::Io(error) => ExecutionError::Io(error),
+        error => ExecutionError::Unsupported(format!("managed network: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +401,7 @@ mod tests {
                 let backend = LinuxBackend {
                     probe: probe.clone(),
                     launcher: Arc::clone(&launcher),
+                    _proxy_process_lease: ProxyProcessLease::acquire(),
                 };
                 let required = backend.probe().unwrap();
                 let external = backend.probe_options(true).unwrap();

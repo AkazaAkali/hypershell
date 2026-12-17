@@ -1,0 +1,112 @@
+# Example allowlist policy for the Linux managed network proxy.
+# Copy with `hypershell profile init linux-network-proxy` and adjust the
+# destination list before running an untrusted workload.
+version = 1
+
+[metadata]
+name = "linux-network-proxy"
+description = "Linux managed proxy with an explicit HTTPS destination allowlist"
+labels = ["linux", "network", "proxy"]
+owner = "hypershell"
+
+[runtime]
+backend = "linux.process"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "capabilities.linux", "syscalls", "network"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
+
+[filesystem]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache"]
+read_only_if_exists = ["/lib64"]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+devices_default = "allow"
+devices_allow = []
+
+[isolation]
+process_view = "private"
+ipc_scope = "private"
+hostname_scope = "private"
+
+[capabilities.linux]
+drop = ["ALL"]
+add = []
+
+[syscalls]
+preset = "code-execution"
+additional_deny = []
+action = "errno"
+notify = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+# Managed proxy engine: "rust" (in-process gateway, default) or process-shared
+# "mitmdump".
+# proxy_backend = "mitmdump"
+
+[network.egress]
+default = "allowlist"
+
+[[network.egress.allow]]
+id = "example-https"
+hosts = ["example.com"]
+cidrs = []
+ports = [443]
+protocols = ["tcp"]
+inspection = "l7"
+enforcement = "host"
+
+[network.tls]
+mode = "authorized_termination"
+
+[network.http]
+rules = []
+
+[resources]
+cpu_max = "100%"
+memory_max = "512MiB"
+swap_max = "0B"
+pids_max = 32
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "5m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[workspace]
+mode = "none"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

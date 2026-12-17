@@ -1,0 +1,117 @@
+# Hermes-shaped agent profile with a managed Linux network proxy.
+version = 1
+
+[metadata]
+name = "linux-agent-network-proxy"
+description = "Agent process-tree verification with managed network policy"
+labels = ["test", "linux", "agent", "network", "proxy"]
+owner = "hypershell"
+
+[runtime]
+backend = "linux.process"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem", "isolation", "capabilities.linux", "syscalls", "network"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["LANG", "LC_ALL"]
+umask = 0o077
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
+TMPDIR = "${SANDBOX_TMP}"
+HOME = "${AGENT_ROOT}"
+
+[filesystem]
+read_only = ["/usr", "/lib", "/bin", "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf"]
+read_only_if_exists = ["/lib64"]
+read_write = ["${AGENT_ROOT}", "${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+devices_default = "allow"
+devices_allow = []
+
+[isolation]
+process_view = "private"
+ipc_scope = "private"
+hostname_scope = "private"
+
+[capabilities.linux]
+drop = ["ALL"]
+add = []
+
+[syscalls]
+preset = "agent-default"
+additional_deny = []
+action = "errno"
+session_control = true
+notify = []
+
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = true
+block_cloud_metadata = true
+unix_socket_clients = "allow"
+
+[network.egress]
+default = "allowlist"
+
+[[network.egress.allow]]
+id = "agent-http"
+hosts = []
+cidrs = ["127.0.0.1/32"]
+ports = [19080]
+protocols = ["tcp"]
+inspection = "l7"
+enforcement = "host"
+
+[network.tls]
+mode = "authorized_termination"
+
+[network.http]
+rules = [
+  { id = "agent-public", endpoint = "agent-http", methods = ["GET"], paths = ["/public"], action = "allow" },
+  { id = "agent-admin-deny", endpoint = "agent-http", methods = ["GET"], paths = ["/admin"], action = "deny" },
+  { id = "agent-chat-post", endpoint = "agent-http", methods = ["POST"], paths = ["/v1/chat"], action = "allow" },
+  { id = "agent-openai-chat", endpoint = "agent-http", methods = ["POST"], paths = ["/v1/chat/completions"], action = "allow" },
+  { id = "agent-chat-get-deny", endpoint = "agent-http", methods = ["GET"], paths = ["/v1/chat"], action = "deny" },
+]
+
+[resources]
+cpu_max = "100%"
+memory_max = "512MiB"
+swap_max = "0B"
+pids_max = 64
+open_files_max = 256
+disk_max = "2GiB"
+wall_time = "2m"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+script_launch = "interpret"
+
+[workspace]
+mode = "none"
+
+[secrets]
+default = "deny"
+grants = []
+
+[audit]
+enabled = true
+record_allowed = false
+record_denied = true
+record_process_events = true
+record_network_events = true
+redact_secrets = true
+
+[updates]
+static_change = "recreate"
+dynamic_change = "new_generation"
+emergency_action = "terminate"

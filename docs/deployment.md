@@ -17,8 +17,14 @@ Permission failures still prevent installation of the required isolation.
 
 Linux source builds need a native C compiler/linker for host build scripts as
 well as the Rust toolchain and the selected musl standard-library target.
-On Debian/Ubuntu, `build-essential` supplies the native toolchain; install `git`
-when cloning and `python3-venv` when using the distribution's default Python.
+The TLS gateway includes the C-backed `ring` crate, so musl builds also need an
+architecture-compatible C compiler: install `musl-tools` for native builds, or
+`musl-tools gcc-aarch64-linux-gnu` with
+`CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc` when cross-building
+aarch64 on x86_64.
+Final static linking still uses the toolchain's `rust-lld`. On Debian/Ubuntu,
+`build-essential` supplies the native toolchain; install `git` when cloning and
+`python3-venv` when using the distribution's default Python.
 Select a Python version meeting the SDK's >=3.11 requirement. The
 [Ubuntu build-essential package](https://packages.ubuntu.com/noble/build-essential)
 and [python3-venv package](https://packages.ubuntu.com/noble/python3-venv) describe

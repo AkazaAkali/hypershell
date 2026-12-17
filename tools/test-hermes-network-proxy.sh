@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo"
+target_dir=${CARGO_TARGET_DIR:-"$repo/target"}
+
+if [[ $(uname -s) != Linux ]]; then
+    echo "error: this test requires native Linux" >&2
+    exit 1
+fi
+if [[ $(id -u) == 0 ]]; then
+    echo "error: run as an ordinary user" >&2
+    exit 1
+fi
+
+hermes_bin=${HERMES_BIN:-$(command -v hermes || true)}
+if [[ -z $hermes_bin || ! -x $hermes_bin ]]; then
+    echo "error: set HERMES_BIN to an installed Hermes CLI" >&2
+    exit 1
+fi
+python_bin=$(command -v python3 || true)
+curl_bin=$(command -v curl || true)
+if [[ -z $python_bin || -z $curl_bin ]]; then
+    echo "error: curl and python3 are required" >&2
+    exit 1
+fi
+
+echo "[1/4] build Hypershell release binary"
+cargo build --locked --release
+hypershell_bin="$target_dir/release/hypershell"
+
+tmp=$(mktemp -d)
+fixture_pid=
+cleanup() {
+    if [[ -n ${fixture_pid:-} ]]; then
+        kill "$fixture_pid" 2>/dev/null || true
+        wait "$fixture_pid" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+agent_root=$(cd "$(dirname "$hermes_bin")/.." && pwd)
+workspace="$tmp/workspace"
+profile="$tmp/hermes-network-proxy.toml"
+mkdir -p "$workspace"
+
+echo "[2/4] render Hermes managed-proxy profile"
+"$python_bin" - \
+    "$repo/tests/linux-agent-network-proxy.toml" \
+    "$agent_root" \
+    "$profile" <<'PY'
+from pathlib import Path
+import sys
+
+source, agent_root, output = sys.argv[1:]
+text = Path(source).read_text(encoding="utf-8")
+text = text.replace(
+    'PATH = "${AGENT_ROOT}/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin"',
+    'PATH = "${AGENT_ROOT}/bin:/usr/local/bin:/usr/bin:/bin"',
+)
+text = text.replace(
+    'HOME = "${AGENT_ROOT}"',
+    'HOME = "${AGENT_ROOT}"\n'
+    'OPENAI_API_KEY = "hypershell-test-key"\n'
+    'OPENAI_BASE_URL = "http://127.0.0.1:19080/v1"',
+)
+Path(output).write_text(
+    text.replace("${AGENT_ROOT}", agent_root),
+    encoding="utf-8",
+)
+PY
+
+echo "[3/4] start OpenAI-compatible fixture"
+"$python_bin" "$repo/tests/http_proxy_matrix_fixture.py" "$tmp/requests.jsonl" \
+    --port 19080 --port 19081 >"$tmp/http.log" 2>&1 &
+fixture_pid=$!
+for _ in $(seq 1 100); do
+    if "$curl_bin" --noproxy '*' -fsS http://127.0.0.1:19080/health >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
+"$curl_bin" --noproxy '*' -fsS http://127.0.0.1:19080/health >/dev/null
+
+echo "[4/4] run real Hermes through managed proxy"
+output=$(
+    "$hypershell_bin" run \
+        --profile "$profile" \
+        --workspace "$workspace" \
+        -- \
+        "$hermes_bin" \
+        --provider openai-api \
+        -m gpt-4o-mini \
+        --ignore-user-config \
+        --ignore-rules \
+        --safe-mode \
+        -z "Reply with exactly pong"
+)
+[[ $output == *pong* ]] || {
+    echo "error: Hermes did not return pong: $output" >&2
+    exit 1
+}
+
+"$python_bin" - "$tmp/requests.jsonl" <<'PY'
+import json
+import sys
+
+entries = [
+    json.loads(line)
+    for line in open(sys.argv[1], encoding="utf-8")
+    if line.strip()
+]
+assert len(entries) == 1, entries
+assert entries[0]["case"] == "openai-chat-completions", entries
+assert entries[0]["method"] == "POST", entries
+assert entries[0]["path"] == "/v1/chat/completions", entries
+print("Hermes model request reached target only through the managed proxy")
+PY
+
+echo "PASS: real Hermes CLI executed with managed network policy"

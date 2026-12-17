@@ -136,12 +136,43 @@ pub struct Syscalls {
     pub sockets: Option<LinuxSocketPolicy>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkProxyBackend {
+    #[default]
+    Rust,
+    Mitmdump,
+}
+
+impl NetworkProxyBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Mitmdump => "mitmdump",
+        }
+    }
+}
+
+fn is_default_proxy_backend(value: &NetworkProxyBackend) -> bool {
+    *value == NetworkProxyBackend::Rust
+}
+
+fn is_default_unix_socket_clients(value: &str) -> bool {
+    value == "deny"
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Network {
     pub ingress_default: String,
     pub dns: String,
     pub allow_private_destinations: bool,
     pub block_cloud_metadata: bool,
+    #[serde(skip_serializing_if = "is_default_proxy_backend")]
+    pub proxy_backend: NetworkProxyBackend,
+    /// Coarse opt-in for AF_UNIX socket clients in managed-proxy mode.
+    /// Defaults to deny; "allow" is intended for sandboxed agent IPC.
+    #[serde(skip_serializing_if = "is_default_unix_socket_clients")]
+    pub unix_socket_clients: String,
     pub egress: Egress,
     pub tls: Tls,
     pub http: Http,
@@ -1516,6 +1547,8 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
             "dns",
             "allow_private_destinations",
             "block_cloud_metadata",
+            "proxy_backend",
+            "unix_socket_clients",
             "egress",
             "tls",
             "http",
@@ -1537,6 +1570,22 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
         true
     } else {
         t.boolean(v, "block_cloud_metadata", "true")
+    };
+    let proxy_backend = if t.has("proxy_backend") {
+        match t
+            .choice(v, "proxy_backend", &["rust", "mitmdump"], "rust")
+            .as_str()
+        {
+            "mitmdump" => NetworkProxyBackend::Mitmdump,
+            _ => NetworkProxyBackend::Rust,
+        }
+    } else {
+        NetworkProxyBackend::Rust
+    };
+    let unix_socket_clients = if t.has("unix_socket_clients") {
+        t.choice(v, "unix_socket_clients", &["deny", "allow"], "deny")
+    } else {
+        "deny".into()
     };
 
     let e = t.child(v, "egress", &["default", "allow"]);
@@ -1597,15 +1646,52 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
             );
         }
     }
-    Some(Network {
+    let network = Network {
         ingress_default,
         dns,
         allow_private_destinations,
         block_cloud_metadata,
+        proxy_backend,
+        unix_socket_clients,
         egress: Egress { default, allow },
         tls: Tls { mode },
         http: Http { rules },
-    })
+    };
+    if !network.is_offline() {
+        for (index, rule) in network.egress.allow.iter().enumerate() {
+            if rule.inspection != "l7" {
+                v.error(
+                    format!("{}[{index}].inspection", e.field("allow")),
+                    "must be \"l7\": managed network proxy terminates TLS and does not support l4 passthrough",
+                );
+            }
+        }
+    }
+    if network.is_offline() && network.unix_socket_clients == "allow" {
+        v.error(
+            "network.unix_socket_clients".into(),
+            "must be deny for an offline network policy",
+        );
+    }
+    if network.is_offline() && network.proxy_backend != NetworkProxyBackend::Rust {
+        v.error(
+            "network.proxy_backend".into(),
+            "must be rust for an offline network policy",
+        );
+    }
+    if macos && network.proxy_backend != NetworkProxyBackend::Rust {
+        v.error(
+            "network.proxy_backend".into(),
+            "proxy_backend = \"mitmdump\" is supported only by linux.process",
+        );
+    }
+    if macos && network.unix_socket_clients != "deny" {
+        v.error(
+            "network.unix_socket_clients".into(),
+            "must be deny outside linux.process",
+        );
+    }
+    Some(network)
 }
 
 fn read_egress_rule(t: Scope<'_>, v: &mut Validator) -> EgressRule {
@@ -2668,18 +2754,116 @@ denylist = [["bad\u0000token"]]"#,
         let input = toml::to_string(&policy).unwrap();
         let document = PolicyDocumentV1::parse(&input).unwrap();
         assert!(document.network.is_none());
-        assert!(
-            serde_json::to_value(document)
-                .unwrap()
-                .get("network")
-                .is_none()
-        );
+        assert!(serde_json::to_value(document)
+            .unwrap()
+            .get("network")
+            .is_none());
 
         let required = input.replace(
             "required_controls = [",
             "required_controls = [\"network\", ",
         );
         assert_eq!(issue_paths(&required), ["network"]);
+    }
+
+    #[test]
+    fn proxy_backend_defaults_to_rust_and_accepts_mitmdump_for_online_linux() {
+        let managed = include_str!("../../../profiles/linux-network-proxy.toml");
+        let default = PolicyDocumentV1::parse(managed).unwrap();
+        assert_eq!(
+            default.network.as_ref().unwrap().proxy_backend,
+            NetworkProxyBackend::Rust
+        );
+        let serialized = serde_json::to_value(&default).unwrap();
+        assert!(serialized["network"].get("proxy_backend").is_none());
+
+        let mitmdump = managed.replace(
+            "block_cloud_metadata = true",
+            "block_cloud_metadata = true\nproxy_backend = \"mitmdump\"",
+        );
+        let document = PolicyDocumentV1::parse(&mitmdump).unwrap();
+        assert_eq!(
+            document.network.as_ref().unwrap().proxy_backend,
+            NetworkProxyBackend::Mitmdump
+        );
+        let serialized = serde_json::to_value(&document).unwrap();
+        assert_eq!(serialized["network"]["proxy_backend"], "mitmdump");
+
+        let offline_mitmdump = policy_with_network(
+            PYTHON,
+            &OFFLINE_NETWORK.replace(
+                "block_cloud_metadata = true",
+                "block_cloud_metadata = true\nproxy_backend = \"mitmdump\"",
+            ),
+        );
+        assert!(
+            issue_paths(&offline_mitmdump).contains(&"network.proxy_backend".into()),
+            "{offline_mitmdump}"
+        );
+
+        let invalid = mitmdump.replace("proxy_backend = \"mitmdump\"", "proxy_backend = \"bogus\"");
+        assert!(issue_paths(&invalid).contains(&"network.proxy_backend".into()));
+    }
+
+    #[test]
+    fn managed_network_rejects_l4_inspection_instead_of_upgrading_privacy_scope() {
+        let managed = include_str!("../../../profiles/linux-network-proxy.toml");
+        let l4 = managed.replace("inspection = \"l7\"", "inspection = \"l4\"");
+        assert!(
+            issue_paths(&l4).contains(&"network.egress.allow[0].inspection".into()),
+            "{l4}"
+        );
+
+        let l4_passthrough = l4.replace(
+            "mode = \"authorized_termination\"",
+            "mode = \"passthrough\"",
+        );
+        assert!(
+            issue_paths(&l4_passthrough).contains(&"network.egress.allow[0].inspection".into()),
+            "{l4_passthrough}"
+        );
+    }
+
+    #[test]
+    fn unix_socket_clients_default_to_deny_and_require_explicit_opt_in() {
+        let managed = include_str!("../../../profiles/linux-network-proxy.toml");
+        let document = PolicyDocumentV1::parse(managed).unwrap();
+        assert_eq!(
+            document.network.as_ref().unwrap().unix_socket_clients,
+            "deny"
+        );
+        let serialized = serde_json::to_value(&document).unwrap();
+        assert!(serialized["network"].get("unix_socket_clients").is_none());
+
+        let input = managed.replace(
+            "block_cloud_metadata = true",
+            "block_cloud_metadata = true\nunix_socket_clients = \"allow\"",
+        );
+        let document = PolicyDocumentV1::parse(&input).unwrap();
+        assert_eq!(document.network.unwrap().unix_socket_clients, "allow");
+
+        let offline_allow = policy_with_network(
+            PYTHON,
+            &OFFLINE_NETWORK.replace(
+                "block_cloud_metadata = true",
+                "block_cloud_metadata = true\nunix_socket_clients = \"allow\"",
+            ),
+        );
+        assert!(issue_paths(&offline_allow).contains(&"network.unix_socket_clients".into()));
+
+        let invalid = input.replace("dns = \"deny\"", "dns = \"controlled\"");
+        let invalid = invalid.replace(
+            "unix_socket_clients = \"allow\"",
+            "unix_socket_clients = \"bogus\"",
+        );
+        assert!(issue_paths(&invalid).contains(&"network.unix_socket_clients".into()));
+
+        let windows_legacy = include_str!("../../../profiles/windows/legacy-tool-execution.toml")
+            .replace(
+                "dns = \"inherit\"",
+                "dns = \"inherit\"\nunix_socket_clients = \"allow\"",
+            );
+        assert!(issue_paths(&windows_legacy).contains(&"network.unix_socket_clients".into()));
     }
 
     #[test]
@@ -2739,25 +2923,27 @@ denylist = [["bad\u0000token"]]"#,
                 include_str!("../../../profiles/openclaw.toml"),
                 Preset::AgentDefault,
             ),
+            (
+                "linux-network-proxy",
+                include_str!("../../../profiles/linux-network-proxy.toml"),
+                Preset::CodeExecution,
+            ),
         ];
         for (name, source, preset) in builtins {
             let doc =
                 PolicyDocumentV1::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(doc.metadata.name, name);
             assert_eq!(doc.syscalls.preset, preset);
-            assert!(
-                doc.filesystem
-                    .read_write
-                    .iter()
-                    .any(|path| path == "${WORKSPACE}")
-            );
+            assert!(doc
+                .filesystem
+                .read_write
+                .iter()
+                .any(|path| path == "${WORKSPACE}"));
         }
-        assert!(
-            PolicyDocumentV1::parse(MACOS)
-                .unwrap()
-                .capabilities
-                .is_none()
-        );
+        assert!(PolicyDocumentV1::parse(MACOS)
+            .unwrap()
+            .capabilities
+            .is_none());
     }
 
     #[test]
@@ -2900,11 +3086,9 @@ denylist = [["bad\u0000token"]]"#,
         );
         let paths = issue_paths(&input);
         assert_eq!(paths.len(), 4);
-        assert!(
-            paths
-                .iter()
-                .all(|path| path.starts_with("syscalls.additional_deny"))
-        );
+        assert!(paths
+            .iter()
+            .all(|path| path.starts_with("syscalls.additional_deny")));
     }
 
     #[test]

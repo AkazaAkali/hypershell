@@ -3,7 +3,8 @@
 # Linux (x86_64 + aarch64): musl static Runtime, RPM + DEB (including the
 #   optional Ubuntu AppArmor companion), and the architecture-independent
 #   SDK wheel (py3-none-any). Both architectures cross-build on one runner
-#   through .cargo/config.toml (bundled musl via rust-lld).
+#   through .cargo/config.toml (bundled musl via rust-lld; ring's C core
+#   uses musl-gcc for x86_64 and aarch64-linux-gnu-gcc for aarch64).
 # macOS (arm64): standalone CLI tar archive and the wheel bundling the
 #   native Seatbelt Runtime (built by tools/build_release.py, which also
 #   runs the native probe and wheel verification).
@@ -37,6 +38,8 @@ jobs:
   linux:
     name: Linux packages (x86_64 + aarch64)
     runs-on: ubuntu-24.04
+    env:
+      CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +57,7 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm strace
+          sudo apt-get install -y rpm strace musl-tools gcc-aarch64-linux-gnu
 
       - name: Install Python build tool
         run: python -m pip install build

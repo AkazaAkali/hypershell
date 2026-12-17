@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub enum NetMode {
     None,
     Host,
+    Proxy,
     Restricted,
 }
 

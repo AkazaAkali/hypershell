@@ -77,7 +77,12 @@ fn network_listener_and_cgroup_matrix() {
     // The same no_cgroup permission must never authorize a weaker network mode
     // or silently discard a supervisor that the caller explicitly requested.
     for abi in [1, 2, 3, 4, 5, 6, 7, 8] {
-        for network in [NetMode::None, NetMode::Host, NetMode::Restricted] {
+        for network in [
+            NetMode::None,
+            NetMode::Host,
+            NetMode::Proxy,
+            NetMode::Restricted,
+        ] {
             for supervisor in [false, true] {
                 for listener in [false, true] {
                     for cgroup in [false, true] {

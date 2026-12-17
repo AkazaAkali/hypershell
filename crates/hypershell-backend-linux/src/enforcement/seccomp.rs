@@ -46,6 +46,7 @@ const CLONE_NAMESPACES: u32 = 0x0000_0080
 
 pub(super) fn compile(
     net_mode: NetMode,
+    allow_unix_socket_clients: bool,
     needs_truncate_compensation: bool,
     interactive: bool,
     syscalls: &SyscallPlan,
@@ -75,7 +76,9 @@ pub(super) fn compile(
                 "kernel does not expose the required seccomp KILL_PROCESS action",
             ));
         }
-        let unix_mode = if net_mode == NetMode::None {
+        let unix_mode = if net_mode == NetMode::Proxy && allow_unix_socket_clients {
+            UnixMode::Host
+        } else if matches!(net_mode, NetMode::None | NetMode::Proxy) {
             UnixMode::Deny
         } else {
             UnixMode::Host
@@ -286,7 +289,16 @@ fn build_with_plan(
         // independently below; the explicit offline policy also uses unix=deny.
         argument_allowlist(&mut program, libc::SYS_socket, 0, &[libc::AF_UNIX as u32]);
     }
-    if net == NetMode::None || unix == UnixMode::Deny {
+    if net == NetMode::Proxy {
+        // IP sockets reach the isolated-loopback proxy bridge. AF_UNIX is
+        // included only for the explicit sandboxed-agent IPC opt-in.
+        let mut families = vec![libc::AF_INET as u32, libc::AF_INET6 as u32];
+        if unix == UnixMode::Host {
+            families.push(libc::AF_UNIX as u32);
+        }
+        argument_allowlist(&mut program, libc::SYS_socket, 0, &families);
+    }
+    if matches!(net, NetMode::None | NetMode::Proxy) || unix == UnixMode::Deny {
         // A datagram pair can change its peer or use sendto/sendmsg to reach
         // an external Unix service. Only connected, fixed-peer IPC is kept.
         argument_allowlist(
@@ -1539,6 +1551,39 @@ mod tests {
                 assert_eq!(action(&deny, libc::SYS_socket, args), DENY);
             }
         }
+    }
+
+    #[test]
+    fn proxy_mode_allows_only_ip_sockets_and_fixed_peer_unix_pairs() {
+        let proxy = build(NetMode::Proxy, UnixMode::Deny, 3, 4242);
+        for high in [0, 1, u32::MAX] {
+            for (family, expected) in [
+                (libc::AF_INET as u32, ALLOW),
+                (libc::AF_INET6 as u32, ALLOW),
+                (libc::AF_UNIX as u32, DENY),
+                (libc::AF_VSOCK as u32, DENY),
+                (libc::AF_PACKET as u32, DENY),
+                (u32::MAX, DENY),
+            ] {
+                let args = [(u64::from(high) << 32) | u64::from(family), 1, 0, 0, 0, 0];
+                assert_eq!(action(&proxy, libc::SYS_socket, args), expected);
+            }
+        }
+        assert_fixed_peer_pairs(&proxy);
+    }
+
+    #[test]
+    fn proxy_mode_can_opt_in_to_unix_socket_clients() {
+        let proxy = build(NetMode::Proxy, UnixMode::Host, 3, 4242);
+        for family in [libc::AF_INET, libc::AF_INET6, libc::AF_UNIX] {
+            let args = [family as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0];
+            assert_eq!(action(&proxy, libc::SYS_socket, args), ALLOW);
+        }
+        for family in [libc::AF_VSOCK, libc::AF_PACKET] {
+            let args = [family as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0];
+            assert_eq!(action(&proxy, libc::SYS_socket, args), DENY);
+        }
+        assert_fixed_peer_pairs(&proxy);
     }
 
     #[test]
