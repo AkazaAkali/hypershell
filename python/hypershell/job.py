@@ -215,11 +215,11 @@ class Job:
                 time.sleep(0)
 
     def _poll(self, *, cancellable=False):
-        # Every job shares the same sequential transport. A long wait on any
-        # one of them would also stall other jobs' output and cancellation.
-        with self._sandbox._state_lock:
-            short_wait = cancellable or bool(self._sandbox._streaming_jobs)
-        done = self._request("job.wait", timeout_ms=_STREAM_POLL_MS if short_wait else MAX_WAIT_MS)
+        # A stream must not start between choosing the timeout and sending job.wait.
+        with self._sandbox._stream_lock:
+            with self._sandbox._state_lock:
+                short_wait = cancellable or bool(self._sandbox._streaming_jobs)
+            done = self._request("job.wait", timeout_ms=_STREAM_POLL_MS if short_wait else MAX_WAIT_MS)
         if done.get("type") == "job.pending":
             if not isinstance(done.get("state"), str) or done["state"] not in STATES:
                 raise ProtocolError("invalid job.pending state")

@@ -3,10 +3,11 @@
 import asyncio
 import base64
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from hypershell import Executor, HypershellError, Job, OutputBatch, OutputChunk, ProtocolError, Sandbox
+from hypershell import Executor, HypershellError, Job, OutputBatch, OutputChunk, ProtocolError, Result, Sandbox
 from test_sandbox_unit import FakeClient
 
 
@@ -161,6 +162,84 @@ def test_ordinary_waits_stay_short_until_last_stream_is_cached(client):
         assert len(waits) == 5
         assert all(0 < ms <= 50 for ms in waits[:3])
         assert waits[3:] == [1000, 1000]
+
+
+def test_wait_queued_behind_stream_start_uses_short_budget(client, monkeypatch):
+    # Force a waiter to run at the first unlock after the service starts the
+    # stream. Even a release and immediate reacquire before registration fails.
+    started = threading.Event()
+    queued = threading.Event()
+    sent = threading.Event()
+    request = client.request
+    client.pending = True
+
+    class HandoffLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                queued.set()
+                assert self.lock.acquire(timeout=5)
+
+        def __exit__(self, *args):
+            self.lock.release()
+            if queued.is_set():
+                assert sent.wait(5)
+
+    def gated(kind, **fields):
+        response = request(kind, **fields)
+        if kind == "job.run":
+            # job.started is available, but the SDK has not seen it yet.
+            started.set()
+            assert queued.wait(5)
+        elif kind == "job.wait":
+            sent.set()
+        return response
+
+    with Sandbox() as sandbox, ThreadPoolExecutor(1) as pool:
+        with sandbox._start_job({"argv": ["plain"]}, stream_output=False) as plain:
+            monkeypatch.setattr(sandbox, "_stream_lock", HandoffLock())
+            monkeypatch.setattr(client, "request", gated)
+            stream = pool.submit(sandbox.start, ["stream"])
+            assert started.wait(5)
+            assert plain.wait().ok
+            with stream.result(timeout=5):
+                waits = [fields["timeout_ms"] for kind, fields in client.calls if kind == "job.wait"]
+                assert waits == [50, 50]
+
+
+def test_completed_wait_does_not_queue_behind_another_wait(client, monkeypatch):
+    decoding = threading.Event()
+    other_wait = threading.Event()
+    release = threading.Event()
+    request = client.request
+    decode = Result.from_wire
+
+    with Sandbox() as sandbox, sandbox.start(["one"]) as one, sandbox.start(["two"]) as two:
+        def gated(kind, **fields):
+            if kind == "job.wait" and fields["job_id"] == two.job_id:
+                other_wait.set()
+                assert release.wait(5)
+            return request(kind, **fields)
+
+        def decode_first(response):
+            if response["job_id"] == one.job_id:
+                decoding.set()
+                assert other_wait.wait(5)
+            return decode(response)
+
+        monkeypatch.setattr(client, "request", gated)
+        monkeypatch.setattr(Result, "from_wire", staticmethod(decode_first))
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(one.wait)
+            try:
+                assert decoding.wait(5)
+                second = pool.submit(two.wait)
+                assert first.result(timeout=5).ok
+            finally:
+                release.set()
+            assert second.result(timeout=5).ok
 
 
 def test_switching_readers_does_not_skip_or_duplicate_buffered_stderr(client):
@@ -359,7 +438,8 @@ def test_sandbox_callback_is_outside_locks_and_gets_no_duplicate_final_data(clie
     chunks = []
     with Sandbox() as sandbox:
         def receive(stream, data):
-            assert not sandbox._run_lock.locked() and not sandbox._state_lock.locked()
+            assert (not sandbox._run_lock.locked() and not sandbox._state_lock.locked()
+                    and not sandbox._stream_lock.locked())
             chunks.append((stream, data))
         result = sandbox.run(["task"], on_output=receive)
     assert chunks == [("stdout", result.stdout), ("stderr", result.stderr)]
