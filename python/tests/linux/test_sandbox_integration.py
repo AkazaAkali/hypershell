@@ -178,6 +178,33 @@ def test_exact_argv_binary_streams_and_nonzero_exit_are_results(unprivileged_exe
     assert_reaped(result)
 
 
+def test_binary_output_before_exit_and_replay_after_wait(unprivileged_execution):
+    root = unprivileged_execution["root"]
+    # The child cannot finish until the SDK has actually delivered both fragments.
+    code = r"""
+import os, pathlib, time
+os.write(1, b'\x00\xff')
+os.write(2, b'\xfe')
+while not pathlib.Path('release').exists():
+    time.sleep(0.01)
+os.write(1, b'-tail')
+"""
+    received = {"stdout": bytearray(), "stderr": bytearray()}
+    with Sandbox(workspace=root) as sandbox:
+        with sandbox.start([SYSTEM_PYTHON, "-I", "-c", code], timeout=5) as job:
+            for chunk in job.iter_output(max_bytes=2):
+                received[chunk.stream].extend(chunk.data)
+                if received["stdout"] == b"\x00\xff" and received["stderr"] == b"\xfe":
+                    (root / "release").touch()
+            result = job.wait()
+            assert result.ok and result.stdout == received["stdout"] == b"\x00\xff-tail"
+            assert result.stderr == received["stderr"] == b"\xfe"
+            replay = job.read_output(stdout_offset=0, stderr_offset=0)
+            assert replay.eof and replay.stdout == result.stdout and replay.stderr == result.stderr
+            assert_reaped(result)
+        assert sandbox._client.request("job.list")["jobs"] == []
+
+
 def test_stdin_bytes_are_delivered_to_the_payload(unprivileged_execution):
     with Sandbox(workspace=unprivileged_execution["root"]) as sandbox:
         result = sandbox.run(["/bin/cat"], stdin=b"sdk-piped-payload")

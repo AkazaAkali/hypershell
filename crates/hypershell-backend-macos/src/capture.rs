@@ -54,9 +54,9 @@ pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
 /// Retain only the budget, but observe one extra byte to distinguish exact fit.
 pub(super) fn drain(
     fd: RawFd,
-    output: &mut Vec<u8>,
     remaining: usize,
     exceeded: &mut bool,
+    mut publish: impl FnMut(&[u8]),
 ) -> io::Result<usize> {
     let mut consumed = 0;
     let mut remaining = remaining;
@@ -77,7 +77,9 @@ pub(super) fn drain(
         let count = count as usize;
         consumed += count;
         let keep = count.min(remaining);
-        output.extend_from_slice(&bytes[..keep]);
+        if keep > 0 {
+            publish(&bytes[..keep]);
+        }
         remaining -= keep;
         if count > keep {
             *exceeded = true;
@@ -96,6 +98,31 @@ mod tests {
         os::fd::{AsRawFd, FromRawFd},
         time::Instant,
     };
+
+    #[test]
+    fn drain_publishes_only_retained_bytes_including_the_tail() {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let fd = reader.as_raw_fd();
+        let mut published = Vec::new();
+        let mut exceeded = false;
+        writer.write_all(b"a\0\xff").unwrap();
+        drain(fd, 5, &mut exceeded, |bytes| {
+            published.extend_from_slice(bytes)
+        })
+        .unwrap();
+        assert_eq!(published, b"a\0\xff");
+        assert!(!exceeded);
+
+        writer.write_all(b"tail").unwrap();
+        drop(writer);
+        drain(fd, 2, &mut exceeded, |bytes| {
+            published.extend_from_slice(bytes)
+        })
+        .unwrap();
+        assert!(exceeded);
+        assert_eq!(published, b"a\0\xffta");
+    }
 
     #[test]
     fn readiness_preserves_tail_and_bounds_idle_wait_after_hup() {

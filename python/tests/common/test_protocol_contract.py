@@ -38,6 +38,7 @@ def test_sdk_constants_and_enum_sets_match_rust(contract):
     assert set(STATES) == set(contract["states"])
     assert set(REASONS) == set(contract["reasons"])
     assert REQUIRED_FEATURES <= set(contract["features"])
+    assert "job.output" in contract["features"] and "job.output" not in REQUIRED_FEATURES
     for scope in contract["cleanup_scopes"]:
         reaped = scope == "process_tree"
         parsed = result_from_wire("1", wire_result(reaped=reaped,
@@ -51,12 +52,21 @@ def test_schema_fields_and_required_keys_match_serde(contract):
     definitions = {value["properties"]["type"]["const"]:value for value in schema["$defs"].values()
         if "properties" in value and "type" in value["properties"]}
     assert set(definitions) == {sample["value"]["type"] for sample in contract["requests"]}
+    job_runs = [sample["value"] for sample in contract["requests"] if sample["value"]["type"] == "job.run"]
+    assert any("stream_output" not in run for run in job_runs)
+    assert any(run.get("stream_output") is True for run in job_runs)
     for sample in contract["requests"]:
         definition = definitions[sample["value"]["type"]]
-        assert set(definition["properties"]) == set(sample["value"])
+        properties = set(definition["properties"])
+        if sample["value"]["type"] == "job.run" and "stream_output" not in sample["value"]:
+            properties.remove("stream_output")
+        assert properties == set(sample["value"])
         assert set(definition["required"]) == set(sample["required"])
     assert schema["$defs"]["jobRun"]["properties"]["max_output_bytes"]["anyOf"][0]["maximum"] == MAX_OUTPUT_BYTES
     assert schema["$defs"]["jobWait"]["properties"]["timeout_ms"]["anyOf"][0]["maximum"] == MAX_WAIT_MS
+    output = schema["$defs"]["jobOutput"]["properties"]
+    assert output["max_bytes"]["maximum"] == MAX_OUTPUT_BYTES
+    assert output["timeout_ms"]["maximum"] == MAX_WAIT_MS
 
 
 @pytest.mark.parametrize("field", ["read_only", "read_write", "deny"])

@@ -9,7 +9,7 @@ import threading
 
 from ._platform import DEFAULT_PROFILE
 from .errors import HypershellError
-from .sandbox import Sandbox, _job_fields, _text
+from .sandbox import Sandbox, _job_fields, _text, _validate_callback
 
 
 def _arguments(value):
@@ -96,15 +96,19 @@ class Executor:
         self.close()
         return False
 
-    def run(self, *, code=None, path=None, **options):
+    def run(self, *, code=None, path=None, on_output=None, **options):
         fields = _payload(code=code, path=path)
-        return self._sandbox._run_job({**fields, **_job_fields(**options)})
+        return self._sandbox._run_job({**fields, **_job_fields(**options)}, on_output=on_output)
 
-    def call(self, fn, args, **options):
+    def call(self, fn, args, *, on_output=None, **options):
         fields = _payload(fn=fn, args=args)
-        return self._sandbox._run_job({**fields, **_job_fields(**options)})
+        return self._sandbox._run_job({**fields, **_job_fields(**options)}, on_output=on_output)
 
-    def submit(self, *, code=None, path=None, fn=None, args=None, **options):
+    def submit(self, *, code=None, path=None, fn=None, args=None, on_output=None, **options):
+        return self._submit(None, code=code, path=path, fn=fn, args=args, on_output=on_output, **options)
+
+    def _submit(self, cancelled, /, *, code=None, path=None, fn=None, args=None, on_output=None, **options):
+        _validate_callback(on_output)
         fields = {**_payload(code=code, path=path, fn=fn, args=args), **_job_fields(**options)}
         with self._lock:
             if self._closed:
@@ -113,10 +117,27 @@ class Executor:
                 self._threads = ThreadPoolExecutor(
                     max_workers=self.workers, thread_name_prefix=self._thread_prefix
                 )
-            return self._threads.submit(self._sandbox._run_job, fields)
+            return self._threads.submit(self._sandbox._run_job, fields, on_output=on_output,
+                                        cancelled=cancelled)
 
     async def run_async(self, **options):
-        return await asyncio.wrap_future(self.submit(**options))
+        cancelled = threading.Event()
+        worker = self._submit(cancelled, **options)
+        result = asyncio.wrap_future(worker)
+        try:
+            # Keep the worker's completion observable after asyncio cancellation.
+            return await asyncio.shield(result)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if not worker.cancel():
+                # Repeated cancel() calls must not detach a worker during cleanup.
+                while not result.done():
+                    try:
+                        await asyncio.shield(result)
+                    except asyncio.CancelledError:
+                        continue
+                result.result()  # Surface failures, especially unconfirmed cleanup.
+            raise
 
     def session(self):
         raise HypershellError(

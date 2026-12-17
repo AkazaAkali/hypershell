@@ -53,7 +53,9 @@ fn run_probe(command: &mut Command, timeout: Duration) -> io::Result<(ExitStatus
         let status = child.child.try_wait()?;
         child.reaped = status.is_some();
         let remaining = 4096_usize.saturating_sub(error.len());
-        drain(stderr.as_raw_fd(), &mut error, remaining, &mut exceeded)?;
+        drain(stderr.as_raw_fd(), remaining, &mut exceeded, |bytes| {
+            error.extend_from_slice(bytes)
+        })?;
         if exceeded {
             return Err(io::Error::other("oversized Seatbelt probe diagnostics"));
         }

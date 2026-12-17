@@ -20,7 +20,9 @@ of a file the host can read. A missing executable checks both interfaces
 report runtime status 125, no workload stdout, and a useful diagnostic;
 the SDK must also report no process ID and a runtime error. The SDK test runs against the installed
 bundle and checks IPv4 and IPv6 loopback denial against reachable host
-listeners and round-trips binary data over stdin and stdout. The timeout,
+listeners and round-trips binary data over stdin and stdout. On MXC it
+also waits for both stdout and stderr fragments without a newline before
+allowing the workload to finish, then checks the complete output. The timeout,
 cancellation, disconnect and foreground-exit cases exercise task cleanup.
 Cancellation, disconnect and foreground exit hold a Windows synchronization
 handle to a live descendant to confirm exit.

@@ -3,7 +3,7 @@
 use hypershell_backend_linux::{capabilities, LinuxBackend};
 use hypershell_core::{
     backend::BackendRegistry,
-    execution::{JobSpec, Runtime, TerminationReason},
+    execution::{ExecutionBackend, JobSpec, PythonJob, Runtime, TerminationReason},
     policy::{CompileContext, PolicyCompiler},
 };
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
@@ -77,13 +77,46 @@ fn external_resources_preserve_isolation_and_independent_budgets() {
         TerminationReason::Timeout
     );
     let output = JobSpec::new(
-        snapshot,
+        Arc::clone(&snapshot),
         ["/usr/bin/python3", "-c", "import os; os.write(2,b'x'*4096)"],
     );
     assert_eq!(
         runtime.run(output).unwrap().reason,
         TerminationReason::OutputLimit
     );
+
+    // The worker cannot exhaust the shared budget until the client has read
+    // its binary stdout. Reading that prefix must not restore the budget.
+    let mut output = JobSpec::new(snapshot, std::iter::empty::<&str>());
+    output.python = Some(PythonJob::Code {
+        code: r"import os, time
+os.write(1, b'a\x00\xff')
+while not os.path.exists('release'):
+    time.sleep(0.01)
+os.write(2, b'partial')
+"
+        .into(),
+    });
+    output.stream_output = true;
+    output.max_output_bytes = Some(7);
+    output.timeout = Some(Duration::from_secs(10));
+    let handle = runtime.execute(runtime.prepare(&output).unwrap()).unwrap();
+    let first = handle
+        .read_output(0, 0, 16, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(first.stdout, b"a\0\xff");
+    assert!(first.stderr.is_empty() && !first.eof && handle.result().is_none());
+    fs::write(root.join("release"), b"").unwrap();
+    let result = runtime.wait(&handle, Duration::from_secs(5)).unwrap();
+    fs::remove_file(root.join("release")).unwrap();
+    assert_eq!(result.reason, TerminationReason::OutputLimit);
+    assert_eq!(result.stdout, first.stdout);
+    assert_eq!(result.stderr, b"part");
+    let tail = handle
+        .read_output(first.stdout_offset, first.stderr_offset, 16, Duration::ZERO)
+        .unwrap();
+    assert!(tail.eof && tail.stdout.is_empty());
+    assert_eq!(tail.stderr, result.stderr);
 
     let source = source.replace("open_files_max=256\n", "");
     let snapshot = PolicyCompiler::new(None)

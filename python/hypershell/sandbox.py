@@ -1,17 +1,33 @@
 """One owned Runtime process per Sandbox, with policy compiled by Rust."""
 
 import base64
+import inspect
 import math
 import os
 import ntpath
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
-from .client import Client, MAX_WAIT_MS
+from .client import Client
 from ._platform import DEFAULT_PROFILE
 from .errors import CleanupError, HypershellError, ProtocolError
-from .result import MAX_OUTPUT_BYTES, STATES, U64_MAX, Result, digest, integer, policy_reference
+from .job import Job
+from .result import MAX_OUTPUT_BYTES, U64_MAX, Result, digest, integer, policy_reference
+
+
+def _submission_rejected(error):
+    # Client validates and encodes the entire request before writing any bytes.
+    # Transport failures after writing are reported as ProtocolError.
+    if isinstance(error, ValueError):
+        return True
+    if isinstance(error.details, dict) and "job_id" in error.details:
+        return False
+    return error.code in {
+        "invalid_request", "policy_invalid", "policy_rejected", "policy_unsupported",
+        "command_permission_denied", "registry_full",
+    } or (error.code == "execution_failed" and error.exit_code in (126, 127))
 
 
 def _text(value, name):
@@ -142,6 +158,24 @@ def _job_fields(*, cwd=None, env=None, timeout=None, max_output_bytes=None,
     return fields
 
 
+def _command_fields(argv, **options):
+    if not isinstance(argv, (list, tuple)) or not argv:
+        raise ValueError("argv must be a nonempty list of strings")
+    argv = [_text(value, "argv element") for value in argv]
+    if not argv[0]:
+        raise ValueError("argv[0] must be nonempty")
+    return {"argv": argv, **_job_fields(**options)}
+
+
+def _validate_callback(on_output):
+    if on_output is None:
+        return
+    if not callable(on_output) or any(
+            inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn)
+            or inspect.isasyncgenfunction(fn) for fn in (on_output, on_output.__call__)):
+        raise TypeError("on_output must be a synchronous, non-generator callable")
+
+
 class Sandbox:
     """Run commands under one explicitly selected trusted policy."""
 
@@ -158,6 +192,7 @@ class Sandbox:
         self._closed = False
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
+        self._streaming_jobs = set()
 
     @classmethod
     def from_file(cls, path, *, workspace=None, agent_root=None):
@@ -203,60 +238,100 @@ class Sandbox:
             ) from error
         return {"source": source, **self._bindings}
 
+    def start(self, argv, **options) -> Job:
+        """Start a command with incremental output. Close the returned Job after use."""
+        return self._start_job(_command_fields(argv, **options), stream_output=True)
+
     def run(self, argv, *, cwd=None, env=None, timeout=None, max_output_bytes=None,
-            filesystem=None, capability_drop=None, additional_deny=None, stdin=None):
-        if not isinstance(argv, (list, tuple)) or not argv:
-            raise ValueError("argv must be a nonempty list of strings")
-        argv = [_text(value, "argv element") for value in argv]
-        if not argv[0]:
-            raise ValueError("argv[0] must be nonempty")
-        fields = _job_fields(
-            cwd=cwd, env=env, timeout=timeout, max_output_bytes=max_output_bytes,
+            filesystem=None, capability_drop=None, additional_deny=None, stdin=None,
+            on_output=None):
+        """Wait for a command, optionally calling on_output(stream, data) as bytes arrive."""
+        fields = _command_fields(
+            argv, cwd=cwd, env=env, timeout=timeout, max_output_bytes=max_output_bytes,
             filesystem=filesystem, capability_drop=capability_drop,
             additional_deny=additional_deny, stdin=stdin,
         )
+        if on_output is not None:
+            # User callbacks must not run under a sandbox or transport lock.
+            return self._run_job(fields, on_output=on_output)
         with self._run_lock:
-            return self._run_job({"argv": argv, **fields})
+            return self._run_job(fields)
 
-    def _run_job(self, fields):
+    def _run_job(self, fields, *, on_output=None, cancelled=None):
+        _validate_callback(on_output)
+        if cancelled is not None and cancelled.is_set():
+            return
+        with self._start_job(fields, stream_output=on_output is not None) as job:
+            if on_output is not None:
+                for chunk in job._iter_output(first_max_bytes=8192, cancelled=cancelled):
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                    # A synchronous wrapper can hide an async or generator function.
+                    returned = on_output(chunk.stream, chunk.data)
+                    if inspect.iscoroutine(returned):
+                        returned.close()
+                        raise TypeError("on_output must not return a coroutine")
+                    if inspect.isgenerator(returned) or inspect.isasyncgen(returned):
+                        raise TypeError("on_output must not return a generator")
+            return job._wait(cancelled)
+
+    def _start_job(self, fields, *, stream_output):
+        if stream_output:
+            if "job.output" not in self._get_client().handshake.get("features", ()):
+                raise HypershellError("runtime does not support job.output",
+                                      code="policy_unsupported", exit_code=126)
+            fields = {**fields, "stream_output": True}
+        registration = self._registration()
+        client = self._get_client()
+        with self._transaction():
+            reference = None
+            try:
+                policy = client.request("policy.register", **registration)
+                reference = policy_reference(policy)
+                instance_id, generation, _ = reference
+                if "policy_hash" not in policy or policy["policy_hash"] is not None:
+                    raise ProtocolError("policy_ok must report a null policy_hash before job preparation")
+                started = client.request("job.run", instance_id=instance_id, generation=generation, **fields)
+            except (HypershellError, ValueError) as error:
+                if not _submission_rejected(error):
+                    raise
+                if reference is not None:
+                    self._forget_policy(client, reference)
+                # Raise outside the recovery boundary only after confirmed rollback.
+                rejected = error
+            else:
+                job_id = started.get("job_id")
+                if not isinstance(job_id, str) or not job_id:
+                    raise ProtocolError("expected an opaque job_id")
+                if policy_reference(started) != reference:
+                    raise ProtocolError("job.started policy identity mismatch")
+                expected_hash = digest(started.get("policy_hash"), "policy_hash")
+                if stream_output:
+                    with self._state_lock:
+                        self._streaming_jobs.add(job_id)
+                return Job(self, client, job_id, reference, expected_hash,
+                           fields.get("max_output_bytes", MAX_OUTPUT_BYTES))
+        raise rejected
+
+    @staticmethod
+    def _forget_policy(client, reference):
+        instance_id, generation, _ = reference
+        forgotten = client.request("policy.forget", instance_id=instance_id, generation=generation)
+        if (forgotten.get("instance_id") != instance_id
+                or integer(forgotten.get("generation"), "generation", 1) != generation):
+            raise ProtocolError("invalid policy.forget acknowledgement")
+
+    @contextmanager
+    def _transaction(self, *, allow_invalid_offset=False):
+        """Recover from uncertain IPC or invalid replies, never from user callbacks."""
         try:
-            registration = self._registration()
-            client = self._get_client()
-            policy = client.request("policy.register", **registration)
-            reference = policy_reference(policy)
-            instance_id, generation, _ = reference
-            if "policy_hash" not in policy or policy["policy_hash"] is not None:
-                raise ProtocolError("policy_ok must report a null policy_hash before job preparation")
-            started = client.request("job.run", instance_id=instance_id, generation=generation, **fields)
-            job_id = started.get("job_id")
-            if not isinstance(job_id, str) or not job_id:
-                raise ProtocolError("expected an opaque job_id")
-            if policy_reference(started) != reference:
-                raise ProtocolError("job.started policy identity mismatch")
-            expected_hash = digest(started.get("policy_hash"), "policy_hash")
-            while True:
-                done = client.request("job.wait", job_id=job_id, timeout_ms=MAX_WAIT_MS)
-                if done.get("job_id") != job_id:
-                    raise ProtocolError("job.wait job identity mismatch")
-                if done.get("type") != "job.pending":
-                    break
-                if not isinstance(done.get("state"), str) or done["state"] not in STATES:
-                    raise ProtocolError("invalid job.pending state")
-            if done.get("type") != "job.done":
-                raise ProtocolError("expected job.done or job.pending")
-            if policy_reference(done) != reference or digest(done.get("policy_hash"), "policy_hash") != expected_hash:
-                raise ProtocolError("job.done policy identity mismatch")
-            result = Result.from_wire(done)
-            if not result.cleanup_completed:
-                raise CleanupError("Runtime could not confirm cleanup", details={"result": result})
-            forgotten = client.request("job.forget", job_id=job_id)
-            if forgotten.get("job_id") != job_id:
-                raise ProtocolError("invalid job.forget acknowledgement")
-            forgotten = client.request("policy.forget", instance_id=instance_id, generation=generation)
-            if forgotten.get("instance_id") != instance_id or integer(forgotten.get("generation"), "generation", 1) != generation:
-                raise ProtocolError("invalid policy.forget acknowledgement")
-            return result
+            yield
         except BaseException as failure:
+            # An explicit seek past the captured stream is rejected without
+            # changing the job or the client's current byte positions.
+            if (allow_invalid_offset and isinstance(failure, HypershellError)
+                    and failure.code == "invalid_request"):
+                raise
             # A lost acknowledgement can leave an unknown submitted job.
             # Closing the owned service is the fail-closed recovery path;
             # never retry job.run or delete server-reported filesystem paths.

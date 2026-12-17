@@ -70,6 +70,7 @@ struct RunRequest {
     stdin: Option<Vec<u8>>,
     timeout_ms: Option<u64>,
     max_output_bytes: Option<u64>,
+    stream_output: bool,
 }
 
 fn decode_stdin(raw: Option<String>) -> Result<Option<Vec<u8>>, String> {
@@ -154,18 +155,26 @@ impl Controller {
                 stdin,
                 timeout_ms,
                 max_output_bytes,
+                stream_output,
             } => {
                 let stdin = match decode_stdin(stdin) {
                     Ok(stdin) => stdin,
                     Err(message) => return invalid(id, &message),
                 };
-                match python_job(&argv, code, path, call, args, pool.as_deref()) {
+                match python_job(
+                    &argv,
+                    code,
+                    path,
+                    call,
+                    args.map(|args| *args),
+                    pool.as_deref(),
+                ) {
                     Ok(python) => self.run(
                         id,
                         RunRequest {
                             instance_id,
                             generation,
-                            restrictions,
+                            restrictions: *restrictions,
                             argv,
                             python,
                             pool,
@@ -174,11 +183,26 @@ impl Controller {
                             stdin,
                             timeout_ms,
                             max_output_bytes,
+                            stream_output,
                         },
                     ),
                     Err(message) => invalid(id, message),
                 }
             }
+            Message::JobOutput {
+                job_id,
+                stdout_offset,
+                stderr_offset,
+                max_bytes,
+                timeout_ms,
+            } => self.output(
+                id,
+                &job_id,
+                stdout_offset,
+                stderr_offset,
+                max_bytes,
+                timeout_ms,
+            ),
             Message::JobWait { job_id, timeout_ms } => self.wait(id, &job_id, timeout_ms),
             Message::JobKill { job_id } => self.kill(id, &job_id),
             Message::JobInspect { job_id } => {
@@ -286,6 +310,7 @@ impl Controller {
         spec.stdin = request.stdin;
         spec.timeout = request.timeout_ms.map(Duration::from_millis);
         spec.max_output_bytes = Some(max_output_bytes);
+        spec.stream_output = request.stream_output;
         // Capacity is reserved under the registry lock before prepare can create
         // any resources. The same immutable snapshot reaches Runtime unchanged.
         let prepared = match self.runtime.prepare(&spec) {
@@ -329,6 +354,52 @@ impl Controller {
                 "expansion": expansion,
             }),
         )
+    }
+
+    fn output(
+        &self,
+        id: u64,
+        job_id: &str,
+        stdout_offset: usize,
+        stderr_offset: usize,
+        max_bytes: usize,
+        timeout_ms: u64,
+    ) -> Response {
+        if !(1..=MAX_JOB_OUTPUT_BYTES).contains(&max_bytes) {
+            return invalid(id, "job.output max_bytes must be between 1 and 1048576");
+        }
+        if timeout_ms > MAX_WAIT_MS {
+            return invalid(id, "job.output timeout_ms must be between 0 and 1000");
+        }
+        // Release the registry before waiting, copying, or encoding output.
+        let handle = {
+            let registry = lock(&self.registry);
+            let Some(job) = registry.jobs.get(job_id) else {
+                return unknown_job(id);
+            };
+            job.handle.clone()
+        };
+        match handle.read_output(
+            stdout_offset,
+            stderr_offset,
+            max_bytes,
+            Duration::from_millis(timeout_ms),
+        ) {
+            Ok(page) => Response::new(
+                id,
+                "job.output",
+                json!({
+                    "job_id": job_id,
+                    "stdout": STANDARD.encode(page.stdout),
+                    "stderr": STANDARD.encode(page.stderr),
+                    "stdout_offset": page.stdout_offset,
+                    "stderr_offset": page.stderr_offset,
+                    "eof": page.eof,
+                }),
+            ),
+            Err(ExecutionError::Rejected(message)) => invalid(id, &message),
+            Err(error) => execution_error(id, &error),
+        }
     }
 
     fn wait(&self, id: u64, job_id: &str, timeout_ms: Option<u64>) -> Response {

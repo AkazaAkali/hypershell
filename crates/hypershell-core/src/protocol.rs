@@ -15,6 +15,10 @@ pub const MAX_JOB_OUTPUT_BYTES: usize = 1024 * 1024;
 /// small and finite (no streaming, no unbounded disk use).
 pub const MAX_JOB_STDIN_BYTES: usize = 1024 * 1024;
 
+fn default_output_page_bytes() -> usize {
+    64 * 1024
+}
+
 /// Read one four-byte, big-endian length-prefixed UTF-8 JSON frame.
 ///
 /// EOF is a clean end of stream only between frames. Empty and oversized frames
@@ -124,7 +128,8 @@ messages! {
         instance_id: String,
         generation: u64,
         #[serde(default)]
-        restrictions: crate::policy::JobRestrictions,
+        // Keep large job.run payloads out of each short job.output request.
+        restrictions: Box<crate::policy::JobRestrictions>,
         #[serde(default)]
         argv: Vec<String>,
         #[serde(default)]
@@ -134,7 +139,7 @@ messages! {
         #[serde(default)]
         call: Option<String>,
         #[serde(default)]
-        args: Option<serde_json::Map<String, serde_json::Value>>,
+        args: Option<Box<serde_json::Map<String, serde_json::Value>>>,
         #[serde(default)]
         pool: Option<String>,
         #[serde(default)]
@@ -145,8 +150,22 @@ messages! {
         timeout_ms: Option<u64>,
         #[serde(default)]
         max_output_bytes: Option<u64>,
+        // Older proto=3 services reject unknown fields, even when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stream_output: bool,
         #[serde(default)]
         stdin: Option<String>,
+    },
+    JobOutput("job.output", true) {
+        job_id: String,
+        #[serde(default)]
+        stdout_offset: usize,
+        #[serde(default)]
+        stderr_offset: usize,
+        #[serde(default = "default_output_page_bytes")]
+        max_bytes: usize,
+        #[serde(default)]
+        timeout_ms: u64,
     },
     JobWait("job.wait", true) {
         job_id: String,
@@ -457,11 +476,13 @@ mod tests {
             json!({"type":"policy.register"}),
             json!({"type":"policy.forget","instance_id":"instance","generation":2}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"]}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"],"stream_output":true}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"code":"print(1)","pool":"python-code"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"path":"/usr/share/example.py"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"call":"json:dumps","args":{"obj":[1,true,null]}}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],"restrictions":{"filesystem":{"read_write":["/srv/work"],"add_read_only":["/opt/sdk"],"add_read_write":["/srv/cache"]}}}),
             json!({"type":"job.wait","job_id":"opaque"}),
+            json!({"type":"job.output","job_id":"opaque"}),
             json!({"type":"job.kill","job_id":"opaque"}),
             json!({"type":"job.inspect","job_id":"opaque"}),
             json!({"type":"pool.ensure"}),
@@ -481,6 +502,9 @@ mod tests {
             let output = serde_json::to_value(request).unwrap();
             assert_eq!(output["type"], input["type"]);
             assert_eq!(output["id"], 9);
+            if input["type"] == "job.run" {
+                assert_eq!(output.get("stream_output"), input.get("stream_output"));
+            }
         }
         let request: Request = serde_json::from_value(json!({
             "id":1,"type":"job.run","instance_id":"instance","generation":3,"argv":["/bin/true"],
@@ -520,6 +544,11 @@ mod tests {
             json!({"id":1,"type":"job.run","generation":1,"call":"json:dumps","args":[]}),
             json!({"id":1,"type":"job.run","generation":1,"code":"pass","pool":1}),
             json!({"id":1,"type":"job.wait","job_id":1}),
+            json!({"id":1,"type":"job.run","instance_id":"instance","generation":1,"argv":["cmd"],"stream_output":1}),
+            json!({"id":1,"type":"job.output","job_id":"opaque","stdout_offset":-1}),
+            json!({"id":1,"type":"job.output","job_id":"opaque","stderr_offset":null}),
+            json!({"id":1,"type":"job.output","job_id":"opaque","max_bytes":true}),
+            json!({"id":1,"type":"job.output","job_id":"opaque","offset":1}),
             json!({"id":1,"type":"job.list","job_id":"opaque"}),
             json!({"id":1,"type":"pool.drop","workers":1}),
             json!({"id":1,"type":"unknown"}),

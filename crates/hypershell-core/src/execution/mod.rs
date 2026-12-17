@@ -3,6 +3,7 @@
 //! A backend owns a persistent launcher. Job threads only submit prepared
 //! plans and collect results; they never fork or apply restrictions themselves.
 
+mod output;
 mod python;
 use crate::{
     backend::{
@@ -13,6 +14,8 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hypershell_policy::exec_rules::{Action, RuleSource};
+pub(crate) use output::LiveOutput;
+pub use output::OutputBatch;
 pub use python::{PoolInfo, PythonJob};
 use serde::Serialize;
 use std::{
@@ -43,6 +46,8 @@ pub struct JobSpec {
     pub timeout: Option<Duration>,
     /// `None` inherits the policy limit or the capture safety budget.
     pub max_output_bytes: Option<u64>,
+    /// Allow non-consuming reads of captured output before completion.
+    pub stream_output: bool,
     pub python: Option<PythonJob>,
     pub pool: Option<String>,
     /// Optional finite stdin payload materialized as the child's fd 0.
@@ -68,6 +73,7 @@ impl JobSpec {
             env: BTreeMap::new(),
             timeout: None,
             max_output_bytes: None,
+            stream_output: false,
             python: None,
             pool: None,
             stdin: None,
@@ -299,6 +305,7 @@ pub struct PreparedJob {
     prepared: Instant,
     timeout: Option<Duration>,
     max_output_bytes: u64,
+    stream_output: bool,
     interactive_stdio: bool,
 }
 
@@ -627,6 +634,12 @@ impl Runtime {
             .select_for_policy(&job.snapshot)
             .map_err(ExecutionError::Unsupported)?;
         let descriptor = backend.descriptor();
+        if job.stream_output && (job.interactive_stdio || !backend.supports_output_streaming()) {
+            return Err(ExecutionError::Unsupported(format!(
+                "{} cannot stream output for this job",
+                descriptor.id
+            )));
+        }
         if let Some(field) = declaration.unsupported_operation(descriptor.id) {
             return Err(ExecutionError::Unsupported(format!(
                 "{} cannot enforce {field}",
@@ -682,6 +695,7 @@ impl Runtime {
             prepared: Instant::now(),
             timeout,
             max_output_bytes,
+            stream_output: job.stream_output,
             interactive_stdio: job.interactive_stdio,
         })
     }
@@ -696,15 +710,18 @@ impl ExecutionBackend for Runtime {
         if job.owner != self.owner {
             return Err(ExecutionError::WrongBackend);
         }
-        let control = Arc::new(TaskControl::new(
+        let mut control = TaskControl::new(
             job.timeout,
             job.max_output_bytes as usize,
             job.interactive_stdio,
-        ));
+        );
+        if job.stream_output {
+            control.output = Some(Box::default());
+        }
         let shared = Arc::new(JobShared {
             id: job.id,
             owner: self.owner,
-            control,
+            control: Arc::new(control),
             progress: Mutex::new(JobProgress {
                 history: vec![JobState::Accepted, JobState::Prepared],
                 result: None,
@@ -773,7 +790,7 @@ fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<
         job.plan.execute(Arc::clone(&shared.control))
     }))
     .unwrap_or(Err(ExecutionError::WorkerStopped));
-    let outcome = result.unwrap_or_else(|error| TaskOutcome {
+    let mut outcome = result.unwrap_or_else(|error| TaskOutcome {
         pid: shared.control.started_pid(),
         reason: TerminationReason::RuntimeError {
             message: error.to_string(),
@@ -791,6 +808,10 @@ fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<
         lock(&failed_jobs).push(job.id);
     }
     let mut progress = lock(&shared.progress);
+    // Switch readers to the final result under the same lock that publishes it.
+    if let Some(output) = &shared.control.output {
+        output.finish(&mut outcome);
+    }
     shared.sync_running(&mut progress);
     record_terminal(&mut progress.history, &outcome.reason, reaped);
     progress.result = Some(JobResult {

@@ -3,7 +3,9 @@ use crate::{
     seatbelt::LaunchPlan,
 };
 use hypershell_core::{
-    backend::{Stage, TaskControl, TaskOutcome, TaskSignal, TaskStop},
+    backend::{
+        CapturedStream, OutputStream, Stage, TaskControl, TaskOutcome, TaskSignal, TaskStop,
+    },
     execution::{ExecutionError, TerminationReason},
 };
 use serde_json::json;
@@ -134,8 +136,8 @@ impl Launcher {
         nonblocking(stderr.as_raw_fd())?;
         let start = Instant::now();
         let mut handshake = Vec::new();
-        let mut out = Vec::new();
-        let mut err = Vec::new();
+        let mut out = CapturedStream::default();
+        let mut err = CapturedStream::default();
         let mut exceeded = false;
         let limit = control.output_limit();
         let wall_time = plan.spec.wall_time;
@@ -146,28 +148,30 @@ impl Launcher {
         );
         let stdout_max = plan.spec.stdout_max;
         let stderr_max = plan.spec.stderr_max;
-        let pump =
-            |out: &mut Vec<u8>, err: &mut Vec<u8>, exceeded: &mut bool| -> io::Result<usize> {
-                let mut consumed = drain(
-                    stdout.as_raw_fd(),
-                    out,
+        let pump = |out: &mut CapturedStream,
+                    err: &mut CapturedStream,
+                    exceeded: &mut bool|
+         -> io::Result<usize> {
+            let mut consumed = drain(
+                stdout.as_raw_fd(),
+                limit
+                    .saturating_sub(out.len() + err.len())
+                    .min(stdout_max.saturating_sub(out.len())),
+                exceeded,
+                |bytes| out.append(Some(control), OutputStream::Stdout, bytes),
+            )?;
+            if !*exceeded {
+                consumed += drain(
+                    stderr.as_raw_fd(),
                     limit
                         .saturating_sub(out.len() + err.len())
-                        .min(stdout_max.saturating_sub(out.len())),
+                        .min(stderr_max.saturating_sub(err.len())),
                     exceeded,
+                    |bytes| err.append(Some(control), OutputStream::Stderr, bytes),
                 )?;
-                if !*exceeded {
-                    consumed += drain(
-                        stderr.as_raw_fd(),
-                        err,
-                        limit
-                            .saturating_sub(out.len() + err.len())
-                            .min(stderr_max.saturating_sub(err.len())),
-                        exceeded,
-                    )?;
-                }
-                Ok(consumed)
-            };
+            }
+            Ok(consumed)
+        };
         let mut started_at: Option<Instant> = None;
         let mut eof = false;
         let mut confirmed_setup_failure = false;
@@ -311,8 +315,8 @@ impl Launcher {
             pid: started_at.map(|_| pid),
             reason,
             exit_code,
-            stdout: out,
-            stderr: err,
+            stdout: out.take_local(),
+            stderr: err.take_local(),
             elapsed: started_at.unwrap_or(start).elapsed(),
             queue_duration,
             // The backend guarantees process-group cleanup. Scratch stays
