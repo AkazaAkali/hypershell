@@ -14,6 +14,8 @@ mod legacy_account_secret;
 mod legacy_acl;
 #[cfg(feature = "legacy-dev-trial")]
 mod legacy_boot;
+// Preview helpers are retained for native qualification tests in status-only builds.
+#[cfg_attr(not(feature = "legacy-dev-trial"), allow(dead_code))]
 mod legacy_file_plan;
 mod legacy_identity;
 mod legacy_installation;
@@ -23,13 +25,19 @@ mod legacy_journal_io;
 mod legacy_launch;
 mod legacy_local_pipe;
 mod legacy_network;
+// Preview helpers are retained for native qualification tests in status-only builds.
+#[cfg_attr(not(feature = "legacy-dev-trial"), allow(dead_code))]
 mod legacy_run_guard;
+// Preview helpers are retained for native qualification tests in status-only builds.
+#[cfg_attr(not(feature = "legacy-dev-trial"), allow(dead_code))]
 mod legacy_run_record;
 // Kept disconnected from the status service until authorization and teardown are qualified.
 #[cfg(feature = "legacy-dev-trial")]
 mod legacy_namespace;
 #[cfg(feature = "legacy-dev-trial")]
 mod legacy_provision;
+// Preview helpers are retained for native qualification tests in status-only builds.
+#[cfg_attr(not(feature = "legacy-dev-trial"), allow(dead_code))]
 mod legacy_registration;
 mod legacy_run_request;
 mod legacy_service;

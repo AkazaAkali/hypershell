@@ -86,6 +86,8 @@ pub struct Filesystem {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_only_if_exists: Vec<String>,
     pub read_write: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_write_files_if_exists: Vec<String>,
     pub deny: Vec<String>,
     pub devices_default: DevicesDefault,
     pub devices_allow: Vec<String>,
@@ -1271,6 +1273,7 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
             "read_only",
             "read_only_if_exists",
             "read_write",
+            "read_write_files_if_exists",
             "deny",
             "devices_default",
             "devices_allow",
@@ -1325,6 +1328,22 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
             "must be empty when devices_default is all",
         );
     }
+    let read_write_files_if_exists = if t.has("read_write_files_if_exists") {
+        if !matches!(backend, "windows.mxc" | "macos.seatbelt") {
+            v.error(
+                t.field("read_write_files_if_exists"),
+                "requires windows.mxc or macos.seatbelt",
+            );
+        }
+        sorted_strings(t.strings(
+            v,
+            "read_write_files_if_exists",
+            normal_path,
+            "expected an exact file path",
+        ))
+    } else {
+        Vec::new()
+    };
     Filesystem {
         read_only: sorted_strings(t.strings(v, "read_only", |path| valid_backend_path(path, backend), "expected a normalized absolute path or approved path variable")),
         read_only_if_exists: if t.has("read_only_if_exists") {
@@ -1333,6 +1352,7 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
             Vec::new()
         },
         read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && normal_path(value), if linux { "expected a normalized absolute path or approved path variable outside /dev, other than the filesystem root" } else { "expected a normalized absolute path or approved path variable other than the filesystem root" })),
+        read_write_files_if_exists,
         deny: sorted_strings(t.strings(
             v,
             "deny",
@@ -2338,75 +2358,148 @@ rules = []
     }
 
     #[test]
-    fn builtin_default_profiles_expose_permissive_exec_rules() {
-        use hypershell_exec_rules::{Action, Decision, RuleSource};
-
-        let expected: Table = r#"default = "allow"
-allowlist = []
-denylist = []"#
-            .parse()
-            .unwrap();
-        let argv = ["tool".into(), "one argument".into()];
-        for (name, source) in [
-            ("default", include_str!("../../../profiles/default.toml")),
-            ("python-code", PYTHON),
-            ("macos-tool-execution", MACOS),
+    fn exact_existing_file_grants_require_a_supported_backend() {
+        for (source, supported) in [
+            (include_str!("../../../profiles/default.toml"), false),
+            (MACOS, true),
+            (
+                include_str!("../../../profiles/windows/tool-execution.toml"),
+                true,
+            ),
+            (
+                include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+                false,
+            ),
         ] {
-            let table: Table = source.parse().unwrap();
-            assert_eq!(
-                table.get("exec_rules").and_then(Value::as_table),
-                Some(&expected),
-                "{name}"
+            let source = source.replace(
+                "[filesystem]",
+                "[filesystem]\nread_write_files_if_exists = ['${WORKSPACE}/.git/HEAD']",
             );
-            let policy = PolicyDocumentV1::parse(source).unwrap();
-            assert_eq!(
-                policy.exec_rules.unwrap().evaluate(&argv),
-                Decision {
-                    action: Action::Allow,
-                    source: RuleSource::Default,
-                },
-                "{name}"
-            );
+            if supported {
+                assert!(PolicyDocumentV1::parse(&source).is_ok());
+            } else {
+                assert!(issue_paths(&source)
+                    .iter()
+                    .any(|path| path == "filesystem.read_write_files_if_exists"));
+            }
         }
     }
 
     #[test]
-    fn windows_builtin_checks_direct_command_arguments() {
-        use hypershell_exec_rules::Action;
+    fn builtin_execution_profiles_match_fixed_commands_and_allow_controls() {
+        use hypershell_exec_rules::{Action, RuleSource};
+        use std::ffi::OsString;
 
-        let policy = PolicyDocumentV1::parse(include_str!(
-            "../../../profiles/windows/tool-execution.toml"
-        ))
-        .unwrap();
-        let rules = policy.exec_rules.unwrap();
+        // Keep shipped TOML files standalone. Compare ordered rules before
+        // exercising the command matrix once per distinct platform family.
+        let unix = [
+            include_str!("../../../profiles/default.toml"),
+            PYTHON,
+            MACOS,
+        ];
+        let windows = [
+            include_str!("../../../profiles/windows/tool-execution.toml"),
+            include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
+        ];
+        for (sources, windows) in [(&unix[..], false), (&windows[..], true)] {
+            let mut profiles = sources.iter().map(|source| {
+                let policy = PolicyDocumentV1::parse(source).unwrap();
+                let fs = &policy.filesystem;
+                for grants in [
+                    &fs.read_only,
+                    &fs.read_only_if_exists,
+                    &fs.read_write_files_if_exists,
+                ] {
+                    assert!(!grants.iter().any(|path| {
+                        path == "${WORKSPACE}/.git" || path.starts_with("${WORKSPACE}/.git/")
+                    }));
+                }
+                if windows {
+                    for path in ["${WORKSPACE}/.agents", "${WORKSPACE}/.codex"] {
+                        assert!(fs.read_only_if_exists.iter().any(|grant| grant == path));
+                    }
+                }
+                policy.exec_rules.unwrap()
+            });
+            let rules = profiles.next().unwrap();
+            for other in profiles {
+                assert_eq!(
+                    rules, other,
+                    "built-in exec_rules diverged within a platform family"
+                );
+            }
+            let deny = |argv: &[&str]| {
+                let args: Vec<_> = argv.iter().map(OsString::from).collect();
+                let decision = rules.evaluate(&args);
+                assert_eq!(decision.action, Action::Deny, "{argv:?}");
+                assert!(matches!(decision.source, RuleSource::Deny(_)), "{argv:?}");
+            };
+            let allow = |argv: &[&str]| {
+                let args: Vec<_> = argv.iter().map(OsString::from).collect();
+                assert_eq!(rules.evaluate(&args).action, Action::Allow, "{argv:?}");
+            };
 
-        for argv in [
-            &["cmd", "/c", "echo", "hi"][..],
-            #[cfg(windows)]
-            &[r"C:\Windows\System32\cmd.exe", "/c", "echo hi"],
-            &["git", "reset", "--hard"],
-            &["git.exe", "clean", "-fdx", "target"],
-            &["/portable/bin/git.exe", "clean", "-fdx", "target"],
-            &["git", "stash", "drop"],
-            &["git.exe", "stash", "clear"],
-        ] {
-            assert_eq!(
-                rules.evaluate(&argv.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>()).action,
-                Action::Deny,
-                "{argv:?}"
-            );
-        }
-
-        for argv in [
-            &["git", "status", "--short"][..],
-            &["git.exe", "stash", "list"],
-            &["cmd", "/c", "echo", "hello"],
-        ] {
-            assert_eq!(
-                rules.evaluate(&argv.iter().map(|arg| std::ffi::OsString::from(*arg)).collect::<Vec<_>>()).action,
-                Action::Allow,
-                "{argv:?}"
-            );
+            // These fixtures contain only space-separated literal arguments.
+            for script in [
+                "git credential fill",
+                "git credential approve",
+                "git credential reject",
+                "git credential-cache store",
+                "git reset --hard",
+                "git clean -fdx",
+                "git stash drop",
+                "git stash clear",
+                "terraform destroy",
+                "terragrunt destroy",
+                "pulumi destroy",
+                "cdk destroy",
+            ] {
+                deny(&script.split_ascii_whitespace().collect::<Vec<_>>());
+                deny(&["bash", "-c", script]);
+                deny(&["/bin/bash", "-lc", script]);
+                if windows {
+                    deny(&["bash.exe", "-lc", script]);
+                    deny(&[
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        script,
+                    ]);
+                }
+            }
+            // Also cover executable paths, extensions and trailing arguments.
+            deny(&["/usr/bin/git", "reset", "--hard"]);
+            deny(&["git.exe", "clean", "-fdx", "target"]);
+            deny(&["git.exe", "stash", "clear"]);
+            for argv in [
+                &["git", "status", "--short"][..],
+                &["git.exe", "stash", "list"],
+                &["git", "add", "--", "file"],
+                &["git", "commit", "-m", "test"],
+                &["git", "clean", "-ndx"],
+                &["terraform", "plan"],
+                &["bash", "-c", "git status"],
+                &["bash", "-lc", "echo 'git reset --hard'"],
+            ] {
+                allow(argv);
+            }
+            if windows {
+                for argv in [
+                    &["cmd", "/c", "echo", "hi"][..],
+                    &["cmd.exe", "/c", "echo hi"],
+                    &["cmd.exe", "/c", "rmdir"],
+                    &["powershell", "-Command", "cmd /c rmdir"],
+                    &["powershell.exe", "-NoProfile", "-Command", "cmd /c echo hi"],
+                    &["/portable/bin/git.exe", "clean", "-fdx", "target"],
+                    #[cfg(windows)]
+                    &[r"C:\Windows\System32\cmd.exe", "/c", "echo hi"],
+                ] {
+                    deny(argv);
+                }
+                allow(&["cmd", "/c", "echo", "hello"]);
+                allow(&["powershell", "-Command", "git status"]);
+            }
         }
     }
 

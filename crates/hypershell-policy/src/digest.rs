@@ -104,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_rules_preserve_legacy_profile_digests_and_hash_rules() {
+    fn exec_rules_preserve_archived_profile_digests_and_hash_rules() {
         for (source, baseline_digest) in [
             (
                 include_str!("../../../profiles/python-code.toml"),
@@ -121,9 +121,36 @@ mod tests {
         ] {
             let mut table: toml::Table = source.parse().unwrap();
             table.remove("exec_rules");
+            if table["runtime"]["backend"].as_str() == Some("windows.mxc") {
+                let current_without_rules =
+                    PolicyDocumentV1::parse(&toml::to_string(&table).unwrap()).unwrap();
+                assert_ne!(
+                    document_hash(&current_without_rules).unwrap(),
+                    baseline_digest
+                );
+                // Reconstruct the archived policy only for legacy digest compatibility.
+                // The current Windows default deliberately omits this grant.
+                table["filesystem"]["read_only_if_exists"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, toml::Value::String("${WORKSPACE}/.git".into()));
+            }
             let source = toml::to_string(&table).unwrap();
             let legacy = PolicyDocumentV1::parse(&source).unwrap();
             assert_eq!(document_hash(&legacy).unwrap(), baseline_digest);
+
+            if table["runtime"]["backend"].as_str() == Some("macos.seatbelt") {
+                table["filesystem"].as_table_mut().unwrap().insert(
+                    "read_write_files_if_exists".into(),
+                    toml::Value::Array(vec![toml::Value::String("${WORKSPACE}/.git/HEAD".into())]),
+                );
+                let with_optional_files =
+                    PolicyDocumentV1::parse(&toml::to_string(&table).unwrap()).unwrap();
+                assert_ne!(
+                    document_hash(&with_optional_files).unwrap(),
+                    baseline_digest
+                );
+            }
 
             let configured = format!(
                 "{source}\n[exec_rules]\ndefault = \"deny\"\nallowlist = [[\"git\", \"status\"]]\n"

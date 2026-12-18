@@ -452,7 +452,9 @@ fn run(root: &Path) -> io::Result<()> {
         let success = expected == CapturedExit::Exited(0);
         if success {
             assert_eq!(wire, intent);
-            let (receipt, plan) = controller.preflight_registered_run(&peer, &wire)?;
+            let profile = crate::legacy_registration::legacy_profile()?;
+            let receipt = controller.prepare_registered_intent(&peer, &wire, profile.document_hash())?;
+            let plan = receipt.plan_profile(&profile, controller.scratch_parent()?)?;
             assert_eq!(receipt.program(), registered_program);
             assert_eq!(plan.workspace, workspace);
             assert_eq!(
@@ -593,7 +595,7 @@ fn fixed_guard_tree_payload() {
     fs::write(temp.join("scratch-file"), b"temp").unwrap();
     fs::create_dir(temp.join("scratch-dir")).unwrap();
     fs::write(temp.join("scratch-dir/child"), b"temp").unwrap();
-    for anchor in [".git", ".agents", ".codex"] {
+    for anchor in [".agents", ".codex"] {
         let path = Path::new(anchor);
         if path.join("keep.txt").exists() {
             assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"protected");
@@ -733,7 +735,7 @@ fn scm_status_endpoint() {
         with_identity(caller.base_token(), || -> io::Result<()> {
             fs::create_dir(&workspace)?;
             fs::write(workspace.join("allowed.txt"), b"fixture")?;
-            for name in [".git", ".agents", ".codex"] {
+            for name in [".agents", ".codex"] {
                 if !trial_absent {
                     fs::create_dir(workspace.join(name))?;
                     fs::write(workspace.join(name).join("keep.txt"), b"protected")?;
@@ -819,7 +821,7 @@ fn scm_status_endpoint() {
                 before.push((path, snapshot));
             }
             if !trial_absent {
-                for name in [".git", ".agents", ".codex"] {
+                for name in [".agents", ".codex"] {
                     for path in [workspace.join(name), workspace.join(name).join("keep.txt")] {
                         let snapshot = snapshot_acl(&path)?;
                         before.push((path, snapshot));
@@ -977,7 +979,7 @@ fn scm_status_endpoint() {
                 assert!(String::from_utf8_lossy(&stdout).contains("fixed_guard_tree_payload ... ok"));
                 assert_eq!(fs::read(workspace.join("created.txt"))?, b"inside");
                 assert_eq!(fs::read(workspace.join("created-dir/nested.txt"))?, b"nested");
-                for anchor in [".git", ".agents", ".codex"] {
+                for anchor in [".agents", ".codex"] {
                     if trial_absent {
                         assert!(!workspace.join(anchor).exists(), "reservation was not removed");
                     } else {
@@ -994,7 +996,7 @@ fn scm_status_endpoint() {
                     let name = entry?.file_name().to_string_lossy().into_owned();
                     assert!(name != "namespace-v1" && !name.starts_with("hypershell-"), "scratch state remained: {name}");
                 }
-                for anchor in [".git", ".agents", ".codex"] {
+                for anchor in [".agents", ".codex"] {
                     if trial_absent {
                         assert!(!workspace.join(anchor).exists());
                     }

@@ -26,7 +26,12 @@ Prepare the release executable and its SHA-256 from an independently trusted
 source. Register the built-in Windows PowerShell or a machine-wide PowerShell
 installation. For Python Executor, optionally register a Python interpreter
 under administrator-controlled Program Files. Do not register an installation
-whose DLL or module directories are writable by ordinary users.
+whose DLL or module directories are writable by ordinary users. Add `-Git`
+to opt in to 64-bit Git for Windows installed under the OS-default Program
+Files directory, in its standard `Git` subdirectory. Setup registers the
+absolute paths to `cmd\git.exe`, `mingw64\bin\git.exe`, and
+`usr\bin\bash.exe` for direct execution. An update that replaces a
+registered image requires removing and provisioning the service again.
 
 ```powershell
 $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
@@ -57,6 +62,11 @@ root when its file-system provider cannot resolve the workspace under the
 worker's existing access rights, even though the process working directory
 is correct. Legacy does not grant access to private ancestor directories.
 
+The registration binds to the built-in Legacy profile digest. To upgrade an
+existing preview installation to a release with new built-in command rules,
+uninstall and provision it again from the trusted deployment session. Use the
+matching CLI release for subsequent jobs.
+
 In the ordinary caller's shell, use their normal copy of the same release CLI:
 
 ```powershell
@@ -64,6 +74,16 @@ $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powe
 hypershell run --profile windows-legacy --workspace C:\Projects\MyProject -- `
   $shell -NoProfile -Command 'Get-Location'
 ```
+
+With Git for Windows registered by the installer, the Legacy runner adds the
+installed Git command directory to the job's `PATH`. A job that launches
+Git Bash directly also gets its installed Unix tools. The runner supplies
+Git's ownership exception for only the job's validated workspace path using
+process-local command configuration. It clears broader `safe.directory`
+entries from earlier scopes for these Git invocations, disables Git hooks
+and fsmonitor by default, and leaves machine and user Git configuration
+files untouched. Repository-selected helpers and filters run under the same
+Legacy token and Job Object as Git.
 
 Uninstall from the trusted session with `.\tools\windows\legacy-setup.ps1 -Remove`.
 The script refuses an unrecognized service or pending recovery. After a
@@ -107,7 +127,7 @@ not, use a supported host.
    environment. Do not discover the expected account by trusting whichever
    token a workload supplies. No request may switch to another account.
    The installer separately registers the approved NTFS project parent and
-   PowerShell/Python image identities. The scoped path accepts only a strict
+   PowerShell and optional Python and Git for Windows image identities. The scoped path accepts only a strict
    descendant owned by the authenticated caller under that parent; each
    task rechecks its stable file identity. Keep normal caller-only inherited
    access for private files and directory traversal for the worker where
@@ -173,3 +193,5 @@ Builds without the opt-in Legacy feature, installations without a trusted
 scoped registration, and policies other than the registered built-in profile
 fail closed. The privileged account-native fixture is separate from the documented installer;
 its passing probes are not a substitute for the common suite.
+
+The preview admits at most four simultaneous run connections and at most 64 existing file objects per workspace authorization. Further requests may be refused or time out while waiting for authorization. New workspace authorizations are chosen in FIFO order. Compatible jobs can join the current authorization while other workspaces wait. The broker bounds the admission wait to 572 seconds.

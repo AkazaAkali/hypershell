@@ -89,54 +89,84 @@ unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_v
 
 fn serve(status: SERVICE_STATUS_HANDLE) -> io::Result<()> {
     publish(status, SERVICE_START_PENDING, NO_ERROR)?;
-    #[allow(unused_mut)]
-    let mut installed = InstalledController::open()?;
-    let mut pipe = installed.local_endpoint()?;
+    let installed = InstalledController::open()?;
+    let mut first = installed.local_endpoint()?;
+    #[cfg(feature = "legacy-dev-trial")]
+    let mut peers = (1..legacy_local_pipe::SERVICE_INSTANCES)
+        .map(|_| installed.local_worker_endpoint())
+        .collect::<io::Result<Vec<_>>>()?;
     publish(status, SERVICE_RUNNING, NO_ERROR)?;
+
+    #[cfg(not(feature = "legacy-dev-trial"))]
+    let result = serve_worker(&installed, &mut first);
+    #[cfg(feature = "legacy-dev-trial")]
+    let result = {
+        let coordinator = crate::legacy_trial::TrialCoordinator::new(&installed);
+        // Borrow the pipes so even a failed worker holds its endpoint until all workers exit.
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for pipe in std::iter::once(&mut first).chain(&mut peers) {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve_worker(&installed, &coordinator, pipe)
+                    }))
+                    .unwrap_or_else(|_| Err(io::Error::other("Legacy service worker panicked")))
+                    .inspect_err(|_| STOP.store(true, Ordering::Release))
+                });
+                workers.push(worker.inspect_err(|_| STOP.store(true, Ordering::Release))?);
+            }
+            // The scope joins remaining workers even on an early error.
+            for worker in workers {
+                worker
+                    .join()
+                    .expect("Legacy worker panic handled in worker")?;
+            }
+            Ok(())
+        })
+    };
+    publish(status, SERVICE_STOP_PENDING, NO_ERROR)?;
+    result
+}
+
+fn serve_worker(
+    installed: &InstalledController,
+    #[cfg(feature = "legacy-dev-trial")] coordinator: &crate::legacy_trial::TrialCoordinator<'_>,
+    pipe: &mut legacy_local_pipe::LocalPipe,
+) -> io::Result<()> {
+    use legacy_local_pipe::Request;
     while !STOP.load(Ordering::Acquire) {
         if let Ok((peer, request)) = pipe.receive_request(Duration::from_millis(250)) {
             if installed.verify_status_peer(&peer).is_ok() {
                 let budget = Duration::from_secs(1);
                 let _ = match request {
-                    legacy_local_pipe::Request::Status => pipe.reply_status(budget),
+                    #[cfg(not(feature = "legacy-dev-trial"))]
+                    Request::Run(_) => pipe.reply_run_unavailable(budget),
+                    Request::Status => pipe.reply_status(budget),
                     #[cfg(feature = "legacy-dev-trial")]
-                    legacy_local_pipe::Request::ScopedProbe => {
-                        if installed.ready_or_recoverable().unwrap_or(false)
-                            && crate::legacy_registration::Registration::validate_scoped_installation(
-                                installed.install_root(),
-                            ).is_ok()
+                    Request::ScopedProbe if coordinator.ready() => pipe.reply_scoped_ready(budget),
+                    #[cfg(feature = "legacy-dev-trial")]
+                    Request::ScopedProbe => pipe.reply_run_unavailable(budget),
+                    #[cfg(feature = "legacy-dev-trial")]
+                    Request::Run(intent) => {
+                        let frame = match coordinator
+                            .run(&peer, &intent, pipe, || STOP.load(Ordering::Acquire))
                         {
-                            pipe.reply_scoped_ready(budget)
-                        } else {
-                            pipe.reply_run_unavailable(budget)
-                        }
-                    }
-                    #[cfg(feature = "legacy-dev-trial")]
-                    legacy_local_pipe::Request::Run(intent) => {
-                        let frame = match crate::legacy_trial::run(
-                            &mut installed,
-                            &peer,
-                            &intent,
-                            &mut pipe,
-                            || STOP.load(Ordering::Acquire),
-                        ) {
-                            Ok(result) => crate::legacy_trial::reply(result),
+                            Ok((result, pending, queued)) => {
+                                crate::legacy_trial::reply(result, pending, queued)
+                            }
                             Err(error) => crate::legacy_trial::rejected_reply(
                                 error,
                                 installed.cleanup_clear().unwrap_or(false),
                             ),
                         };
-                        let _ = pipe.reply_trial(&frame, Duration::from_secs(6));
-                        Ok(())
+                        pipe.reply_trial(&frame, Duration::from_secs(6))
                     }
-                    #[cfg(not(feature = "legacy-dev-trial"))]
-                    legacy_local_pipe::Request::Run(_) => pipe.reply_run_unavailable(budget),
                 };
             }
         }
         pipe.reset()?;
     }
-    publish(status, SERVICE_STOP_PENDING, NO_ERROR)
+    Ok(())
 }
 
 struct ScHandle(SC_HANDLE);

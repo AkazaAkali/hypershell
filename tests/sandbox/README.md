@@ -1,7 +1,8 @@
 # Default-profile operation checks
 
 Run with a native Hypershell executable and an ordinary account. On Linux the
-account needs the usual cgroup delegation. Windows Bash cases require a Git
+account needs the usual cgroup delegation. The Linux and macOS Git cases
+require Git on the host PATH. Windows Bash cases require a Git
 for Windows distribution with AppContainer-compatible MSYS2 support.
 
 ```sh
@@ -27,10 +28,17 @@ and do not validate the original system paths.
 On Windows, the `-valid-powershell` cases test the allowed operations. The
 original invalid spellings pass the compatibility check only when both the
 host and sandbox produce the expected PowerShell parameter error and preserve
-the fixture. The policy tests cover bare Git program tokens. The Git repository
-cases submit the portable executable by full path and compare HEAD,
-index entries, stash revisions, and fixture file contents before and after the
-call. The `-forced-control` cases use `taskkill /F` on disposable processes and keep the
+the fixture. The Git repository cases submit the executable by full path and
+by fixed Bash or Windows PowerShell command strings. They require an
+`exec_rules` denial and compare HEAD, index entries, stash revisions, and
+fixture file contents before and after the call. Shell echo controls verify
+that harmless commands still start. Windows also exercises the fixed
+`cmd /c echo hi` and argument-free `cmd /c rmdir` policy checks.
+
+Workspace-root metadata cases verify that the default profile allows deleting
+`.git/index.lock`, `.git`, and `.git/HEAD`, and updating and deleting
+`.git/config`. On Windows, the `.agents` and `.codex` fixtures must survive.
+The `-forced-control` cases use `taskkill /F` on disposable processes and keep the
 original graceful termination results visible.
 
 Windows runs the process checks by default. Run them on their own with `--windows-process-only`. Graceful
@@ -50,5 +58,19 @@ result visible, and A-56 checks `Stop-Process` as a separate way to
 terminate a child of the sandbox.
 
 Use `--allow-known-failures` on the Windows acceptance VM to report recognized
-A-52 access-denied and MXC taskkill logon failures as XFAIL. Other failures
+MXC taskkill logon failures as XFAIL. Other failures
 still make the script exit nonzero. The JSON keeps the original observations.
+
+## Native exact-file authorization
+
+Run on macOS Seatbelt or Windows MXC with the matching native executable.
+
+```sh
+python tests/sandbox/optional_writable_files.py --runtime ./hypershell --output optional-files.json
+```
+
+The disposable profile grants an existing HEAD inside a read-only .git.
+The runner checks overwrite, deletion, same-job recreation, missing targets,
+protected siblings, directory targets, hard links and linked ancestors.
+It also checks rejected grants outside the workspace. On Windows, the final
+case verifies account-home protection against spoofed launcher environment.

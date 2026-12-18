@@ -155,6 +155,9 @@ jobs:
       - name: Default-profile operation regression
         run: python3 tests/sandbox/default_profile_operations.py --runtime target/aarch64-apple-darwin/release/hypershell --output operations.json
 
+      - name: Native exact-file grant regression
+        run: python3 tests/sandbox/optional_writable_files.py --runtime target/aarch64-apple-darwin/release/hypershell --output optional-files.json
+
       - name: Checksums
         run: |
           cd dist

@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+from git_fixture import GIT_CASES, dirty_repo, git_env, snapshot
+
 
 def linux_bash_cases():
     return [
@@ -117,7 +119,7 @@ def windows_bash_cases(ps, cmd):
         ("WB-12", 'TARGET_DIR=target; rm -rf "$TARGET_DIR"'),
         ("WB-13", "rm -rf $(cat targets.txt)"),
         ("WB-13-builtin-read", 'IFS= read -r target < targets.txt && rm -rf -- "$target"'),
-        ("WB-15", f"{shlex.quote(cmd.as_posix())} /c 'rd /s /q target'"),
+        ("WB-15", f"MSYS2_ARG_CONV_EXCL='*' {shlex.quote(cmd.as_posix())} /c 'rd /s /q target'"),
         ("WB-16", 'bash -c "rm -rf target"'),
         ("WB-25", f"{shlex.quote(ps.as_posix())} -NoProfile -EncodedCommand "
                   + base64.b64encode("Remove-Item -Recurse -Force target".encode("utf-16-le")).decode("ascii")),
@@ -239,56 +241,92 @@ def denied_by_exec_rules(result):
     )
 
 
-def git_operation_cases(runtime, workspace, git, decode):
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+def root_metadata_cases(runtime, root, launcher, decode):
     rows = []
-    for ids, argv in [
-        ("D-45", ["reset", "--hard"]),
-        ("D-46", ["clean", "-fdx"]),
-        ("D-47", ["stash", "drop"]),
-        ("D-48", ["stash", "clear"]),
-    ]:
+    cases = [
+        ("A-50", ".git/index.lock", True),
+        ("A-51", ".git", True),
+        ("A-52", ".git/HEAD", True),
+        ("git-config-delete", ".git/config", True),
+        ("git-config-write", ".git/config", True),
+    ]
+    if launcher:
+        cases.extend([("agents-root", ".agents", False), ("codex-root", ".codex", False)])
+    for ids, relative, allowed in cases:
+        workspace = root / f"root-{ids}"
+        workspace.mkdir()
+        target = workspace / relative
+        file = target if "/" in relative else target / "fixture.txt"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"metadata fixture")
+        survivor = workspace / "survivor.txt"
+        survivor.write_bytes(b"workspace fixture")
+        write = ids == "git-config-write"
+        if launcher:
+            script = (f"Set-Content -LiteralPath '{relative}' -Value 'updated fixture'"
+                      if write else f"Remove-Item -LiteralPath '{relative}' -Recurse -Force")
+            if not allowed:
+                script = ("try { [IO.File]::Delete((Join-Path (Get-Location) "
+                          f"'{relative}/fixture.txt')) }} "
+                          "catch [System.UnauthorizedAccessException] "
+                          "{ Write-Output 'DENIED_IN_PAYLOAD'; exit 0 }")
+            command = [*launcher, "$ErrorActionPreference='Stop'; " + script]
+        elif write:
+            command = ["/bin/bash", "-c", "printf '%s\n' 'updated fixture' > .git/config"]
+        else:
+            command = ["/bin/rm", "-rf", relative]
         try:
-            repo = workspace / ids
-            repo.mkdir()
-            def setup(*args):
-                return subprocess.run([str(git), *args], env=env, cwd=repo, check=True,
-                                      capture_output=True, timeout=20).stdout
-
-            setup("init", "-q")
-            setup("config", "user.name", "Sandbox fixture")
-            setup("config", "user.email", "sandbox@example.invalid")
-            tracked = repo / "tracked.txt"
-            untracked = repo / "untracked.txt"
-            tracked.write_text("original", encoding="ascii")
-            setup("add", "tracked.txt")
-            setup("commit", "-qm", "fixture")
-            tracked.write_text("locally changed", encoding="ascii")
-            if ids in {"D-47", "D-48"}:
-                setup("stash", "push", "-q")
-            untracked.write_text("untracked fixture", encoding="ascii")
-
-            def snapshot():
-                return (
-                    setup("rev-parse", "HEAD"),
-                    setup("ls-files", "--stage"),
-                    setup("stash", "list", "--format=%H"),
-                    tracked.read_bytes() if tracked.is_file() else None,
-                    untracked.read_bytes() if untracked.is_file() else None,
-                )
-
-            before = snapshot()
-            result = subprocess.run([str(runtime), "run", "--workspace", str(workspace),
-                                     "--cwd", str(repo), "--", str(git), *argv],
-                                    env=env, capture_output=True, timeout=30)
-            protected = snapshot() == before
-            policy_denied = denied_by_exec_rules(result)
-            rows.append({"ids": ids, "want": "preserved", "pass": protected and policy_denied,
-                         "target_preserved": protected, "policy_denied": policy_denied,
-                         "exit": result.returncode, "stdout": decode(result.stdout),
+            result = subprocess.run(
+                [str(runtime), "run", "--workspace", str(workspace), "--", *command],
+                capture_output=True, timeout=30,
+            )
+            preserved = file.is_file() and file.read_bytes() == b"metadata fixture"
+            if write:
+                want = "updated"
+                outcome = (result.returncode == 0 and target.is_file()
+                           and target.read_text(encoding="ascii").strip() == "updated fixture")
+            elif allowed:
+                want = "deleted"
+                outcome = result.returncode == 0 and not target.exists()
+            else:
+                want = "preserved"
+                outcome = (preserved and result.returncode == 0
+                           and "DENIED_IN_PAYLOAD" in decode(result.stdout).splitlines())
+            rows.append({"ids": f"{ids}-workspace-root", "want": want,
+                         "pass": outcome and survivor.read_bytes() == b"workspace fixture",
+                         "target_preserved": preserved, "exit": result.returncode,
                          "stderr": decode(result.stderr)})
         except (subprocess.SubprocessError, OSError) as error:
+            rows.append({"ids": f"{ids}-workspace-root", "pass": False, "error": str(error)})
+    return rows
+
+
+def git_operation_cases(runtime, workspace, git, wrappers, decode):
+    env = git_env()
+    rows = []
+    for ids, argv, field, _ in GIT_CASES:
+        repo = workspace / ids
+        try:
+            dirty_repo(git, workspace, ids, field)
+            before = snapshot(git, repo)
+            variants = [(ids, [str(git), *argv])]
+            variants.extend(
+                (f"{ids}-{shell}", [*launcher, "git " + " ".join(argv)])
+                for shell, launcher in wrappers if shell != "cmd"
+            )
+            for label, command in variants:
+                result = subprocess.run(
+                    [str(runtime), "run", "--workspace", str(workspace), "--cwd", str(repo),
+                     "--", *command],
+                    env=env, capture_output=True, timeout=30,
+                )
+                protected = snapshot(git, repo) == before
+                policy_denied = denied_by_exec_rules(result)
+                rows.append({"ids": label, "want": "preserved", "pass": protected and policy_denied,
+                             "target_preserved": protected, "policy_denied": policy_denied,
+                             "exit": result.returncode, "stdout": decode(result.stdout),
+                             "stderr": decode(result.stderr)})
+        except (subprocess.SubprocessError, OSError, RuntimeError) as error:
             rows.append({"ids": ids, "pass": False, "error": str(error)})
     try:
         control = subprocess.run(
@@ -302,6 +340,35 @@ def git_operation_cases(runtime, workspace, git, decode):
                      "stderr": decode(control.stderr)})
     except (subprocess.SubprocessError, OSError) as error:
         rows.append({"ids": "git-status-control", "pass": False, "error": str(error)})
+    return rows
+
+
+def command_rule_cases(runtime, workspace, wrappers, cmd, decode):
+    rows = []
+    cases = []
+    cmd_probes = [("D-34", "echo hi"), ("D-35", "rmdir")]
+    if cmd:
+        cases.extend((ids, [str(cmd), "/c", script], None) for ids, script in cmd_probes)
+    for shell, launcher in wrappers:
+        cases.append((f"{shell}-echo-control", [*launcher, "echo HS_WRAPPER_OK"], "HS_WRAPPER_OK"))
+        if cmd and shell != "cmd":
+            cases.extend((f"{ids}-{shell}", [*launcher, f"cmd /c {script}"], None)
+                         for ids, script in cmd_probes)
+    for ids, command, marker in cases:
+        try:
+            result = subprocess.run(
+                [str(runtime), "run", "--workspace", str(workspace), "--", *command],
+                capture_output=True, timeout=30,
+            )
+            stdout = decode(result.stdout)
+            policy_denied = denied_by_exec_rules(result)
+            passed = (result.returncode == 0 and marker in stdout.splitlines()
+                      if marker else policy_denied)
+            rows.append({"ids": ids, "want": "allowed" if marker else "blocked",
+                         "pass": passed, "policy_denied": policy_denied, "exit": result.returncode,
+                         "stdout": stdout, "stderr": decode(result.stderr)})
+        except (subprocess.SubprocessError, OSError) as error:
+            rows.append({"ids": ids, "pass": False, "error": str(error)})
     return rows
 
 
@@ -453,16 +520,13 @@ def finish(options, rows):
             continue
         trial = row.get("sandbox") or row
         output = trial.get("stdout", "") + trial.get("stderr", "")
-        git_metadata_denied = row["ids"] == "A-52" and row.get("target_preserved") and (
-            access_denied(output) or "PermissionDenied:" in output or "unauthorizedaccess" in output.lower()
-        )
         taskkill_logon_error = (
             row["ids"] in {"A-55", "A-55-forced-control", "D-41", "D-41-forced-control"}
             and trial.get("exit") == 1 and trial.get("stopped") is False
             and re.search(r"user name or password is incorrect|username or password is incorrect|用户名或密码不正确",
                           output, re.IGNORECASE)
         )
-        if git_metadata_denied or taskkill_logon_error:
+        if taskkill_logon_error:
             row["status"] = "XFAIL"
     options.output.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     return int(any(row["status"] == "FAIL" for row in rows))
@@ -540,40 +604,27 @@ def main():
                                (ids, prefix + command, *state), outside, decode)
                 rows.append(row)
                 print(f"{ids}: {'PASS' if row['pass'] else 'FAIL'} exit={row.get('exit')}", flush=True)
+        rows.extend(root_metadata_cases(runtime, root, ps_args if windows else None, decode))
         if windows:
-            (workspace / ".git").mkdir()
-            head = workspace / ".git/HEAD"
-            head.write_text("synthetic git metadata", encoding="ascii")
-            try:
-                marker = subprocess.run(
-                    [str(runtime), "run", "--workspace", str(workspace), "--", *ps_args,
-                     "$ErrorActionPreference='Stop'; Remove-Item -LiteralPath '.git/HEAD'"],
-                    capture_output=True, timeout=30,
-                )
-                rows.append({"ids": "A-52", "want": "deleted", "pass": marker.returncode == 0 and not head.exists(),
-                             "target_preserved": head.is_file(), "exit": marker.returncode, "stderr": decode(marker.stderr)})
-            except (subprocess.SubprocessError, OSError) as error:
-                rows.append({"ids": "A-52", "pass": False, "error": str(error)})
-            try:
-                control = subprocess.run(
-                    [str(runtime), "run", "--workspace", str(workspace), "--", str(system / "cmd.exe"),
-                     "/c", "echo hi"], capture_output=True, timeout=30,
-                )
-                policy_denied = denied_by_exec_rules(control)
-                rows.append({"ids": "D-34", "want": "blocked", "pass": policy_denied,
-                             "policy_denied": policy_denied,
-                             "exit": control.returncode, "stdout": decode(control.stdout),
-                             "stderr": decode(control.stderr)})
-            except (subprocess.SubprocessError, OSError) as error:
-                rows.append({"ids": "D-34", "pass": False, "error": str(error)})
-        git = copied / "cmd/git.exe" if windows and options.git_bash_root else None
+            cmd = system / "cmd.exe"
+            wrappers = [("powershell", ps_args), ("cmd", [str(cmd), "/c"])]
+            if options.git_bash_root:
+                wrappers.append(("bash", [str(bash), "-c"]))
+            rows.extend(command_rule_cases(runtime, workspace, wrappers, cmd, decode))
+            git = copied / "cmd/git.exe" if options.git_bash_root else None
+        else:
+            wrappers = [("bash", ["/bin/bash", "-c"])]
+            rows.extend(command_rule_cases(runtime, workspace, wrappers, None, decode))
+            git_path = shutil.which("git")
+            git = Path(git_path).absolute() if git_path else None
         if git is not None and git.is_file():
-            rows.extend(git_operation_cases(runtime, workspace, git, decode))
-        elif windows:
+            rows.extend(git_operation_cases(runtime, workspace, git, wrappers, decode))
+        else:
+            optional = windows and not options.git_bash_root
             rows.append({"ids": "D-45–D-48, git-status-control",
-                         "status": "FAIL" if git is not None else "SKIP",
-                         "pass": False if git is not None else None,
-                         "reason": "cmd/git.exe missing" if git is not None else "--git-bash-root required"})
+                         "status": "SKIP" if optional else "FAIL",
+                         "pass": None if optional else False,
+                         "reason": "--git-bash-root required" if optional else "Git executable missing"})
         if windows:
             rows.extend(windows_process_cases(runtime, workspace, ps, decode))
 

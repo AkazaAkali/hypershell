@@ -97,6 +97,8 @@ pub enum FsBackend {
 pub struct FsPolicy {
     readonly: Vec<PathBuf>,
     writable: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    optional_writable_files: Vec<PathBuf>,
     deny: Vec<DirectoryDeny>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     deny_globs: Vec<PathBuf>,
@@ -126,6 +128,10 @@ pub struct DirectoryDeny {
 }
 
 impl FsPolicy {
+    pub fn optional_writable_files(&self) -> &[PathBuf] {
+        &self.optional_writable_files
+    }
+
     pub fn readonly(&self) -> &[PathBuf] {
         &self.readonly
     }

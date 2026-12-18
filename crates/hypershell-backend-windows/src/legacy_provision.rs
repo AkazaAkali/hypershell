@@ -43,6 +43,12 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
     let [verb, rest @ ..] = args else {
         return Err(invalid("missing Legacy provisioning operation"));
     };
+    if verb == "recover" && rest.is_empty() {
+        let controller = InstalledController::open()?;
+        controller.recover_offline()?;
+        println!("{}", serde_json::json!({ "cleanup_completed": true }));
+        return Ok(());
+    }
     if verb == "uninstall-check" && rest.is_empty() {
         // Holding the install record proves the still-installed service is
         // not running. Share violations and ambiguous marker state fail closed.
@@ -56,7 +62,7 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         println!("{}", serde_json::json!({ "account": account, "sid": sid }));
         return Ok(());
     }
-    if verb != "prepare" || !matches!(rest.len(), 5 | 6) {
+    if verb != "prepare" || !(5..=7).contains(&rest.len()) {
         return Err(invalid("invalid Legacy provisioning arguments"));
     }
     let [worker, worker_sid, caller_sid, approved_parent, shell, optional @ ..] = rest else {
@@ -83,8 +89,18 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         PathBuf::from(shell),
         PathBuf::from(approved_parent),
     )?;
-    if let [python] = optional {
+    let (python, git) = match optional {
+        [] => (None, false),
+        [flag] if flag == "--git" => (None, true),
+        [python] => (Some(python), false),
+        [python, flag] if flag == "--git" && python != "--git" => (Some(python), true),
+        _ => return Err(invalid("invalid optional Legacy provisioning arguments")),
+    };
+    if let Some(python) = python {
         registration = registration.with_python(PathBuf::from(python))?;
+    }
+    if git {
+        registration = registration.with_git()?;
     }
 
     // The trusted caller closes stdin after this one fixed-size credential;
@@ -96,7 +112,9 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
     let mut input = io::stdin().lock();
     input.read_exact(&mut secret.ascii[..52])?;
     if input.read(&mut secret.ascii[52..])? != 0
-        || !secret.ascii[..52].iter().all(|byte| (33..=126).contains(byte))
+        || !secret.ascii[..52]
+            .iter()
+            .all(|byte| (33..=126).contains(byte))
     {
         return Err(invalid("invalid framed Legacy setup credential"));
     }
