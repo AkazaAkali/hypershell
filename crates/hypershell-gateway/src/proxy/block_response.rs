@@ -25,6 +25,7 @@ fn is_policy_rejection(reason: Reason) -> bool {
         Reason::WhitelistMatch
             | Reason::BlacklistMatch
             | Reason::DefaultPolicy
+            | Reason::SniMismatch
             | Reason::BinaryNotFound
             | Reason::AuthorityMismatch
     )
@@ -92,6 +93,7 @@ mod tests {
             Reason::WhitelistMatch,
             Reason::BlacklistMatch,
             Reason::DefaultPolicy,
+            Reason::SniMismatch,
             Reason::BinaryNotFound,
             Reason::AuthorityMismatch,
         ] {
@@ -99,6 +101,7 @@ mod tests {
         }
         // 502：目标出站失败类。
         for reason in [
+            Reason::DnsResolveError,
             Reason::TargetTlsError,
             Reason::TargetIoError,
             Reason::ConnectionRefused,

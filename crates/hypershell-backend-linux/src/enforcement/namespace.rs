@@ -767,6 +767,15 @@ impl NamespacePlan {
         landlock: Option<RawFd>,
         controller_mapping: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
+        unsafe { self.install_with_ingress(landlock, None, controller_mapping) }
+    }
+
+    pub(crate) unsafe fn install_with_ingress(
+        &self,
+        landlock: Option<RawFd>,
+        ingress: Option<RawFd>,
+        controller_mapping: impl FnOnce() -> Result<(), i32>,
+    ) -> Result<(), i32> {
         unsafe {
             if self.grants.len() > MAX_MOUNTS {
                 return Err(libc::E2BIG);
@@ -792,6 +801,11 @@ impl NamespacePlan {
             ] {
                 if self.isolation & flag != 0 {
                     cvt(libc::syscall(libc::SYS_unshare, flag))?;
+                    if flag == libc::CLONE_NEWNET {
+                        if let Some(fd) = ingress {
+                            super::pid_namespace::start_factory(fd)?;
+                        }
+                    }
                 }
             }
             if let Some(hostname) = &self.hostname {

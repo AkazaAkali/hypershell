@@ -84,3 +84,9 @@ Job 的 `add_read_only`、`add_read_write`（[任务扩展](policy.md#任务扩�
 macOS 使用独立的 Seatbelt 后端。sysctl 读取只允许代码中列出的 CPU、内存页和操作系统版本等明确名称。为支持 Darwin `uname()` 和 Python `ctypes` 初始化，也允许精确读取 `kern.hostname` 和 `kern.version`，因此载荷可以看到宿主机名与内核版本。不允许无条件 `sysctl-read` 或 `kern.procargs` / `kern.procargs2`。进程信息隔离还需要显式拒绝 `process-info*`，再仅允许 `same-sandbox` 目标；不能只依赖 `deny default` 和 sysctl 名称白名单。`clean_env` 仍负责清理载荷自身环境，不能替代宿主进程信息隔离。新增 sysctl 名称需单独审查并补充原生平台回归测试。
 
 嵌套在可写授权中的只读授权编译为后置的 `deny file-write*`，使其保持只读。有效 `fs.deny` 编译为显式 Seatbelt 文件拒绝规则，对内置设备、helper 读取和祖先元数据授权同样生效。设备路径落在 deny 根下时也不再添加其隐式读写规则。已有 stdio 描述符仍是显式传入的能力，路径 deny 不承诺撤销它们。
+
+## Windows MXC 网络
+
+有效策略的 `network` 为 `offline`（无出站）、`host`（全允许）或 `proxy`（PSEC 指向任务专用回环代理）。代理模式还记录 `network_proxy_revision`、`network_proxy_backend`、`network_proxy_tls` 与 `proxy_ingress_shape`。准备报告包含 `network_proxy`，执行结果还包含 `network_proxy_audit`。控制器只在授权终止时生成任务 CA，必要时为其补充只读访问权限。透传不需要 CA 或额外文件授权。任务结束后移除策略和 CA。若容器未确认退出，网关保留拒绝请求的端口，避免旧 WFP 规则访问新任务。控制器释放最后一个后端及任务后清理共享网关。
+
+`network_ingress` 表示入站策略。Linux 允许入站时只在宿主回环发布 TCP 端口。MXC 的 `ingress_enforcement` 为 `native`，`mxc_ingress` 表示原生动作。代理模式必须显式允许入站。共享网关故障会影响全部并发代理任务。

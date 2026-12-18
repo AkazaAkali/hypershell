@@ -109,6 +109,7 @@ pub struct OptionalReadOnlyReport {
 pub struct KernelEnforcementReport {
     pub filesystem_isolation: &'static str,
     pub network_mode: NetMode,
+    pub network_ingress: String,
     pub network_proxy: Option<serde_json::Value>,
     pub namespace_views: NamespaceObservations,
     pub requested_hostname: Option<String>,
@@ -171,6 +172,7 @@ pub struct LaunchPlan {
     pub(super) namespace: Option<super::namespace::NamespacePlan>,
     pub(super) terminal: Option<TerminalLease>,
     pub(super) stdin: Option<Vec<u8>>,
+    pub(crate) ingress: Option<crate::network_bridge::ingress::History>,
     pub(crate) managed_network: Option<ManagedProxyJob>,
     landlock_rules: Vec<LandlockRuleSpec>,
     pub(super) landlock_fd: Option<OwnedFd>,
@@ -282,6 +284,7 @@ impl LaunchPlan {
                 })
                 .transpose()?,
             stdin: spec.stdin,
+            ingress: None,
             managed_network: spec.managed_network,
             landlock_rules,
             landlock_fd: None,
@@ -395,7 +398,7 @@ impl LaunchPlan {
         }
         let mut filesystem = filesystem::prepare(&self.snapshot)?;
         let runtime_read_only = match self.managed_network.as_ref() {
-            Some(network) => {
+            Some(network) if network.terminates_tls() => {
                 let path = network
                     .ca_runtime_root()
                     .ok_or_else(|| invalid("managed proxy CA runtime root is missing"))?;
@@ -403,7 +406,7 @@ impl LaunchPlan {
                     path: path.to_path_buf(),
                 }]
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         if subject.switched {
             filesystem.set_scratch_owner(subject.uid, subject.gid)?;
@@ -434,6 +437,21 @@ impl LaunchPlan {
         )?;
         self.namespace = Some(namespace);
         let mut requirements = CapabilityRequirements::for_network_mode(net_mode);
+        requirements.ingress = declaration
+            .network
+            .as_ref()
+            .is_some_and(|n| n.allows_ingress());
+        if requirements.ingress && !namespace_views.pid {
+            return Err(LaunchError::Unsupported(
+                "ingress requires a private PID namespace",
+            ));
+        }
+        self.ingress = requirements.ingress.then(Default::default);
+        let network_ingress = if requirements.ingress || net_mode == NetMode::Host {
+            "allow"
+        } else {
+            "deny"
+        };
         if resource_mode != ResourceMode::Required {
             requirements
                 .degrade_allow
@@ -513,6 +531,7 @@ impl LaunchPlan {
         // Namespace read-only mounts enforce truncation in every mode.
         let mut program = super::seccomp::compile(
             requirements.net_mode,
+            requirements.ingress,
             declaration
                 .network
                 .as_ref()
@@ -602,6 +621,7 @@ impl LaunchPlan {
         self.enforcement_report = Some(KernelEnforcementReport {
             filesystem_isolation: "namespace",
             network_mode: net_mode,
+            network_ingress: network_ingress.into(),
             network_proxy: self.managed_network.as_ref().map(ManagedProxyJob::report),
             namespace_views: namespace_views.clone(),
             requested_hostname: task.hostname.clone(),
@@ -660,6 +680,7 @@ impl LaunchPlan {
             "ipc_namespace": namespace_views.ipc,
             "uts_namespace": namespace_views.uts,
             "network_mode": net_mode,
+            "network_ingress":network_ingress,
             "network_proxy_revision": self.managed_network.as_ref().map(|_| 3),
             "network_proxy_backend": self
                 .managed_network
@@ -774,6 +795,17 @@ impl LaunchPlan {
     }
     pub fn effective_policy(&self) -> &serde_json::Value {
         &self.effective
+    }
+
+    /// Observe actual loopback mappings, including fallback ports, during execution.
+    pub fn ingress_publications(&self) -> impl Fn() -> Vec<serde_json::Value> + use<> {
+        let history = self.ingress.clone();
+        move || {
+            history
+                .as_ref()
+                .map(|h| h.lock().unwrap().published.clone())
+                .unwrap_or_default()
+        }
     }
 
     pub fn enforcement_report(&self) -> Option<&KernelEnforcementReport> {

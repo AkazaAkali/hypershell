@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use hypershell_exec_rules::ExecRules;
-use serde::{Serialize, ser::SerializeStruct};
+use serde::{ser::SerializeStruct, Serialize};
 use toml::{Table, Value};
 
 mod exec_rules;
@@ -138,7 +138,7 @@ pub struct Syscalls {
     pub sockets: Option<LinuxSocketPolicy>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkProxyBackend {
     #[default]
@@ -159,21 +159,27 @@ fn is_default_proxy_backend(value: &NetworkProxyBackend) -> bool {
     *value == NetworkProxyBackend::Rust
 }
 
+fn deny_socket_clients() -> String {
+    "deny".into()
+}
 fn is_default_unix_socket_clients(value: &str) -> bool {
     value == "deny"
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Network {
     pub ingress_default: String,
     pub dns: String,
     pub allow_private_destinations: bool,
     pub block_cloud_metadata: bool,
-    #[serde(skip_serializing_if = "is_default_proxy_backend")]
+    #[serde(default, skip_serializing_if = "is_default_proxy_backend")]
     pub proxy_backend: NetworkProxyBackend,
     /// Coarse opt-in for AF_UNIX socket clients in managed-proxy mode.
     /// Defaults to deny; "allow" is intended for sandboxed agent IPC.
-    #[serde(skip_serializing_if = "is_default_unix_socket_clients")]
+    #[serde(
+        default = "deny_socket_clients",
+        skip_serializing_if = "is_default_unix_socket_clients"
+    )]
     pub unix_socket_clients: String,
     pub egress: Egress,
     pub tls: Tls,
@@ -181,7 +187,18 @@ pub struct Network {
 }
 
 impl Network {
-    /// Whether the declaration only asks to deny external network access.
+    pub fn is_managed_allowlist(&self) -> bool {
+        self.egress.default == "allowlist" && !self.egress.allow.is_empty()
+    }
+
+    pub fn tls_passthrough_allowlist(&self) -> bool {
+        self.tls.mode == "passthrough"
+            && !self.egress.allow.is_empty()
+            && self.http.rules.is_empty()
+            && self.egress.allow.iter().all(|r| r.inspection == "l4")
+    }
+
+    /// Whether external egress is denied, independently of inbound listeners.
     pub fn is_offline(&self) -> bool {
         self.dns == "deny" && self.denies_direct_network()
     }
@@ -189,25 +206,28 @@ impl Network {
     /// Opt-in Windows Legacy policy: deny direct traffic, but do not claim
     /// isolation from the inherited system DNS resolver.
     pub fn is_legacy_direct_deny(&self) -> bool {
-        self.dns == "inherit" && self.denies_direct_network()
+        self.ingress_default == "deny" && self.dns == "inherit" && self.denies_direct_network()
+    }
+
+    pub fn allows_ingress(&self) -> bool {
+        self.ingress_default == "allow"
     }
 
     fn denies_direct_network(&self) -> bool {
-        self.ingress_default == "deny"
-            && self.egress.default == "deny"
+        self.egress.default == "deny"
             && self.egress.allow.is_empty()
             && self.tls.mode == "passthrough"
             && self.http.rules.is_empty()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Egress {
     pub default: String,
     pub allow: Vec<EgressRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EgressRule {
     pub id: String,
     pub hosts: Vec<String>,
@@ -218,17 +238,17 @@ pub struct EgressRule {
     pub enforcement: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Tls {
     pub mode: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Http {
     pub rules: Vec<HttpRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct HttpRule {
     pub id: String,
     pub endpoint: String,
@@ -851,7 +871,7 @@ impl PolicyDocumentV1 {
         let isolation = read_isolation(&scope, &mut v, &runtime.backend);
         let capabilities = read_capabilities(&scope, &mut v, &runtime.backend);
         let syscalls = read_syscalls(&scope, &mut v, &runtime.backend);
-        let network = read_network(&scope, &mut v, process_backend, legacy);
+        let network = read_network(&scope, &mut v, &runtime.backend);
         let backend = read_backend(&scope, &mut v, &runtime.backend);
         let resources = read_resources(&scope, &mut v, &runtime.backend);
         if resources.mode == ResourceMode::External
@@ -895,10 +915,14 @@ impl PolicyDocumentV1 {
                     "network".into(),
                     "windows.legacy requires denied direct ingress/egress and explicit network.dns = inherit",
                 );
-            } else if !legacy && !network.as_ref().is_some_and(Network::is_offline) {
+            } else if !legacy
+                && network
+                    .as_ref()
+                    .is_some_and(|n| !n.is_offline() && !n.is_managed_allowlist())
+            {
                 v.error(
                     "network".into(),
-                    "windows.mxc requires an explicit offline policy",
+                    "windows.mxc requires offline or a nonempty allowlist when network is declared",
                 );
             }
         }
@@ -1555,7 +1579,9 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
     }
 }
 
-fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) -> Option<Network> {
+fn read_network(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Option<Network> {
+    let legacy = backend == WINDOWS_LEGACY_BACKEND;
+    let process_backend = local_process_backend(backend);
     if !root.has("network") {
         return None;
     }
@@ -1574,19 +1600,22 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
             "http",
         ],
     );
-    let ingress_default = t.choice(v, "ingress_default", &["deny"], "deny");
-    let modes: &[&str] = if legacy {
-        &["controlled", "deny", "inherit"]
+    let ingress_default = if t.has("ingress_default") {
+        let choices: &[&str] = if !matches!(backend, "linux.process" | "windows.mxc") {
+            &["deny"]
+        } else {
+            &["deny", "allow"]
+        };
+        t.choice(v, "ingress_default", choices, "deny")
     } else {
-        &["controlled", "deny"]
+        "deny".into()
     };
-    let dns = t.choice(v, "dns", modes, "deny");
-    let allow_private_destinations = if macos && !t.has("allow_private_destinations") {
+    let allow_private_destinations = if process_backend && !t.has("allow_private_destinations") {
         false
     } else {
         t.boolean(v, "allow_private_destinations", "false")
     };
-    let block_cloud_metadata = if macos && !t.has("block_cloud_metadata") {
+    let block_cloud_metadata = if process_backend && !t.has("block_cloud_metadata") {
         true
     } else {
         t.boolean(v, "block_cloud_metadata", "true")
@@ -1610,6 +1639,21 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
 
     let e = t.child(v, "egress", &["default", "allow"]);
     let default = e.choice(v, "default", &["deny", "allowlist"], "deny");
+    let mxc_proxy = backend == "windows.mxc" && default == "allowlist";
+    if mxc_proxy && ingress_default != "allow" {
+        v.error(
+            "network.ingress_default".into(),
+            "MXC proxy requires explicit private-network ingress (allow)",
+        );
+    }
+    let modes: &[&str] = if mxc_proxy {
+        &["inherit"]
+    } else if legacy {
+        &["controlled", "deny", "inherit"]
+    } else {
+        &["controlled", "deny"]
+    };
+    let dns = t.choice(v, "dns", modes, if mxc_proxy { "inherit" } else { "deny" });
     let allow = e.tables(
         v,
         "allow",
@@ -1677,15 +1721,31 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
         tls: Tls { mode },
         http: Http { rules },
     };
-    if !network.is_offline() {
+    if network.tls.mode == "authorized_termination" {
         for (index, rule) in network.egress.allow.iter().enumerate() {
             if rule.inspection != "l7" {
                 v.error(
                     format!("{}[{index}].inspection", e.field("allow")),
-                    "must be \"l7\": managed network proxy terminates TLS and does not support l4 passthrough",
+                    "authorized termination requires l7 inspection",
                 );
             }
         }
+    }
+    if network.proxy_backend == NetworkProxyBackend::Mitmdump && network.tls_passthrough_allowlist()
+    {
+        v.error(
+            "network.proxy_backend".into(),
+            "L4 TLS passthrough requires proxy_backend = \"rust\"",
+        );
+    }
+    if network.tls.mode == "passthrough"
+        && !network.egress.allow.is_empty()
+        && !network.http.rules.is_empty()
+    {
+        v.error(
+            "network.http.rules".into(),
+            "HTTP rules require authorized_termination",
+        );
     }
     if network.is_offline() && network.unix_socket_clients == "allow" {
         v.error(
@@ -1699,13 +1759,13 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, macos: bool, legacy: bool) 
             "must be rust for an offline network policy",
         );
     }
-    if macos && network.proxy_backend != NetworkProxyBackend::Rust {
+    if process_backend && network.proxy_backend != NetworkProxyBackend::Rust {
         v.error(
             "network.proxy_backend".into(),
             "proxy_backend = \"mitmdump\" is supported only by linux.process",
         );
     }
-    if macos && network.unix_socket_clients != "deny" {
+    if process_backend && network.unix_socket_clients != "deny" {
         v.error(
             "network.unix_socket_clients".into(),
             "must be deny outside linux.process",
@@ -2264,7 +2324,87 @@ rules = []
 "#;
 
     #[test]
-    fn windows_profile_requires_offline_and_rejects_unix_identity() {
+    fn ingress_is_independent_of_egress() {
+        let allow = OFFLINE_NETWORK.replacen("deny", "allow", 1);
+        let parse =
+            |network| PolicyDocumentV1::parse(&policy_with_network(PYTHON, network)).unwrap();
+        let implicit = OFFLINE_NETWORK.replace(r#"ingress_default = "deny""#, "");
+        assert_eq!(parse(&implicit).network, parse(OFFLINE_NETWORK).network);
+        let enabled = parse(&allow);
+        let network = enabled.network.as_ref().unwrap();
+        assert!(network.is_offline() && network.allows_ingress());
+        assert_ne!(
+            crate::document_hash(&enabled).unwrap(),
+            crate::document_hash(&parse(OFFLINE_NETWORK)).unwrap()
+        );
+        for backend in ["auto", "microvm.libkrun", "microvm.libkrucible"] {
+            let document = policy_with_network(PYTHON, &allow).replace("linux.process", backend);
+            assert!(
+                issue_paths(&document).contains(&"network.ingress_default".into()),
+                "{backend}"
+            );
+        }
+        assert!(issue_paths(&policy_with_network(MACOS, &allow))
+            .contains(&"network.ingress_default".into()));
+    }
+
+    #[test]
+    fn windows_network_modes() {
+        let host = include_str!("../../../profiles/windows/network-host.toml");
+        assert!(PolicyDocumentV1::parse(host).unwrap().network.is_none());
+        let proxy = include_str!("../../../profiles/windows/network-proxy.toml");
+        let mixed = proxy.replace(
+            "[network.tls]",
+            r#"[[network.egress.allow]]
+id = "second"
+hosts = ["second.example"]
+cidrs = []
+ports = [443]
+protocols = ["tcp"]
+inspection = "l7"
+enforcement = "host"
+[network.tls]"#,
+        );
+        assert!(issue_paths(&mixed).contains(&"network.egress.allow[1].inspection".into()));
+        for profile in [
+            proxy,
+            include_str!("../../../profiles/windows/tool-execution.toml"),
+        ] {
+            let enabled = profile.replace(
+                r#"ingress_default = "deny""#,
+                r#"ingress_default = "allow""#,
+            );
+            let network = PolicyDocumentV1::parse(&enabled).unwrap().network.unwrap();
+            assert!(network.allows_ingress());
+            assert_eq!(network.is_offline(), profile != proxy);
+        }
+        assert!(PolicyDocumentV1::parse(proxy)
+            .unwrap()
+            .network
+            .unwrap()
+            .tls_passthrough_allowlist());
+        for (a, b) in [
+            (r#"ingress_default = "allow""#, ""),
+            (r#"ingress_default = "allow""#, r#"ingress_default = "deny""#),
+            (r#"default = "allowlist""#, r#"default = "deny""#),
+            ("[network]", "[network]\nproxy_backend = 'mitmdump'"),
+            ("[network]", "[network]\nunix_socket_clients = 'allow'"),
+            ("l4", "l7"),
+            ("rules = []", "rules = [{id='get',endpoint='example-https',methods=['GET'],paths=['/'],action='allow'}]"),
+        ] {
+            assert!(PolicyDocumentV1::parse(&proxy.replace(a, b)).is_err());
+        }
+        for mode in ["deny", "controlled"] {
+            let strict = proxy.replace("dns = \"inherit\"", &format!("dns = \"{mode}\""));
+            assert!(PolicyDocumentV1::parse(&strict).is_err());
+        }
+        let terminated = proxy
+            .replace("passthrough", "authorized_termination")
+            .replace("l4", "l7");
+        assert!(PolicyDocumentV1::parse(&terminated).is_ok());
+    }
+    #[test]
+    fn windows_profile_offline_and_rejects_unix_identity() {
         let profile = include_str!("../../../profiles/windows/tool-execution.toml");
         let parsed = PolicyDocumentV1::parse(profile).unwrap();
         assert_eq!(parsed.runtime.backend, "windows.mxc");
@@ -2911,10 +3051,10 @@ denylist = [["bad\u0000token"]]"#,
             "mode = \"authorized_termination\"",
             "mode = \"passthrough\"",
         );
-        assert!(
-            issue_paths(&l4_passthrough).contains(&"network.egress.allow[0].inspection".into()),
-            "{l4_passthrough}"
-        );
+        PolicyDocumentV1::parse(&l4_passthrough).unwrap();
+
+        let mitmdump = l4_passthrough.replace("[network]", "[network]\nproxy_backend = 'mitmdump'");
+        assert_eq!(issue_paths(&mitmdump), ["network.proxy_backend"]);
     }
 
     #[test]

@@ -186,6 +186,7 @@ fn active_optional_readonly_grants_already_count_as_readable() {
     assert!(!has(snapshot.fs().readonly(), &optional.join("sub")));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_dangling_optional_grant_under_a_deny_does_not_fail_preparation() {
     let fixture = Fixture::new();

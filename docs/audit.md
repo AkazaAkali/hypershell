@@ -65,3 +65,9 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 序列化、写入、flush 或目的地失败返回 125；执行前失败阻止 exec，执行中失败通过 Runtime shutdown 回收并恢复终端。CLI 自身 stderr 的背压/取消保留 130/143 语义；优先回收，不能保证堵塞或已断开的审计端仍收到完整终态。check 的审计/报告输出可被信号中断，错误不会在恢复 handler 后回到普通阻塞 stderr 重试。FD 完全耗尽或 stderr 不可用时，125 的诊断可能无法输出。
 
 core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。不提供 supervisor 的 SyscallDenied、broker 的 NestedBrokerRequest 或 Landlock ABI7 audit 扩展。
+
+## 受管代理结果
+
+Rust 代理的透传事件以 `method="CONNECT"` 和空 `url_path` 表示隧道。策略拒绝时，`target_ip` 在解析成功后记录解析地址；握手检查失败时记录策略允许的候选地址；成功连接后记录实际对端。允许事件的状态码为 200，受 `audit.record_allowed` 控制。拒绝事件的 `status_code` 为 0，不能用它推断客户端收到的 HTTP 状态。
+
+确认隧道前，策略拒绝返回 403，DNS 解析失败返回 502。发送 200 后若可见 SNI 不匹配、域名目标缺少 SNI 或携带 ECH 扩展（含 GREASE，均记为 `sni_mismatch`）、读取超时（`connection_timeout`）或上游连接失败，代理记录原因并断开，不再发送 HTTP 错误响应。透传无法记录隧道内的请求路径或响应码。

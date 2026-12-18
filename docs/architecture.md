@@ -7,10 +7,13 @@ CLI 和 Python SDK 共用 Policy v1、Core 和协议。应用入口根据构建�
 | `hypershell-exec-rules` | 跨平台的命令参数匹配、规则优先级和准入判定 |
 | `hypershell-policy` | 严格 TOML Schema、规范化声明、结构化诊断和 `document_hash` |
 | `hypershell-core` | 策略注册、Job 收紧、统一后端接口、选择和门禁、有效策略摘要、任务与协议 |
+| `hypershell-gateway` | 受管代理、策略求值、DNS 地址固定、TLS 处理和审计 |
 | `hypershell-backend-linux` | Linux 凭证与能力探测、namespace、挂载、Landlock、seccomp、cgroup、Python Worker 和回收 |
 | `hypershell-backend-macos` | Seatbelt 探测、规则和启动 helper、进程组回收 |
-| `hypershell-backend-windows` | MXC 进程容器策略、Job Object 监管与清理（独立 cargo workspace，因 MXC SDK 为 git 依赖） |
+| `hypershell-backend-windows` | MXC 进程容器策略、PSEC 网络隔离与每任务独立的 Rust 代理监听端口、Job Object 监管与清理（独立 cargo workspace，因 MXC SDK 为 git 依赖） |
 | `hypershell` | 共享命令和 stdio 服务。通过目标平台依赖装配本机后端 |
+
+Linux 通过桥接源端口识别任务，Windows MXC 通过独立监听端口识别任务。Rust 网关保存 Tokio 运行时句柄，在该运行时注册套接字并启动监听任务，控制器负责停止监听。每个监听器最多并发处理 16 条连接，进程上限为 256。详见[网关生命周期](../crates/hypershell-gateway/README.md)。
 
 ![Hypershell 实现架构](architecture.svg)
 

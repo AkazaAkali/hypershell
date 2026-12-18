@@ -193,6 +193,7 @@ mod tests {
 
     fn fc(domain: &str) -> FilterConfig {
         FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![RuleSet {
                 rule_id: None,
@@ -376,6 +377,7 @@ mod tests {
     fn rule_order_normalized_on_store() {
         let reg = Registry::new();
         let fc = FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![
                 RuleSet {

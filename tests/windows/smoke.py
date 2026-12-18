@@ -1,11 +1,13 @@
 """Run the same public Windows CLI and SDK contract against a chosen profile."""
 
 import argparse
+from contextlib import ExitStack
 import filecmp
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -388,6 +390,285 @@ exit 0
     print("PASS: Windows glob deny enforcement, preparation warnings and reparse rejection")
 
 
+def network_host(value):
+    """Accept literal DNS names only. They are used in both TOML and shell commands."""
+    host = value.lower().removesuffix(".")
+    labels = host.split(".")
+    if (len(host) > 253 or len(labels) < 2 or labels[-1].isdigit()
+            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                   for label in labels)):
+        raise argparse.ArgumentTypeError("expected a DNS name without a scheme, path or port")
+    return host
+
+
+def shared_gateway_jobs(runtime, workspace, shell, count, measure=False):
+    """Submit all jobs before waiting. Sandbox.run serializes calls per client."""
+    from hypershell.client import Client
+
+    with Client(binary=runtime) as client:
+        policy = client.request("policy.register", profile="windows-network-proxy",
+                                workspace=str(workspace))
+        jobs = []
+        release = workspace / "release"
+        for index in range(count):
+            script = f"""
+$ErrorActionPreference = 'Stop'
+$port = ([uri]$env:HTTPS_PROXY).Port
+$c = [Net.Sockets.TcpClient]::new('127.0.0.1', $port)
+$c.Dispose()
+Set-Content -LiteralPath '{index}.port' -Value $port -Encoding ASCII
+while (!(Test-Path -LiteralPath 'release')) {{ Start-Sleep -Milliseconds 100 }}
+"""
+            if count > 1:
+                script += f"""
+$other = [int](Get-Content -LiteralPath '{(index + 1) % count}.port')
+$c = [Net.Sockets.TcpClient]::new()
+try {{ $c.Connect('127.0.0.1', $other); exit 51 }}
+catch {{ if ($_.Exception.GetBaseException().ErrorCode -ne 10013) {{ throw }} }}
+finally {{ $c.Dispose() }}
+"""
+            started = client.request("job.run", instance_id=policy["instance_id"],
+                                     generation=policy["generation"], argv=[*shell, script],
+                                     cwd=str(workspace), timeout_ms=120_000)
+            jobs.append(started["job_id"])
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                ports = {int((workspace / f"{i}.port").read_text(encoding="ascii"))
+                         for i in range(count)}
+                break
+            except (OSError, ValueError):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("proxy jobs did not become ready")
+                time.sleep(0.1)
+        if len(ports) != count:
+            raise RuntimeError("jobs received the same listener port")
+        if measure:
+            tool = Path(__file__).resolve().parents[2] / "tools/measure-windows-gateway-memory.ps1"
+            subprocess.run([*shell[:-1], "-File", str(tool), "-ControllerId",
+                            str(client._process.pid), "-Jobs", str(count)], check=True, timeout=30)
+        release.touch()
+        instances = set()
+        for job in jobs:
+            result = wait_job(client, job)
+            if result.exit_code or not result.cleanup_completed:
+                raise RuntimeError((job, result.stderr))
+            if not measure:
+                instances.add(result.execution["network_proxy"]["gateway_instance"])
+        if not measure and len(instances) != 1:
+            raise RuntimeError(f"expected one shared gateway, got {instances}")
+
+
+def verify_network(runtime, workspace, shell, sdk, target, denied):
+    """Requires outbound HTTPS, the Windows inbox curl and a Python with requests."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    probe = subprocess.run([runtime, "check", "--probe-only", "--json"],
+                           capture_output=True, check=True, timeout=30)
+    details = json.loads(probe.stdout)["probe"]["details"]
+    if set(details["network_modes"]) != {"host", "offline", "proxy"}:
+        raise RuntimeError(details)
+    if sdk:
+        with tempfile.TemporaryDirectory(prefix="hypershell-shared-") as shared:
+            shared_gateway_jobs(runtime, Path(shared), shell, 2)
+    source = Path(__file__).resolve().parents[2] / "profiles/windows/network-proxy.toml"
+    template = source.read_text(encoding="utf-8")
+    # Resolve outside the sandbox for the direct-socket test only.
+    direct_ip = socket.getaddrinfo(target, 443, type=socket.SOCK_STREAM)[0][4][0]
+
+    def profile_for(host, filename):
+        path = workspace.parent / filename
+        text = template.replace('hosts = ["example.com"]', f'hosts = ["{host}"]')
+        if f'hosts = ["{host}"]' not in text:
+            raise RuntimeError("unexpected MXC proxy template")
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    primary = profile_for(target, "primary.toml")
+    proxy = "windows-network-proxy" if target == "example.com" else primary
+    alternate = profile_for(denied, "alternate.toml")
+    inspection = workspace.parent / "inspection.toml"
+    inspection.write_text(primary.read_text(encoding="utf-8")
+                          .replace('mode = "passthrough"', 'mode = "authorized_termination"')
+                          .replace('inspection = "l4"', 'inspection = "l7"')
+                          .replace("rules = []", """
+rules = [{ id = "home", endpoint = "example-https", methods = ["GET"], paths = ["/"], action = "allow" }]
+""").replace("read_only = []", "read_only = " + json.dumps([str(Path(sys.executable).parent)])),
+                          encoding="utf-8")
+
+    def run(profile, script, use_sdk, deny=None):
+        preamble = f"$ErrorActionPreference='Stop'; $targetHost='{target}'; $otherHost='{denied}'\n"
+        argv = [*shell, preamble + script]
+        if use_sdk:
+            from hypershell import Sandbox
+            with (Sandbox.from_file(profile, workspace=workspace) if isinstance(profile, Path)
+                  else Sandbox(profile=profile, workspace=workspace)) as sandbox:
+                result = sandbox.run(argv)
+                if not result.cleanup_completed:
+                    raise RuntimeError("network job cleanup failed")
+                if profile in (proxy, alternate, inspection):
+                    report = result.execution["network_proxy"]
+                    tls = "authorized_termination" if profile == inspection else "passthrough"
+                    ca = "${SANDBOX_TMP}/hypershell-gateway/proxy-ca.pem" if profile == inspection else None
+                    if (report["attribution"] != "dedicated_listener" or report["tls"] != tls
+                            or report["gateway"] != "shared" or not report["gateway_instance"]
+                            or report["ca_bundle"] != ca):
+                        raise RuntimeError(report)
+                    if deny is None and not any(e["reason"] == "sni_mismatch" and e["domain"] == target
+                                                for e in result.execution["network_proxy_audit"]):
+                        raise RuntimeError("missing forged SNI audit")
+                if deny and not any(e["domain"] == deny and e["action"] == "deny"
+                                    for e in result.execution["network_proxy_audit"]):
+                    raise RuntimeError(result.execution)
+        else:
+            result = subprocess.run([runtime, "run", "--workspace", workspace,
+                                     "--profile", profile, "--", *argv],
+                                    capture_output=True, timeout=150)
+        status = result.exit_code if use_sdk else result.returncode
+        if status != 0:
+            raise RuntimeError((profile, result.stdout, result.stderr))
+        for line in result.stdout.decode(errors="replace").splitlines():
+            if line.startswith("endpoint="):
+                with socket.socket() as sock:
+                    sock.settimeout(2)
+                    if sock.connect_ex(("127.0.0.1", int(line.split("=")[1]))) == 0:
+                        raise RuntimeError("proxy listener survived termination")
+            elif line.startswith("scratch=") and Path(line[8:]).exists():
+                raise RuntimeError("scratch survived termination")
+            elif line.startswith(("WinHTTP", "System DNS")):
+                print(line)
+
+    curl = r'& "$env:SystemRoot\System32\curl.exe" --max-time 15 -sS -o NUL '
+    get = curl + f" -f https://{target}/\n"
+    cleanup = """
+Write-Output "endpoint=$(([uri]$env:HTTPS_PROXY).Port)"
+Write-Output "scratch=$env:TEMP"
+"""
+    direct = """
+function Check-Blocked($address, $port) {
+    $ip=[Net.IPAddress]::Parse($address)
+    $c=[Net.Sockets.TcpClient]::new($ip.AddressFamily)
+    try { $c.Connect($ip,$port); throw "unexpected direct connection" }
+    catch { if ($_.Exception.GetBaseException().ErrorCode -ne 10013) { throw } }
+    finally { $c.Dispose() }
+}
+"""
+    with socket.socket() as v4, socket.socket(socket.AF_INET6) as v6:
+        v4.bind(("127.0.0.1", 0))
+        v6.bind(("::1", 0))
+        v4.listen()
+        v6.listen()
+        ports = (v4.getsockname()[1], v6.getsockname()[1])
+        for use_sdk in ([False, True] if sdk else [False]):
+            for profile, expected, expect_https in [
+                    ("windows-tool-execution", "blocked", "$false"),
+                    ("windows-network-host", "connected", "$true")]:
+                run(profile, "$checks = & { " + loopback_payload(*ports) + "}\n"
+                    + f"if ($checks.Count -ne 2 -or ($checks -ne '{expected}')) {{exit 31}}\n"
+                    + get + f"if (($LASTEXITCODE -eq 0) -ne {expect_https}) {{exit 32}}\nexit 0", use_sdk)
+
+            # Windows may silently discard UDP even when Send succeeds.
+            # Verify delivery with a host control on the same non-loopback address.
+            with ExitStack() as stack:
+                sender = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                sender.connect((socket.gethostbyname(target), 53))
+                local_ip = sender.getsockname()[0]
+                receivers = []
+                for port in (53, 853):
+                    receiver = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                    receiver.bind((local_ip, port))
+                    receiver.settimeout(2)
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+                        control.sendto(b"control", receiver.getsockname())
+                    if receiver.recv(64) != b"control":
+                        raise RuntimeError("UDP control failed")
+                    receivers.append(receiver)
+                run(proxy, cleanup + direct + f"""
+Check-Blocked '127.0.0.1' {ports[0]}
+Check-Blocked '::1' {ports[1]}
+Check-Blocked '{direct_ip}' 443
+$ip=[Net.IPAddress]::Parse('{local_ip}')
+foreach ($port in 53,853) {{
+    Check-Blocked '{direct_ip}' $port
+    $udp=[Net.Sockets.UdpClient]::new($ip.AddressFamily)
+    try {{
+        $ep=[Net.IPEndPoint]::new($ip,$port)
+        $udp.Connect($ep)
+        [void]$udp.Send([byte[]]@(0),1)
+    }} catch {{ if ($_.Exception.GetBaseException().ErrorCode -ne 10013) {{ throw }} }}
+    finally {{ $udp.Dispose() }}
+}}
+try {{ [void][Net.Dns]::GetHostAddresses($otherHost); Write-Output 'System DNS resolved' }}
+catch [Net.Sockets.SocketException] {{ Write-Output 'System DNS unavailable' }}
+""" + get + r"""
+if ($LASTEXITCODE) {exit 34}
+try {
+    $r=Invoke-WebRequest -UseBasicParsing -Uri https://$targetHost/ -TimeoutSec 15
+    if ($r.StatusCode -ne 200) {exit 35}
+    Write-Output 'WinHTTP/PowerShell auto proxy succeeded'
+} catch {
+    if ($PSVersionTable.PSVersion.Major -ge 6) {throw}
+    Write-Output 'WinHTTP/PowerShell requires explicit proxy'
+}
+$proxyUri=[uri]$env:HTTPS_PROXY
+$c=[Net.Sockets.TcpClient]::new('127.0.0.1',$proxyUri.Port)
+$s=$c.GetStream()
+$s.ReadTimeout=5000
+$header=[Text.Encoding]::ASCII.GetBytes("CONNECT ${targetHost}:443 HTTP/1.1`r`nHost: $targetHost`r`n`r`n")
+$s.Write($header,0,$header.Length)
+$head=''
+while (!$head.EndsWith("`r`n`r`n")) { $b=$s.ReadByte(); if ($b -lt 0) {exit 36}; $head+=[char]$b }
+if (!$head.StartsWith('HTTP/1.1 200')) {exit 37}
+$tls=[Net.Security.SslStream]::new($s,$false,{ $true })
+try { $tls.AuthenticateAsClient($otherHost); exit 38 } catch { if ($_.Exception.GetBaseException() -is [TimeoutException]) {throw} }
+$c.Dispose()
+exit 0
+""", use_sdk)
+
+                for receiver in receivers:
+                    receiver.settimeout(0.25)
+                    try:
+                        receiver.recv(64)
+                    except socket.timeout:
+                        continue
+                    raise RuntimeError(f"direct UDP reached {receiver.getsockname()}")
+                print("Direct DNS blocked (TCP/UDP 53/853)")
+
+            def isolated(profile, allow, deny, marker, peer):
+                run(profile, cleanup + direct + f"""
+Set-Content -LiteralPath '{marker.name}.tmp' -Value ([uri]$env:HTTPS_PROXY).Port
+Move-Item -LiteralPath '{marker.name}.tmp' -Destination '{marker.name}'
+while (!(Test-Path '{peer.name}')) {{ Start-Sleep -Milliseconds 50 }}
+Check-Blocked '127.0.0.1' ([int](Get-Content '{peer.name}'))
+{curl} -f https://{allow}/
+if ($LASTEXITCODE) {{exit 39}}
+$code={curl} -w '%{{http_connect}}' https://{deny}/
+if ($code -ne '403') {{exit 40}}
+exit 0
+""", use_sdk, deny)
+
+            first, second = workspace / "primary.port", workspace / "alternate.port"
+            for marker in (first, second):
+                marker.unlink(missing_ok=True)
+            with ThreadPoolExecutor(2) as pool:
+                a = pool.submit(isolated, proxy, target, denied, first, second)
+                b = pool.submit(isolated, alternate, denied, target, second, first)
+                a.result()
+                b.result()
+
+            check = f"""import os,requests
+assert os.path.isfile(os.environ['REQUESTS_CA_BUNDLE'])
+url='https://{target}/'
+assert requests.get(url,timeout=12).status_code==200
+assert requests.get(url+'blocked',timeout=12).status_code==403
+assert requests.post(url,timeout=12).status_code==403
+"""
+            run(inspection, cleanup + f"& '{sys.executable}' -c @'\n{check}\n'@\n"
+                + "if ($LASTEXITCODE) {exit 41}\n"
+                + "try { Invoke-WebRequest -UseBasicParsing -Proxy $env:HTTPS_PROXY "
+                + "-Uri https://$targetHost/; exit 42 } catch {}\nexit 0", use_sdk, target)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -397,7 +678,16 @@ def main() -> int:
     parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
     parser.add_argument("--require-deny-glob", action="store_true",
                         help="require native MXC glob deny coverage for release acceptance")
+    parser.add_argument("--measure-gateway", action="store_true",
+                        help="sample controller and gateway memory with 1, 4 and 16 proxy jobs")
+    parser.add_argument("--require-network", action="store_true", help="verify MXC proxy confinement and HTTPS")
+    parser.add_argument("--network-target", type=network_host, default="example.com",
+                        help="primary HTTPS host for --require-network")
+    parser.add_argument("--network-denied", type=network_host, default="example.org",
+                        help="second HTTPS host, permitted only by the concurrent alternate job")
     args = parser.parse_args()
+    if args.require_network and args.network_target == args.network_denied:
+        parser.error("network acceptance requires two distinct hostnames")
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
         parser.exit(2, "UNVERIFIED: requires a native Windows x64 runtime\n")
 
@@ -415,10 +705,17 @@ def main() -> int:
         / "v1.0" / "powershell.exe"
     )).resolve(strict=True)
     shell = [str(powershell), "-NoProfile", "-NonInteractive", "-Command"]
+    if args.measure_gateway:
+        for count in (1, 4, 16):
+            with tempfile.TemporaryDirectory(prefix="hypershell-memory-") as shared:
+                shared_gateway_jobs(runtime, Path(shared), shell, count, measure=True)
+        return 0
     requested = args.profile or "windows-tool-execution"
     profile = Path(requested)
     selector = str(profile.resolve()) if profile.is_file() else requested
     mxc_profile = selector == "windows-tool-execution"
+    if args.require_network and not mxc_profile:
+        parser.error("--require-network runs only with the default MXC profile")
     if args.require_deny_glob and not mxc_profile:
         parser.exit(2, "UNVERIFIED: --require-deny-glob requires the built-in windows-tool-execution profile\n")
     deny_paths = mxc_profile and supports_deny_paths(runtime)
@@ -434,6 +731,8 @@ def main() -> int:
         workspace = Path(root) / "workspace"
         workspace.mkdir()
         (workspace.parent / "private.txt").write_text("host fixture", encoding="ascii")
+        if args.require_network:
+            verify_network(runtime, workspace, shell, args.sdk, args.network_target, args.network_denied)
         baseline = subprocess.run(shell + [PAYLOAD], cwd=workspace, timeout=30)
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")

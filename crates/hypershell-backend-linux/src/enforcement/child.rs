@@ -34,6 +34,7 @@ pub(super) struct ChildView<'a> {
     pub envp: &'a [*const libc::c_char],
     pub keep_fds: &'a [RawFd],
     pub namespace: Option<&'a super::namespace::NamespacePlan>,
+    pub ingress_control: Option<RawFd>,
     pub proxy_control: Option<RawFd>,
     pub landlock_fd: Option<RawFd>,
     pub seccomp: &'a [libc::sock_filter],
@@ -213,14 +214,18 @@ pub(super) unsafe fn run(
                             {
                                 fd_directory = Some(crate::kernel_compat::open_fd_directory());
                             }
-                            let result = namespace.install_with_mapping(view.landlock_fd, || {
-                                // Cross-UID children cannot open their own
-                                // non-dumpable proc maps. The launcher pins this
-                                // exact trusted child and applies its prepared IDs.
-                                write_byte(fds.ready_write, b'U', fds.error_write, stage);
-                                read_byte(&fds, b'M', stage);
-                                Ok(())
-                            });
+                            let result = namespace.install_with_ingress(
+                                view.landlock_fd,
+                                view.ingress_control,
+                                || {
+                                    // Cross-UID children cannot open their own
+                                    // non-dumpable proc maps. The launcher pins this
+                                    // exact trusted child and applies its prepared IDs.
+                                    write_byte(fds.ready_write, b'U', fds.error_write, stage);
+                                    read_byte(&fds, b'M', stage);
+                                    Ok(())
+                                },
+                            );
                             if let (Ok(()), Some(control)) = (result, view.proxy_control) {
                                 if let Err(error) =
                                     crate::network_bridge::install_sandbox_listener(control)

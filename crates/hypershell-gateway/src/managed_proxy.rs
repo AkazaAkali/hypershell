@@ -1,6 +1,6 @@
-//! Backend-neutral coordination layer for managed Linux network proxies.
+//! Backend-neutral coordination layer for managed network proxies.
 //!
-//! The Linux backend prepares one [`ManagedProxyJob`] per task. It selects the
+//! The backend prepares one [`ManagedProxyJob`] per task. It selects the
 //! configured engine (`rust` or `mitmdump`) and exposes only the common
 //! contract needed by the launcher, bridge, and result reporting: CA material,
 //! proxy environment, bridge target, audit capture, and cleanup. Rust jobs use
@@ -8,10 +8,13 @@
 //! `mitmdump` process per Hypershell process and receive per-job policy and
 //! audit state.
 
+#[cfg(windows)]
+pub use crate::ca_bundle::UpstreamCaBundle;
+#[cfg(unix)]
+use crate::mitmdump;
 use crate::{
     adapter::{self, RustProxyJob},
     audit::AuditCapture,
-    mitmdump,
     model::Action,
 };
 use hypershell_policy::v1::{Network, NetworkProxyBackend};
@@ -53,6 +56,7 @@ impl ProxyProcessLease {
 impl Drop for ProxyProcessLease {
     fn drop(&mut self) {
         if ACTIVE_PROCESS_OWNERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            #[cfg(unix)]
             mitmdump::shutdown_shared();
         }
     }
@@ -69,18 +73,23 @@ pub struct ManagedProxyJob {
     record_allowed: bool,
     audit: AuditHandle,
     finished: bool,
+    dedicated: bool,
 }
 
 #[derive(Debug)]
 struct ManagedCaMaterial {
     certificate: PathBuf,
     bundle: PathBuf,
+    #[cfg(windows)]
+    pem: Vec<u8>,
+    #[cfg(unix)]
     lease: Option<crate::ca_bundle::PublicCaDirectory>,
 }
 
 #[derive(Debug)]
 enum BackendJob {
     Rust(RustProxyJob),
+    #[cfg(unix)]
     Mitmdump(mitmdump::MitmdumpJob),
 }
 
@@ -90,7 +99,30 @@ impl ManagedProxyJob {
         container_id: impl Into<String>,
         record_allowed: bool,
     ) -> Result<Self, NetworkError> {
-        let container_id = container_id.into();
+        Self::prepare_inner(network, container_id.into(), record_allowed, false)
+    }
+
+    pub fn prepare_dedicated(
+        network: &Network,
+        container_id: impl Into<String>,
+        record_allowed: bool,
+    ) -> Result<Self, NetworkError> {
+        Self::prepare_inner(network, container_id.into(), record_allowed, true)
+    }
+
+    fn prepare_inner(
+        network: &Network,
+        container_id: String,
+        record_allowed: bool,
+        dedicated: bool,
+    ) -> Result<Self, NetworkError> {
+        if network.proxy_backend == NetworkProxyBackend::Mitmdump
+            && (dedicated || network.tls_passthrough_allowlist())
+        {
+            return Err(NetworkError::Unsupported(
+                "dedicated listeners and passthrough require rust".into(),
+            ));
+        }
         if container_id.is_empty() {
             return Err(NetworkError::Config(
                 "container identity must not be empty".into(),
@@ -102,12 +134,29 @@ impl ManagedProxyJob {
         crate::ca_bundle::validate_upstream_ca_config()
             .map_err(|error| NetworkError::Config(format!("upstream CA configuration: {error}")))?;
         let (inner, endpoint, ca_material) = match network.proxy_backend {
-            NetworkProxyBackend::Rust => {
-                let job = RustProxyJob::prepare(network, container_id.clone(), record_allowed)?;
-                let endpoint = job.endpoint();
-                let material = ManagedCaMaterial::create(job.ca_pem())?;
-                (BackendJob::Rust(job), endpoint, material)
+            #[cfg(not(unix))]
+            NetworkProxyBackend::Mitmdump => {
+                return Err(NetworkError::Unsupported("mitmdump requires Unix".into()))
             }
+            NetworkProxyBackend::Rust => {
+                let mut job = if dedicated {
+                    RustProxyJob::prepare_with_dedicated_listener(
+                        network,
+                        container_id.clone(),
+                        record_allowed,
+                    )?
+                } else {
+                    RustProxyJob::prepare(network, container_id.clone(), record_allowed)?
+                };
+                let endpoint = job.endpoint();
+                let ca_material = job
+                    .take_ca_pem()
+                    .as_deref()
+                    .map(ManagedCaMaterial::create)
+                    .transpose()?;
+                (BackendJob::Rust(job), endpoint, ca_material)
+            }
+            #[cfg(unix)]
             NetworkProxyBackend::Mitmdump => {
                 let job = mitmdump::prepare_job(network, record_allowed, &container_id)
                     .map_err(map_mitmdump_error)?;
@@ -118,23 +167,37 @@ impl ManagedProxyJob {
                     bundle: bundle.to_owned(),
                     lease: None,
                 };
-                (BackendJob::Mitmdump(job), endpoint, material)
+                (BackendJob::Mitmdump(job), endpoint, Some(material))
             }
         };
-        let env = proxy_environment(&ca_material.certificate, &ca_material.bundle);
+        let env = proxy_environment_pair(
+            ca_material
+                .as_ref()
+                .map(|m| (m.certificate.as_path(), m.bundle.as_path())),
+            if dedicated {
+                endpoint
+            } else {
+                SANDBOX_PROXY_ADDR
+            },
+        );
         Ok(Self {
             inner,
             container_id,
             backend: network.proxy_backend,
             endpoint,
-            ca_material: Some(ca_material),
+            ca_material,
             env,
             record_allowed,
             audit: Arc::new(Mutex::new(AuditCapture::default())),
+            dedicated,
             finished: false,
         })
     }
 
+    #[cfg(windows)]
+    pub fn ca_bundle(&self) -> Option<&[u8]> {
+        self.ca_material.as_ref().map(|m| m.pem.as_slice())
+    }
     pub fn env(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
         self.env.iter().map(|(key, value)| (key, value))
     }
@@ -150,6 +213,17 @@ impl ManagedProxyJob {
             .as_ref()
             .and_then(|material| material.certificate.parent())
     }
+    pub fn terminates_tls(&self) -> bool {
+        self.ca_material.is_some()
+    }
+
+    pub fn tls_mode(&self) -> &'static str {
+        if self.terminates_tls() {
+            "authorized_termination"
+        } else {
+            "passthrough"
+        }
+    }
 
     pub fn container_id(&self) -> &str {
         &self.container_id
@@ -159,7 +233,7 @@ impl ManagedProxyJob {
         self.backend
     }
 
-    #[cfg(feature = "test-util")]
+    #[cfg(all(unix, feature = "test-util"))]
     #[doc(hidden)]
     pub fn mitmdump_audit_path_for_test(&self) -> Option<&Path> {
         match &self.inner {
@@ -168,12 +242,30 @@ impl ManagedProxyJob {
         }
     }
 
-    #[cfg(feature = "test-util")]
+    #[cfg(all(unix, feature = "test-util"))]
     #[doc(hidden)]
     pub fn mitmdump_runtime_dir_for_test(&self) -> Option<&Path> {
         match &self.inner {
             BackendJob::Mitmdump(job) => Some(job.runtime_dir()),
             BackendJob::Rust(_) => None,
+        }
+    }
+    pub fn proxy_url(&self) -> String {
+        format!(
+            "http://{}",
+            if self.dedicated {
+                self.endpoint
+            } else {
+                SANDBOX_PROXY_ADDR
+            }
+        )
+    }
+
+    pub fn detach_listener(&mut self) -> Option<crate::facade::ListenerHandle> {
+        match &mut self.inner {
+            BackendJob::Rust(job) => job.detach_listener(),
+            #[cfg(unix)]
+            BackendJob::Mitmdump(_) => None,
         }
     }
 
@@ -182,21 +274,28 @@ impl ManagedProxyJob {
             .ca_paths()
             .map(|(certificate, bundle)| {
                 (
-                    certificate.display().to_string(),
-                    bundle.display().to_string(),
+                    Some(certificate.display().to_string()),
+                    Some(bundle.display().to_string()),
                 )
             })
             .unwrap_or_default();
-        json!({
+        let mut report = json!({
             "mode": "explicit_http_proxy",
             "backend": self.backend.as_str(),
-            "sandbox_endpoint": format!("127.0.0.1:{SANDBOX_PROXY_PORT}"),
+            "sandbox_endpoint": if self.dedicated {self.endpoint} else {SANDBOX_PROXY_ADDR},
+            "attribution": if self.dedicated {"dedicated_listener"} else {"bridge_source"},
             "host_endpoint": self.endpoint.to_string(),
             "ca_certificate": ca_certificate,
             "ca_bundle": ca_bundle,
+            "tls": self.tls_mode(),
             "policy_configured": true,
             "container_id": self.container_id,
-        })
+        });
+        if self.dedicated {
+            report["gateway"] = json!("shared");
+            report["gateway_instance"] = json!(std::process::id());
+        }
+        report
     }
 
     pub fn bridge_target(&self) -> BridgeTarget {
@@ -204,6 +303,7 @@ impl ManagedProxyJob {
             endpoint: self.endpoint,
             attribution: match &self.inner {
                 BackendJob::Rust(_) => SourceAttribution::Rust(self.container_id.clone()),
+                #[cfg(unix)]
                 BackendJob::Mitmdump(job) => SourceAttribution::Mitmdump(job.attribution()),
             },
         }
@@ -224,6 +324,7 @@ impl ManagedProxyJob {
         self.finished = true;
         let capture = match &mut self.inner {
             BackendJob::Rust(job) => job.take_audit(),
+            #[cfg(unix)]
             BackendJob::Mitmdump(job) => job.take_audit(),
         };
         let mut entries = capture.entries;
@@ -241,9 +342,13 @@ impl ManagedProxyJob {
     }
 
     fn cleanup_ca(&mut self) {
+        #[cfg(windows)]
+        drop(self.ca_material.take());
+        #[cfg(unix)]
         let Some(mut material) = self.ca_material.take() else {
             return;
         };
+        #[cfg(unix)]
         if let Some(mut lease) = material.lease.take() {
             if let Err(error) = lease.cleanup() {
                 crate::log_warn!("gateway", "managed proxy CA cleanup failed: {error}");
@@ -253,6 +358,16 @@ impl ManagedProxyJob {
 }
 
 impl ManagedCaMaterial {
+    #[cfg(windows)]
+    fn create(pem: &[u8]) -> Result<Self, NetworkError> {
+        let certificate = PathBuf::from("${SANDBOX_TMP}/hypershell-gateway/proxy-ca.pem");
+        Ok(Self {
+            bundle: certificate.clone(),
+            certificate,
+            pem: pem.to_vec(),
+        })
+    }
+    #[cfg(unix)]
     fn create(proxy_ca_pem: &[u8]) -> Result<Self, NetworkError> {
         let lease = crate::ca_bundle::PublicCaDirectory::create()?;
         let (certificate, bundle) =
@@ -286,26 +401,29 @@ impl BridgeTarget {
     /// Register the bridge connection's source port before connecting. The
     /// returned guard removes the association when the connection closes.
     pub fn register_source(&self, port: u16) -> io::Result<BridgeRegistration> {
-        let (rust_source_port, mitmdump) = match &self.attribution {
+        match &self.attribution {
             SourceAttribution::Rust(container_id) => {
                 adapter::register_bridge_source(port, container_id)
                     .map_err(|error| io::Error::other(error.to_string()))?;
-                (Some(port), None)
+                Ok(BridgeRegistration {
+                    rust_source_port: Some(port),
+                    #[cfg(unix)]
+                    _mitmdump: None,
+                })
             }
-            SourceAttribution::Mitmdump(attribution) => {
-                (None, Some(attribution.register_source(port)?))
-            }
-        };
-        Ok(BridgeRegistration {
-            rust_source_port,
-            _mitmdump: mitmdump,
-        })
+            #[cfg(unix)]
+            SourceAttribution::Mitmdump(attribution) => Ok(BridgeRegistration {
+                rust_source_port: None,
+                _mitmdump: Some(attribution.register_source(port)?),
+            }),
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct BridgeRegistration {
     rust_source_port: Option<u16>,
+    #[cfg(unix)]
     _mitmdump: Option<mitmdump::SourceRegistration>,
 }
 
@@ -320,17 +438,23 @@ impl Drop for BridgeRegistration {
 #[derive(Debug, Clone)]
 enum SourceAttribution {
     Rust(String),
+    #[cfg(unix)]
     Mitmdump(mitmdump::JobAttribution),
 }
 
 pub fn available_backends() -> Vec<&'static str> {
+    #[cfg(not(unix))]
+    let backends = vec![NetworkProxyBackend::Rust.as_str()];
+    #[cfg(unix)]
     let mut backends = vec![NetworkProxyBackend::Rust.as_str()];
+    #[cfg(unix)]
     if mitmdump::is_available() {
         backends.push(NetworkProxyBackend::Mitmdump.as_str());
     }
     backends
 }
 
+#[cfg(unix)]
 fn map_mitmdump_error(error: mitmdump::PolicyError) -> NetworkError {
     match error {
         mitmdump::PolicyError::Unsupported(message) => {
@@ -344,8 +468,14 @@ fn map_mitmdump_error(error: mitmdump::PolicyError) -> NetworkError {
     }
 }
 
-fn proxy_environment(ca_certificate: &Path, ca_bundle: &Path) -> Vec<(OsString, OsString)> {
-    let proxy_url = format!("http://127.0.0.1:{SANDBOX_PROXY_PORT}");
+pub fn proxy_environment(ca_path: Option<&Path>, addr: SocketAddr) -> Vec<(OsString, OsString)> {
+    proxy_environment_pair(ca_path.map(|p| (p, p)), addr)
+}
+fn proxy_environment_pair(
+    paths: Option<(&Path, &Path)>,
+    addr: SocketAddr,
+) -> Vec<(OsString, OsString)> {
+    let proxy_url = format!("http://{addr}");
     let mut env = Vec::new();
     for key in [
         "HTTP_PROXY",
@@ -396,6 +526,9 @@ fn proxy_environment(ca_certificate: &Path, ca_bundle: &Path) -> Vec<(OsString, 
         OsString::from("true"),
     ));
     env.push((OsString::from("NODE_USE_ENV_PROXY"), OsString::from("1")));
+    let Some((ca_certificate, ca_bundle)) = paths else {
+        return env;
+    };
     for key in ["NODE_EXTRA_CA_CERTS", "DENO_CERT"] {
         env.push((
             OsString::from(key),
@@ -419,6 +552,29 @@ fn proxy_environment(ca_certificate: &Path, ca_bundle: &Path) -> Vec<(OsString, 
     env
 }
 
+pub fn materialize_ca_file(ca_path: &Path, ca_pem: &[u8]) -> Result<(), NetworkError> {
+    use std::{fs, io::Write};
+    let directory = ca_path
+        .parent()
+        .ok_or_else(|| NetworkError::Config("proxy CA path has no parent".into()))?;
+    fs::create_dir(directory)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o444);
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut file = options.open(ca_path)?;
+    if let Err(error) = file.write_all(ca_pem).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(ca_path);
+        return Err(NetworkError::Io(error));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,8 +596,22 @@ mod tests {
         .unwrap();
         assert_eq!(job.backend(), NetworkProxyBackend::Rust);
         let (host_ca, host_bundle) = job.ca_paths().unwrap();
-        assert!(host_ca.is_file());
-        assert!(host_bundle.is_file());
+        #[cfg(unix)]
+        {
+            assert!(host_ca.is_file());
+            assert!(host_bundle.is_file());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                host_ca,
+                Path::new("${SANDBOX_TMP}/hypershell-gateway/proxy-ca.pem")
+            );
+            assert_eq!(host_ca, host_bundle);
+            let mut pem = job.ca_bundle().unwrap();
+            let cert = rustls_pemfile::certs(&mut pem).next().unwrap().unwrap();
+            rustls::RootCertStore::empty().add(cert).unwrap();
+        }
         let env: HashMap<_, _> = job
             .env()
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -502,6 +672,8 @@ mod tests {
             );
         }
         let report = job.report();
+        assert_eq!(report["tls"], "authorized_termination");
+        assert!(report["ca_bundle"].is_string());
         assert_eq!(report["mode"], "explicit_http_proxy");
         assert_eq!(report["backend"], "rust");
         assert_eq!(report["sandbox_endpoint"], "127.0.0.1:3128");
@@ -510,6 +682,20 @@ mod tests {
         assert_eq!(job.ca_runtime_root(), host_ca.parent());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ca_material_is_released_on_finish() {
+        let _serial = crate::logging::testing::serial_guard();
+        let document = PolicyDocumentV1::parse(PROFILE).unwrap();
+        let mut job =
+            ManagedProxyJob::prepare(document.network.as_ref().unwrap(), "cleanup", false).unwrap();
+        assert!(job.ca_bundle().is_some());
+        job.finish();
+        assert!(job.ca_bundle().is_none());
+        assert!(job.ca_paths().is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn private_ca_runtime_directory_is_removed_on_finish() {
         let _serial = crate::logging::testing::serial_guard();

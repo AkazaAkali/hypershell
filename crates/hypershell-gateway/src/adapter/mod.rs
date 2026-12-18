@@ -1,4 +1,4 @@
-//! Linux network-policy adapter for the Hypershell gateway.
+//! Network-policy adapter for the Hypershell gateway.
 //!
 //! The sandbox keeps a private network namespace.  A TCP listener inside that
 //! namespace is transferred to the trusted launcher, which bridges connections
@@ -33,9 +33,7 @@ pub enum NetworkError {
     MissingPolicy,
     #[error("offline network policy does not use the managed proxy")]
     OfflinePolicy,
-    #[error("managed proxy requires ingress_default = \"deny\"")]
-    Ingress,
-    #[error("managed proxy requires TLS authorized_termination")]
+    #[error("managed proxy requires authorized termination or L4 passthrough")]
     TlsMode,
     #[error("managed proxy cannot enforce UDP egress rules")]
     Udp,
@@ -58,6 +56,7 @@ pub enum NetworkError {
 struct Service {
     _runtime: tokio::runtime::Runtime,
     endpoint: SocketAddr,
+    listeners: Arc<Mutex<HashMap<u16, String>>>,
     sources: Arc<Mutex<HashMap<u16, String>>>,
     audits: Arc<Mutex<HashMap<String, AuditState>>>,
 }
@@ -154,9 +153,20 @@ fn start_service() -> Result<Service, String> {
     let audits = Arc::new(Mutex::new(HashMap::<String, AuditState>::new()));
     let startup_errors = Arc::new(Mutex::new(VecDeque::<String>::new()));
 
+    let listeners = Arc::new(Mutex::new(HashMap::<u16, String>::new()));
+    let resolver_listeners = listeners.clone();
     let resolver_sources = Arc::clone(&sources);
-    crate::register_binary_resolver(Arc::new(move |source, _, _| {
-        let container_id = lock(&resolver_sources).get(&source.port())?.clone();
+    crate::register_binary_resolver(Arc::new(move |source, local, _| {
+        // A Windows owner-PID verifier can check (source, local, id) here.
+        let container_id = lock(&resolver_listeners)
+            .get(&local.port())
+            .cloned()
+            .or_else(|| {
+                if crate::forwarding_addr() != Some(local) {
+                    return None;
+                }
+                lock(&resolver_sources).get(&source.port()).cloned()
+            })?;
         Some(ResolverOutput {
             container_id,
             binary_path: String::new(),
@@ -212,6 +222,7 @@ fn start_service() -> Result<Service, String> {
         _runtime: runtime,
         endpoint,
         sources,
+        listeners,
         audits,
     })
 }
@@ -222,10 +233,38 @@ fn start_service() -> Result<Service, String> {
 pub struct RustProxyJob {
     container_id: String,
     endpoint: SocketAddr,
-    ca_pem: Vec<u8>,
+    ca_pem: Option<Vec<u8>>,
+    listener: Option<crate::facade::ListenerHandle>,
 }
 
 impl RustProxyJob {
+    pub fn prepare_with_dedicated_listener(
+        network: &Network,
+        container_id: impl Into<String>,
+        record_allowed: bool,
+    ) -> Result<Self, NetworkError> {
+        let mut job = Self::prepare(network, container_id, record_allowed)?;
+        let service = service()?;
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        job.endpoint = socket.local_addr()?;
+        let mut listeners = lock(&service.listeners);
+        job.listener = Some(crate::facade::spawn_listener(socket)?);
+        listeners.insert(job.endpoint.port(), job.container_id.clone());
+        Ok(job)
+    }
+
+    pub(crate) fn detach_listener(&mut self) -> Option<crate::facade::ListenerHandle> {
+        let handle = self.listener.take()?;
+        if let Some(service) = SERVICE.get() {
+            lock(&service.listeners).remove(&self.endpoint.port());
+        }
+        Some(handle)
+    }
+
+    fn stop_listener(&mut self) {
+        drop(self.detach_listener());
+    }
+
     pub(crate) fn prepare(
         network: &Network,
         container_id: impl Into<String>,
@@ -238,25 +277,30 @@ impl RustProxyJob {
             ));
         }
         let filter = filter_config(network)?;
-        let (cert_pem, key_pem) = generate_ca()?;
+        let ca = (filter.tls == crate::TlsMode::Terminate)
+            .then(generate_ca)
+            .transpose()?;
         let service = service()?;
         crate::set_container_config(&container_id, filter)
             .map_err(|error| NetworkError::Config(format!("{error:?}")))?;
-        if let Err(error) = crate::set_container_ca(
-            &container_id,
-            CaCert {
-                cert_pem: cert_pem.as_bytes().to_vec(),
-                key_pem: key_pem.as_bytes().to_vec(),
-            },
-        ) {
-            let _ = crate::remove_container_policy(&container_id);
-            return Err(NetworkError::Config(format!("{error:?}")));
+        if let Some((cert_pem, key_pem)) = &ca {
+            if let Err(error) = crate::set_container_ca(
+                &container_id,
+                CaCert {
+                    cert_pem: cert_pem.as_bytes().to_vec(),
+                    key_pem: key_pem.as_bytes().to_vec(),
+                },
+            ) {
+                let _ = crate::remove_container_policy(&container_id);
+                return Err(NetworkError::Config(format!("{error:?}")));
+            }
         }
         lock(&service.audits).insert(container_id.clone(), AuditState::new(record_allowed));
         Ok(Self {
+            listener: None,
             container_id,
             endpoint: service.endpoint,
-            ca_pem: cert_pem.into_bytes(),
+            ca_pem: ca.map(|(cert, _)| cert.into_bytes()),
         })
     }
 
@@ -264,14 +308,15 @@ impl RustProxyJob {
         self.endpoint
     }
 
-    pub(crate) fn ca_pem(&self) -> &[u8] {
-        &self.ca_pem
+    pub(crate) fn take_ca_pem(&mut self) -> Option<Vec<u8>> {
+        self.ca_pem.take()
     }
 
-    pub(crate) fn take_audit(&self) -> AuditCapture {
-        let _ = crate::remove_container_policy(&self.container_id);
-        let drained = crate::facade::finish_container_requests(&self.container_id);
-        let mut capture = take_rust_audit(&self.container_id);
+    pub(crate) fn take_audit(&mut self) -> AuditCapture {
+        let _ = crate::remove_container_policy(&mut self.container_id);
+        self.stop_listener();
+        let drained = crate::facade::finish_container_requests(&mut self.container_id);
+        let mut capture = take_rust_audit(&mut self.container_id);
         if !drained {
             capture
                 .errors
@@ -319,10 +364,7 @@ pub fn filter_config(network: &Network) -> Result<FilterConfig, NetworkError> {
     if network.is_offline() {
         return Err(NetworkError::OfflinePolicy);
     }
-    if network.ingress_default != "deny" {
-        return Err(NetworkError::Ingress);
-    }
-    if network.tls.mode != "authorized_termination" {
+    if network.tls.mode != "authorized_termination" && !network.tls_passthrough_allowlist() {
         return Err(NetworkError::TlsMode);
     }
     if network.egress.allow.is_empty() {
@@ -371,9 +413,9 @@ pub fn filter_config(network: &Network) -> Result<FilterConfig, NetworkError> {
         if egress.enforcement != "host" {
             return Err(NetworkError::Dpu);
         }
-        if egress.inspection != "l7" {
+        if !network.tls_passthrough_allowlist() && egress.inspection != "l7" {
             return Err(NetworkError::Unsupported(format!(
-                "egress rule {} requires inspection = \"l7\"; managed proxy does not support l4 TLS passthrough",
+                "egress rule {} requires inspection = \"l7\" for TLS termination",
                 egress.id
             )));
         }
@@ -443,6 +485,11 @@ pub fn filter_config(network: &Network) -> Result<FilterConfig, NetworkError> {
     }
 
     Ok(FilterConfig {
+        tls: if network.tls_passthrough_allowlist() {
+            crate::TlsMode::Passthrough
+        } else {
+            crate::TlsMode::Terminate
+        },
         default_policy: Policy::Deny,
         rule_list: rules,
     })
@@ -477,6 +524,10 @@ fn generate_ca() -> Result<(String, String), NetworkError> {
         .map_err(|error| NetworkError::Ca(error.to_string()))?;
     params.distinguished_name = distinguished_name;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
     let certificate = params
         .self_signed(&key)
         .map_err(|error| NetworkError::Ca(error.to_string()))?;
@@ -574,7 +625,11 @@ rules = [
             let job =
                 RustProxyJob::prepare(document.network.as_ref().unwrap(), "hypershell-test", true)
                     .unwrap();
-            assert!(job.ca_pem().starts_with(b"-----BEGIN CERTIFICATE-----"));
+            assert!(job
+                .ca_pem
+                .as_ref()
+                .unwrap()
+                .starts_with(b"-----BEGIN CERTIFICATE-----"));
             assert_ne!(job.endpoint().port(), 0);
         }
         assert!(!crate::remove_container_ca("hypershell-test"));
@@ -680,7 +735,7 @@ rules = [
             },
             http: Http { rules: Vec::new() },
         };
-        let job = RustProxyJob::prepare(&network, "deny-test", true).unwrap();
+        let mut job = RustProxyJob::prepare(&network, "deny-test", true).unwrap();
         let endpoint = job.endpoint();
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         socket
@@ -857,5 +912,61 @@ rules = [
         entry.scenario = crate::model::SCENARIO_LIB.into();
         let normalized = normalize_audit_entry(entry);
         assert_eq!(normalized.scenario, SCENARIO_GATEWAY);
+    }
+
+    #[test]
+    fn dedicated_ports_isolate_jobs_and_close_on_drop() {
+        use std::net::TcpStream;
+        let policy = hypershell_policy::v1::PolicyDocumentV1::parse(include_str!(
+            "../../../../profiles/windows/network-proxy.toml"
+        ))
+        .unwrap();
+        let network = policy.network.unwrap();
+        let a =
+            RustProxyJob::prepare_with_dedicated_listener(&network, "dedicated-a", true).unwrap();
+        let mut b =
+            RustProxyJob::prepare_with_dedicated_listener(&network, "dedicated-b", true).unwrap();
+        let endpoint = a.endpoint();
+        let request = |endpoint: SocketAddr| {
+            let mut tcp = TcpStream::connect(endpoint).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            tcp.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+                .unwrap();
+            let mut buf = [0; 128];
+            let n = tcp.read(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        };
+        assert!(request(service().unwrap().endpoint).starts_with("HTTP/1.1 503"));
+        assert!(request(endpoint).starts_with("HTTP/1.1 403"));
+        assert_eq!(take_rust_audit("dedicated-a").entries[0].method, "CONNECT");
+        assert!(take_rust_audit("dedicated-b").entries.is_empty());
+        let mut held: Vec<_> = (0..16)
+            .map(|_| TcpStream::connect(endpoint).unwrap())
+            .collect();
+        let mut waiting = TcpStream::connect(endpoint).unwrap();
+        waiting
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        waiting
+            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        assert!(waiting.read(&mut [0]).is_err());
+        assert!(request(b.endpoint()).starts_with("HTTP/1.1 403"));
+        let retired = b.endpoint();
+        let _quarantine = b.detach_listener().unwrap();
+        drop(b);
+        assert!(request(retired).starts_with("HTTP/1.1 503"));
+        drop(a);
+        held[0]
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(!matches!(held[0].read(&mut [0]), Ok(1)));
+        for _ in 0..100 {
+            if TcpStream::connect(endpoint).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("dedicated listener still open");
     }
 }

@@ -124,6 +124,7 @@ fn configure_container(target_port: u16) {
     set_container_config(
         CONTAINER_ID,
         FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![RuleSet {
                 name: "memory-test-target".into(),

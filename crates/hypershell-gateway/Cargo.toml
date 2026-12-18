@@ -30,8 +30,6 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-# 单星 glob 匹配（domain/method/uri 中间星形态；特殊字符转义保字面）。
-globset = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
@@ -39,3 +37,6 @@ bytes = { workspace = true }
 [dev-dependencies]
 # 自引用：仅测试构建启用 test-util（fake registry / 日志捕获缝）。
 hypershell-gateway = { path = ".", features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+rustls-native-certs = "0.8"

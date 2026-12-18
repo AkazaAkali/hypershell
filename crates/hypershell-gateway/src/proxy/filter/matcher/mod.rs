@@ -4,7 +4,7 @@
 //! - **单星 glob 通配（domain/method/uri 统一）**：至多一个 `*`、
 //!   任意位置；`*` 匹配**任意字符序列**（含 `/`、含空串——`/one/box/*/v1`
 //!   命中 `/one/box/a/b/v1`）；裸 `*` 全匹配；无星精确。`?`/`[`/`]`/
-//!   `{`/`}`/`\` 一律字面（URL/DNS 合法字符——经 globset 转义保字面，
+//!   `{`/`}`/`\` 一律字面（URL/DNS 合法字符——
 //!   见 [`glob`]）。多星形态由配置校验器在注入口判非法（fail-closed）；
 //! - domain：通配与精确均 ASCII 大小写不敏感（DNS 名称等价类，
 //!   RFC 4343：SNI 为 Agent 可构造输入，大小写变体解析到同一主机，
@@ -417,7 +417,7 @@ mod tests {
             ("/one/box/*/v1", "/one/box/a/v1?x=1", true), // query 剥离
             ("/one/box/*/v1", "/one/box/v1", false),    // 结构不符（空标签外的段缺失）
             ("/one/box/*/v1", "/one/box/a/v2", false),
-            // 特殊字符字面（globset 转义——[ ] { } 不作 glob 语法；
+            // 特殊字符字面（[ ] { } 不作 glob 语法；
             // ? 无法直测：URL 路径中即 query 分隔符——字面性归 glob.rs 单测）。
             ("/box/*/v[1]", "/box/x/v[1]", true),
             ("/box/*/v[1]", "/box/x/v1", false), // 非字符类

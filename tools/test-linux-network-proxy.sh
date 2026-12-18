@@ -212,6 +212,15 @@ PY
 echo "[5/7] Rust proxy matrix"
 run_backend rust "$profile_rust"
 
+# Force CONNECT even for the local HTTP fixture to exercise the opaque L4 relay.
+passthrough="$tmp/passthrough.toml"
+sed -e 's/"authorized_termination"/"passthrough"/' \
+    -e 's/inspection = "l7"/inspection = "l4"/' \
+    -e '/^rules = \[$/,/^\]$/c\rules = []' "$profile_rust" >"$passthrough"
+"$bin" run --profile "$passthrough" --workspace "$tmp/work-rust" -- \
+    "$curl_bin" --noproxy "" --proxytunnel -fsS --max-time 10 \
+    http://127.0.0.1:19080/public | grep -Fx public-ok
+
 mitmdump_bin=$(resolve_mitmdump || true)
 if [[ -n $mitmdump_bin ]]; then
     export HYPERSHELL_MITMDPUMP_BIN="$mitmdump_bin"

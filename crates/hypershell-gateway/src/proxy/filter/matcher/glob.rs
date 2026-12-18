@@ -1,68 +1,21 @@
-//! 单星 glob 匹配基建（globset 封装：字面转义 + 编译缓存）。
-//!
-//! 语义：`*` 匹配**任意字符序列**（含 `/`、含空串——globset 默认
-//! `literal_separator=false`，与 uri 前缀模式 `/v1/*` 的跨段行为一致）。
-//!
-//! 字面性保证：`?`/`[`/`]`/`{`/`}`/`\` 在 URL 路径与 DNS 名称中是合法
-//! **字面**字符，构造 glob 前统一经 backslash
-//! 转义（`backslash_escape(true)`），防被 globset 解释为单字符/字符类/
-//! 交替语法。我方 `*`（校验层保证至多一个）保留为唯一通配符。
-//!
-//! 编译缓存：模式串来自 filter_config（条目数天然约束容量），按
-//! (转义模式, 大小写标志) 全局缓存——热路径（每请求匹配）零重编译。
+//! Match a single wildcard against protocol strings without filesystem normalization.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
-use globset::{GlobBuilder, GlobMatcher};
-
-/// 转义 glob 特殊字符（`?`/`[`/`]`/`{`/`}`/`\` → backslash 转义字面；
-/// `*` 保留为我方通配符）。
-fn escape(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len());
-    for ch in pattern.chars() {
-        match ch {
-            '*' => out.push('*'),
-            '?' | '[' | ']' | '{' | '}' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// 编译缓存键（转义模式 + 大小写标志）。
-type CacheKey = (String, bool);
-
-/// 全局编译缓存（pattern → matcher；容量受配置条目数约束）。
-fn cache() -> &'static Mutex<HashMap<CacheKey, GlobMatcher>> {
-    static CACHE: OnceLock<Mutex<HashMap<CacheKey, GlobMatcher>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 单星 glob 匹配（缓存编译；build 失败 → false 永不匹配——fail-closed，
-/// 仅程序不变量破坏时可到达：全字面转义后理论不可失败）。
 pub(crate) fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
-    let key = (escape(pattern), case_insensitive);
-    let mut guard = crate::lock_util::recovered(cache().lock(), "glob cache");
-    if let Some(m) = guard.get(&key) {
-        return m.is_match(text);
-    }
-    let Some(matcher) = GlobBuilder::new(&key.0)
-        .case_insensitive(case_insensitive)
-        .backslash_escape(true)
-        .build()
-        .ok()
-        .map(|g| g.compile_matcher())
-    else {
-        crate::log_warn!("matcher", "glob build failed; pattern rejected");
-        return false;
+    let equal = |a: &[u8], b: &[u8]| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
     };
-    let hit = matcher.is_match(text);
-    guard.insert(key, matcher);
-    hit
+    let text = text.as_bytes();
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return equal(pattern.as_bytes(), text);
+    };
+    !suffix.contains('*')
+        && text.len() >= prefix.len() + suffix.len()
+        && equal(prefix.as_bytes(), &text[..prefix.len()])
+        && equal(suffix.as_bytes(), &text[text.len() - suffix.len()..])
 }
 
 #[cfg(test)]
@@ -124,12 +77,12 @@ mod tests {
         assert!(glob_match("*example.com", "aexample.com", true));
     }
 
-    // 编译缓存：同模式二次调用命中缓存（行为等价——间接经重复断言覆盖）。
     #[test]
-    fn cache_reuses_compiled_matcher() {
-        assert!(glob_match("/a/*/c", "/a/b/c", false));
-        assert!(glob_match("/a/*/c", "/a/b/c", false));
-        assert!(!glob_match("/a/*/c", "/a/b", false));
-        assert!(!cache().lock().unwrap().is_empty());
+    fn separators_are_distinct_and_literals_cannot_overlap() {
+        assert!(!glob_match(r"a\b", "a/b", false));
+        assert!(!glob_match("a/b", r"a\b", false));
+        assert!(glob_match(r"a\*b", r"a\x/b", false));
+        assert!(!glob_match("ab*bc", "abc", false));
+        assert!(!glob_match("a*b", "中", false));
     }
 }

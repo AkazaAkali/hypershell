@@ -23,7 +23,6 @@ pub mod forward;
 pub(crate) mod lock_util;
 #[path = "proxy/logging/mod.rs"]
 pub mod logging;
-#[cfg(unix)]
 pub mod managed_proxy;
 #[path = "proxy/mitm/mod.rs"]
 pub mod mitm;
@@ -35,6 +34,8 @@ pub mod model;
 pub mod registry;
 #[path = "proxy/server/mod.rs"]
 pub mod server;
+#[path = "proxy/sni.rs"]
+mod sni;
 #[cfg(test)]
 mod test_support;
 
@@ -52,7 +53,7 @@ pub use model::ProxyConfig as GatewayConfig;
 pub use model::{
     Action, AuditEntryType, AuditLogEntry, BinaryRule, CaCert, ContainerEndpoint, Decision,
     FilterConfig, HostRule, HostType, Policy, Protocol, ProxyConfig, Reason, ResolverOutput,
-    RuleAction, RuleSet, TargetRule,
+    RuleAction, RuleSet, TargetRule, TlsMode,
 };
 pub use registry::{Registry, Resolver};
 

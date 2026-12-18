@@ -31,6 +31,7 @@ fn requirements() -> CapabilityRequirements {
         abi_required: 3,
         landlock: LandlockMode::Required,
         net_mode: NetMode::None,
+        ingress: false,
         supervisor_required: false,
         degrade_allow: Vec::new(),
     }
@@ -95,6 +96,7 @@ fn network_listener_and_cgroup_matrix() {
                                 abi_required: 1,
                                 landlock: LandlockMode::Required,
                                 net_mode: network,
+                                ingress: false,
                                 supervisor_required: supervisor,
                                 degrade_allow: if allow_no_cgroup {
                                     vec![Degrade::NoCgroup]

@@ -34,7 +34,7 @@ with Sandbox(profile="python-code", workspace=workspace) as sandbox:
     print(result.document_hash, result.policy_hash)
 ```
 
-用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。CLI 和 SDK 共用 Rust 校验与执行计划。用 `workspace` 和 `agent_root` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。Linux 白名单策略会自动启动受管代理并注入代理与 CA 环境；UDP、DPU 或依赖磁盘配额的必需 `resources` 控制仍在准备阶段拒绝。
+用 `Sandbox.from_file("trusted.toml", workspace=workspace)` 可显式选择完整的 v1 TOML。CLI 和 SDK 共用 Rust 校验与执行计划。用 `workspace` 和 `agent_root` 提供策略引用的绝对路径绑定。Runtime 在需要时分配 `${SANDBOX_TMP}`。Linux 和 Windows MXC 白名单策略会自动启动受管代理，授权终止时还会注入 CA 环境；UDP、DPU 或依赖磁盘配额的必需 `resources` 控制仍在准备阶段拒绝。
 
 Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_scope` 和 `hostname_scope` 选择 `private` 或 `inherit`。要为任务设置自定义主机名，使用 `hostname_scope = "private"` 和 `hostname = "agent-runner"`。沿用启动器的主机名视图时，使用 `hostname_scope = "inherit"` 并省略 `hostname`。`Sandbox` 和 `Executor` 都从所选 profile 读取这些设置。 [隔离视图](policy.md#隔离视图)
 
@@ -162,3 +162,15 @@ with Executor(profile="python-code", workspace=workspace) as executor:
 `Executor.from_file("trusted.toml", workspace=workspace)` 使用完整 v1 策略。`run` 接收 `code` 或 `path`。`call("module:function", {"name": "value"})` 在 Worker 中导入并调用函数，以 JSON 编码返回值。任务的文件读取、导入、工作目录、环境和初始 umask 都受本次策略约束。
 
 `run` 和 `call` 支持任务级的 cwd、env、stdin、timeout、输出预算与策略收紧。`submit` 返回 Future，`run_async` 提供异步入口。构造函数的 `workers` 控制 SDK 的并发提交数。每次提交创建独立 Worker，`session()` 和可复用池留待后续。`[execution]` 的策略字段仍仅解析。系统解释器和 Worker 启动顺序见 [Linux Python Worker](zygote-template.md)。
+
+### Windows HTTPS 白名单
+
+内置示例仅允许 example.com 的 TCP 443 端口。自定义目标时，先导出并编辑 profile，再用 `Sandbox.from_file` 加载。
+
+```python
+from hypershell import Sandbox
+
+with Sandbox(profile="windows-network-proxy") as sandbox:
+    result = sandbox.run([r"C:\Windows\System32\curl.exe", "-fsS", "https://example.com/"])
+    print(result.exit_code)
+```

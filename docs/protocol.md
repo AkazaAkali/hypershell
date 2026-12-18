@@ -104,3 +104,9 @@ Linux Process 在单次受限 Worker 中执行 Python 载荷。`call` 使用 `mo
 | `execution_failed` | 执行准备或运行设施错误。 |
 
 声明已通过校验时错误响应可携 `document_hash`。准备失败时 `policy_hash` 为空。普通非零载荷退出由 `job.done.result` 表达。
+
+## 受管代理结果
+
+准备报告中的 `enforcement.details.network_proxy` 描述代理配置。Windows MXC 还在 `execution.network_proxy` 返回运行信息，`attribution` 为 `dedicated_listener`。Rust 代理的 `tls` 为 `passthrough` 时，`ca_bundle` 为 JSON null；为 `authorized_termination` 时，该字段为任务临时目录中的证书路径模板。客户端应允许空值，任务清理后路径不再有效。
+
+Linux 和 Windows MXC 的 `execution.network_proxy_audit` 返回事件数组。Windows MXC 在网关结束请求失败时返回 `execution.network_proxy_error`，正常退出的任务此时报告运行时错误。透传按 CONNECT 隧道记录，详见[代理审计](audit.md#受管代理结果)。

@@ -21,6 +21,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "network_ingress.rs"]
+pub(crate) mod ingress;
+
 const MESSAGE_BYTE: u8 = 1;
 const LOOPBACK_INTERFACE: &[u8] = b"lo";
 const MAX_ACTIVE_CONNECTIONS: usize = 64;
@@ -209,7 +212,7 @@ fn accept_retry_delay(error: &io::Error) -> Option<Duration> {
 }
 
 fn bridge_connection(
-    mut client: TcpStream,
+    client: TcpStream,
     target: &BridgeTarget,
     connections: &Arc<ActiveConnections>,
     connection_id: u64,
@@ -228,15 +231,23 @@ fn bridge_connection(
     let source_port = source.port();
     let _registration = target.register_source(source_port)?;
     socket.connect(&SockAddr::from(target.endpoint()))?;
-    let mut upstream: TcpStream = socket.into();
+    relay(client, socket.into(), connections, connection_id)
+}
+
+fn relay(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    connections: &ActiveConnections,
+    connection_id: u64,
+) -> io::Result<()> {
     connections.track(connection_id, &upstream);
     let mut upstream_reader = upstream.try_clone()?;
     let mut client_writer = client.try_clone()?;
-    let response = thread::spawn(move || {
+    let response = thread::Builder::new().spawn(move || {
         let result = io::copy(&mut upstream_reader, &mut client_writer);
         let _ = client_writer.shutdown(Shutdown::Write);
         result
-    });
+    })?;
     let request = io::copy(&mut client, &mut upstream);
     let _ = upstream.shutdown(Shutdown::Write);
     let response = response
@@ -249,17 +260,30 @@ fn bridge_connection(
 
 /// Receive a TCP listener sent by the namespace child using `SCM_RIGHTS`.
 pub(crate) fn receive_listener(control: &OwnedFd, expected_port: u16) -> io::Result<TcpListener> {
+    let listener = TcpListener::from(receive_descriptor(control)?);
+    let address = listener.local_addr()?;
+    if address.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || address.port() != expected_port {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy handoff listener has an unexpected address",
+        ));
+    }
+    validate_tcp_listener(&listener)?;
+    Ok(listener)
+}
+
+fn receive_descriptor(control: &OwnedFd) -> io::Result<OwnedFd> {
     let mut data = [0_u8; 1];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
     };
-    let mut control_buffer = [0_u8; 64];
+    let mut control_buffer = [0_usize; 8];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control_buffer.as_mut_ptr().cast();
-    message.msg_controllen = control_buffer.len() as _;
+    message.msg_controllen = size_of_val(&control_buffer) as _;
 
     let received = loop {
         let result = unsafe {
@@ -319,16 +343,7 @@ pub(crate) fn receive_listener(control: &OwnedFd, expected_port: u16) -> io::Res
         ));
     }
     let descriptor = descriptors[0];
-    let listener = unsafe { TcpListener::from_raw_fd(descriptor) };
-    let address = listener.local_addr()?;
-    if address.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || address.port() != expected_port {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "proxy handoff listener has an unexpected address",
-        ));
-    }
-    validate_tcp_listener(&listener)?;
-    Ok(listener)
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
 }
 
 fn validate_tcp_listener(listener: &TcpListener) -> io::Result<()> {
@@ -418,13 +433,16 @@ pub(super) unsafe fn install_sandbox_listener(control_fd: RawFd) -> Result<(), i
     sent
 }
 
-unsafe fn send_listener_descriptor(control_fd: RawFd, listener: RawFd) -> Result<(), i32> {
+pub(crate) unsafe fn send_listener_descriptor(
+    control_fd: RawFd,
+    listener: RawFd,
+) -> Result<(), i32> {
     let byte = [MESSAGE_BYTE];
     let mut iov = libc::iovec {
         iov_base: byte.as_ptr().cast_mut().cast(),
         iov_len: 1,
     };
-    let mut control = [0_u8; 64];
+    let mut control = [0_usize; 8];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
@@ -457,7 +475,7 @@ unsafe fn send_listener_descriptor(control_fd: RawFd, listener: RawFd) -> Result
     Ok(())
 }
 
-unsafe fn ensure_loopback() -> Result<(), i32> {
+pub(crate) unsafe fn ensure_loopback() -> Result<(), i32> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(last_errno());

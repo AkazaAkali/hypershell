@@ -55,7 +55,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::block_response::block_response;
-use crate::filter::engine::evaluate;
+use crate::filter::{engine::evaluate_pinned, matcher::RequestMeta};
 use crate::forward::{relay_with_idle_timeout, AsyncReadWrite, TargetConnector};
 use crate::logging;
 use crate::mitm::{self, SniResolvingCert};
@@ -281,10 +281,16 @@ async fn wait_for_cancellation(mut receiver: watch::Receiver<bool>) {
 /// 由 [`crate::facade`] 的 proxy_init 自动 spawn。返回 ()——serve 循环
 /// 仅因 listener 关闭/致命错误退出。
 pub async fn serve(listener: TcpListener, ctx: Arc<ServeContext>) {
-    // 并发上限 16（Semaphore 许可）。
+    static GLOBAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
+    let mut connections = tokio::task::JoinSet::new();
+    let (_lifetime, shutdown) = tokio::sync::watch::channel(());
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
-        let (tcp, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let (tcp, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 crate::log_warn!("server", "accept failed: {e}");
@@ -301,10 +307,13 @@ pub async fn serve(listener: TcpListener, ctx: Arc<ServeContext>) {
             Err(_) => return,
         };
         let ctx = ctx.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
+        let Ok(global) = GLOBAL.acquire().await else {
+            return;
+        };
+        connections.spawn(LISTENER.scope(shutdown.clone(), async move {
+            let _permit = (permit, global);
             serve_connection(tcp, peer, local, ctx).await;
-        });
+        }));
     }
 }
 
@@ -418,9 +427,7 @@ async fn is_connect_request(tcp: &tokio::net::TcpStream, timeout: Duration) -> b
     }
 }
 
-/// Accept an explicit HTTP proxy CONNECT request, establish the standard
-/// tunnel response, then hand the following TLS bytes to the same MITM path
-/// used for transparently redirected traffic.
+/// Dispatch CONNECT to the configured opaque tunnel or TLS termination path.
 async fn serve_connect(
     mut tcp: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -440,14 +447,26 @@ async fn serve_connect(
         );
         return;
     };
-    match tokio::time::timeout(
-        timeout,
-        tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        _ => return,
+    if let Some(fc) = ctx.registry.config_for(&container_id) {
+        if fc.tls == crate::TlsMode::Passthrough {
+            let domain = host.trim_end_matches('.').to_ascii_lowercase();
+            return tunnel(
+                tcp,
+                peer,
+                &container_id,
+                binary_path.as_deref(),
+                &ctx,
+                (&domain, port),
+                &fc,
+            )
+            .await;
+        }
+    } else {
+        reject_connect(&mut tcp, Reason::ConfigNotFound, timeout).await;
+        return;
+    }
+    if !acknowledge_connect(&mut tcp, timeout).await {
+        return;
     }
     serve_tls(
         tcp,
@@ -458,6 +477,134 @@ async fn serve_connect(
         ctx,
     )
     .await;
+}
+
+async fn acknowledge_connect(tcp: &mut tokio::net::TcpStream, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(
+            timeout,
+            tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn reject_connect(tcp: &mut tokio::net::TcpStream, reason: Reason, timeout: Duration) {
+    let status = crate::block_response::block_status(reason);
+    let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let _ = tokio::time::timeout(timeout, tcp.write_all(response.as_bytes())).await;
+}
+
+fn audit_addresses(ips: &[std::net::IpAddr]) -> Option<String> {
+    (!ips.is_empty()).then(|| {
+        ips.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+async fn tunnel(
+    mut tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    id: &str,
+    binary: Option<&str>,
+    ctx: &ServeContext,
+    authority: (&str, u16),
+    fc: &crate::FilterConfig,
+) {
+    let (host, port) = authority;
+    let timeout = ctx.connector.timeout();
+    let mut entry = build_entry(
+        ctx.scenario,
+        id,
+        host,
+        &Method::CONNECT,
+        &Uri::default(),
+        Action::Deny,
+        Reason::DefaultPolicy,
+        0,
+        Some(&peer.ip().to_string()),
+        None,
+        crate::AuditEntryType::Audit,
+        None,
+    );
+    entry.url_path.clear();
+    let mut pinned = Vec::new();
+    if fc.has_binary_condition() && binary.is_none() {
+        entry.reason = Reason::BinaryNotFound;
+    } else if let Some(ips) = resolve_target_ips(host, timeout).await {
+        let (decision, addresses) = evaluate_pinned(
+            &RequestMeta {
+                domain: host,
+                method: "CONNECT",
+                url_path: "/",
+                binary_path: binary,
+                target_ips: &ips,
+                target_port: port,
+            },
+            fc,
+        );
+        entry.rule_id = decision.rule_id;
+        entry.target_ip = audit_addresses(&ips);
+        if decision.action == Action::Deny {
+            entry.reason = decision.reason;
+        } else if !addresses.is_empty() {
+            pinned = addresses;
+            entry.reason = decision.reason;
+            if decision.alert {
+                entry.entry_type = crate::AuditEntryType::Alert;
+            }
+        }
+    } else {
+        entry.reason = Reason::DnsResolveError;
+    }
+
+    // Never pass an empty list to the connector: that requests a fresh DNS lookup.
+    if pinned.is_empty() {
+        deliver_audit(&entry);
+        reject_connect(&mut tcp, entry.reason, timeout).await;
+        return;
+    }
+    if !acknowledge_connect(&mut tcp, timeout).await {
+        return;
+    }
+
+    // After the 200 response the wire carries opaque data. Record errors and
+    // close the stream without attempting to send another HTTP response.
+    entry.target_ip = audit_addresses(&pinned);
+    let prefix = match tokio::time::timeout(timeout, crate::sni::checked_prefix(&mut tcp, host))
+        .await
+        .unwrap_or(Err(Reason::ConnectionTimeout))
+    {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            entry.reason = reason;
+            deliver_audit(&entry);
+            return;
+        }
+    };
+    let mut upstream = match connect_plain_addresses(ctx, host, port, timeout, &pinned).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            entry.reason = error.reason();
+            deliver_audit(&entry);
+            return;
+        }
+    };
+    entry.target_ip = upstream.peer_addr().ok().map(|a| a.ip().to_string());
+    entry.action = Action::Allow;
+    entry.status_code = 200;
+    if !deliver_audit(&entry) {
+        return;
+    }
+    if matches!(
+        tokio::time::timeout(timeout, upstream.write_all(&prefix)).await,
+        Ok(Ok(()))
+    ) {
+        relay_with_idle_timeout(tcp, upstream, timeout).await;
+    }
 }
 
 async fn read_connect_headers(tcp: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
@@ -792,6 +939,26 @@ struct ConnContext {
     peer: SocketAddr,
 }
 
+// Hyper streams and upgraded tunnels can outlive the HTTP connection task.
+// Propagate the listener lifetime to every detached child.
+tokio::task_local! {
+    static LISTENER: tokio::sync::watch::Receiver<()>;
+}
+fn spawn_scoped(
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let Ok(mut shutdown) = LISTENER.try_with(Clone::clone) else {
+        return tokio::spawn(task);
+    };
+    tokio::spawn(LISTENER.scope(shutdown.clone(), async move {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => (),
+            _ = task => (),
+        }
+    }))
+}
+
 /// hyper executor（tokio 任务的薄包装）。
 #[derive(Clone, Copy)]
 struct TokioExecutor;
@@ -802,7 +969,9 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        tokio::spawn(fut);
+        spawn_scoped(async move {
+            drop(fut.await);
+        });
     }
 }
 
@@ -866,30 +1035,20 @@ async fn handle_request(
     } else {
         Arc::new(Vec::new())
     };
-    let target_ip_str = if target_ips.is_empty() {
-        None
-    } else {
-        // 审计 target_ip 字段：逗号连接完整解析集。
-        Some(
-            target_ips
-                .iter()
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-    };
+    let target_ip_str = audit_addresses(&target_ips);
 
     // 3. 求值（Decision 返回：ruleset 链式——prio 降序
     //    host 匹配 → binaryrules（deny/alert 即决策）→ targetrules
     //    （首中即决策）→ default_policy；alert 标记随 Decision 携带）。
-    let decision = evaluate(
-        &container_id,
-        &domain,
-        req.method().as_str(),
-        req.uri().path(),
-        conn.binary_path.as_deref(),
-        &target_ips,
-        target_port,
+    let (decision, pinned) = evaluate_pinned(
+        &RequestMeta {
+            domain: &domain,
+            method: req.method().as_str(),
+            url_path: req.uri().path(),
+            binary_path: conn.binary_path.as_deref(),
+            target_ips: &target_ips,
+            target_port,
+        },
         &fc,
     );
     let (action, reason, alert) = (decision.action, decision.reason, decision.alert);
@@ -916,6 +1075,8 @@ async fn handle_request(
         let entry = deny_entry(&ctx, &conn, &meta, reason, rule_id);
         return Ok(audit_deny(&entry, reason));
     }
+
+    let target_ips = Arc::new(pinned);
 
     // 4. Upgrade（h1）：101 升级后转纯隧道（本函数在 upgrade 前返回
     //    101 响应骨架——隧道由 on_upgrade 任务承接）。
@@ -1360,7 +1521,7 @@ async fn hyper_handshake(
         Ok(Err(_)) => return Err(crate::forward::TargetConnectError::TargetIo),
         Err(_) => return Err(crate::forward::TargetConnectError::Timeout),
     };
-    let conn_handle = tokio::spawn(async move {
+    let conn_handle = spawn_scoped(async move {
         if let Err(e) = connection.await {
             crate::log_debug!("server", "target connection ended: {e}");
         }
@@ -1658,7 +1819,7 @@ fn spawn_upgrade_tunnel<T>(
     T: AsyncReadWrite + Send + 'static,
 {
     use tokio::io::AsyncWriteExt as _;
-    tokio::spawn(async move {
+    spawn_scoped(async move {
         if let Ok(client_upgraded) = client_upgrade.await {
             let mut client_io = TokioIo::new(client_upgraded);
             // 首包残留写出（目标已收到的隧道字节不丢）。
@@ -1777,12 +1938,18 @@ fn allow_entry(
     )
 }
 
+fn deliver_audit(entry: &AuditLogEntry) -> bool {
+    if let Err(e) = logging::audit(entry) {
+        crate::log_error!("server", "audit delivery failed: {e}");
+        return false;
+    }
+    true
+}
+
 /// deny 出口：尽力审计（Err 仅告警——deny 语义本即关闭，审计失败不改变
 /// 行为）+ 阻断响应（403/502/503 按 reason 映射）。
 fn audit_deny(entry: &AuditLogEntry, reason: Reason) -> Response<B> {
-    if let Err(e) = logging::audit(entry) {
-        crate::log_error!("server", "audit delivery failed: {e}");
-    }
+    deliver_audit(entry);
     box_body(block_response(reason))
 }
 
@@ -2036,6 +2203,11 @@ fn group_id_stub() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn spawn_without_listener_scope() {
+        super::spawn_scoped(async {}).await.unwrap();
+    }
+
     use super::*;
 
     // 嗅探判定：0x16→Tls；HTTP 方法首字符→Http；其他→None。
@@ -2288,6 +2460,21 @@ mod tests {
             None
         );
         assert_eq!(parse_connect_authority(b"GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn terminated_tls_replaces_conflicting_host_and_authority() {
+        let body = Full::new(bytes::Bytes::new())
+            .map_err(|never| match never {})
+            .boxed();
+        let mut req = Request::builder()
+            .uri("https://other.example/path")
+            .header("host", "front.example")
+            .body(body)
+            .unwrap();
+        normalize_forward_request(&mut req, "allowed.example", 443, false);
+        assert_eq!(req.uri(), "/path");
+        assert_eq!(req.headers()["host"], "allowed.example");
     }
 
     #[test]

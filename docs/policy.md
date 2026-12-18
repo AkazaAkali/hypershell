@@ -10,7 +10,8 @@
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
 | `filesystem` | 默认拒绝访问未被授权覆盖的宿主路径。通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径。设备通过独立的设备视图授权 |
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
-| `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。macOS 公共出站白名单仍未实现 |
+| `network.ingress_default` | 默认为 `deny`。Linux 与 Windows MXC 可设为 `allow`，分别开放宿主回环 TCP 和私有网络入站，出站规则不变。其他后端及 `auto` 拒绝 allow。Linux 需私有 PID 命名空间。MXC 代理必须显式设置 allow。有效策略见 `network_ingress` 和 MXC 的 `mxc_ingress`。共享网关被攻破可影响同一控制器下的所有代理任务。 |
+| `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。Windows MXC 默认 profile 离线，省略网络声明时开放宿主网络，非空白名单使用 PSEC 与共享网关的任务专用端口。透传要求全部为 `l4` 且 HTTP 规则为空。只有 linux.process 可选 mitmdump 或允许 Unix socket 客户端，其他后端要求 `proxy_backend = "rust"`、`unix_socket_clients = "deny"`。macOS 公共出站白名单仍未实现 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |

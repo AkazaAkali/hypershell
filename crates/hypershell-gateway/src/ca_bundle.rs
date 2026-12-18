@@ -9,22 +9,29 @@
 use std::{
     collections::HashSet,
     env, fs, io,
-    io::{BufReader, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::BufReader,
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
+#[cfg(unix)]
 pub(crate) const PROXY_CA_FILE: &str = "proxy-ca.pem";
+#[cfg(unix)]
 pub(crate) const PROXY_CA_BUNDLE_FILE: &str = "proxy-ca-bundle.pem";
 
 const MAX_SYSTEM_CA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INHERITED_CA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UPSTREAM_CA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UPSTREAM_CA_DIR_FILES: usize = 1024;
+#[cfg(unix)]
 const SYSTEM_CA_BUNDLES: [&str; 3] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -50,8 +57,10 @@ const UPSTREAM_CA_DIR_ENV_KEYS: [&str; 2] = [
     "HYPERSHELL_MITM_UPSTREAM_CA_DIR",
 ];
 
+#[cfg(unix)]
 static CA_RUNTIME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct PublicCaDirectory {
     path: PathBuf,
@@ -60,6 +69,7 @@ pub(crate) struct PublicCaDirectory {
     cleaned: bool,
 }
 
+#[cfg(unix)]
 impl PublicCaDirectory {
     pub(crate) fn create() -> io::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -150,12 +160,14 @@ impl PublicCaDirectory {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PublicCaDirectory {
     fn drop(&mut self) {
         let _ = self.cleanup();
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn write_public_ca_files(
     directory: &Path,
     proxy_ca_pem: &[u8],
@@ -178,16 +190,46 @@ pub(crate) fn write_public_ca_files(
     Ok((certificate, bundle))
 }
 
+#[cfg(unix)]
 fn combined_ca_bundle(proxy_ca_pem: &[u8]) -> Vec<u8> {
     client_ca_bundle_from(platform_ca_bundle(), proxy_ca_pem)
 }
 
+#[cfg(any(unix, test))]
 fn client_ca_bundle_from(mut bundle: Vec<u8>, proxy_ca_pem: &[u8]) -> Vec<u8> {
     bundle.extend_from_slice(proxy_ca_pem);
     bundle
 }
 
+// The AppContainer cannot read arbitrary controller paths. Transfer only
+// canonical public certificates in the gateway's read-only bootstrap file.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpstreamCaBundle(String);
+
+#[cfg(windows)]
+static CONTROLLER_CA: std::sync::OnceLock<UpstreamCaBundle> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+impl UpstreamCaBundle {
+    pub fn from_controller() -> io::Result<Self> {
+        String::from_utf8(upstream_ca_bundle()?)
+            .map(Self)
+            .map_err(io::Error::other)
+    }
+
+    pub fn install(self) -> io::Result<()> {
+        CONTROLLER_CA
+            .set(self)
+            .map_err(|_| io::Error::other("gateway CA already installed"))
+    }
+}
+
 pub(crate) fn upstream_ca_bundle() -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    if let Some(bundle) = CONTROLLER_CA.get() {
+        return Ok(bundle.0.as_bytes().to_vec());
+    }
     let bundle = platform_ca_bundle();
     let files = env_ca_paths(&UPSTREAM_CA_ENV_KEYS);
     let directories = env_ca_paths(&UPSTREAM_CA_DIR_ENV_KEYS);
@@ -218,10 +260,11 @@ pub(crate) fn validate_upstream_ca_config() -> io::Result<()> {
 }
 
 fn platform_ca_bundle() -> Vec<u8> {
-    platform_ca_bundle_from(
-        SYSTEM_CA_BUNDLES.iter().map(PathBuf::from),
-        env_ca_paths(&INHERITED_CA_ENV_KEYS),
-    )
+    #[cfg(unix)]
+    let system = SYSTEM_CA_BUNDLES.iter().map(PathBuf::from);
+    #[cfg(windows)]
+    let system = std::iter::empty();
+    platform_ca_bundle_from(system, env_ca_paths(&INHERITED_CA_ENV_KEYS))
 }
 
 fn platform_ca_bundle_from(
@@ -396,6 +439,7 @@ fn contains_certificate(bytes: &[u8]) -> bool {
             .any(|window| window == b"-----END CERTIFICATE-----")
 }
 
+#[cfg(unix)]
 fn write_public_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -481,6 +525,7 @@ mod tests {
         assert!(canonicalize_ca_pem(&pem).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn public_files_are_read_only_and_complete() {
         let root = crate::test_support::TempDir::new().unwrap();
@@ -495,6 +540,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn public_file_writer_rejects_non_certificate_input() {
         let root = crate::test_support::TempDir::new().unwrap();
@@ -504,6 +550,7 @@ mod tests {
         assert!(!root.path().join(PROXY_CA_BUNDLE_FILE).exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn public_ca_directory_is_removed_with_its_public_files() {
         let root = crate::test_support::TempDir::new().unwrap();
