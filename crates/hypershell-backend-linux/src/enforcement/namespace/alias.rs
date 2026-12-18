@@ -1,9 +1,11 @@
 //! Filesystem grant path resolution and explicit final-component aliases.
 
 use super::{
-    check_mount_kind, cstring, cvt, errno, filesystem_type, invalid, relative, set_attributes,
-    stat_fd, validate_path, Grant, OpenHow, AT_EMPTY_PATH, AT_RECURSIVE, MOUNT_ATTR_NODEV,
-    MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOVE_MOUNT_EMPTY, OPEN_TREE_CLONE,
+    check_mount_kind, cstring, cvt,
+    deny::{same_object, Mountpoint},
+    devices, filesystem_type, invalid, relative, set_attributes, stat_fd, validate_path, Grant,
+    OpenHow, AT_EMPTY_PATH, AT_RECURSIVE, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY,
+    MOVE_MOUNT_EMPTY,
 };
 use crate::enforcement::{internal_fd, landlock, LaunchError};
 use hypershell_core::policy::DirectoryDeny;
@@ -20,6 +22,7 @@ use std::{
 const NO_MAGICLINKS: u64 = 0x02;
 const NO_SYMLINKS: u64 = 0x04;
 const BENEATH: u64 = 0x08;
+const IN_ROOT: u64 = 0x10;
 const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
 
 #[derive(Debug)]
@@ -73,7 +76,7 @@ pub(super) fn open_grant(
             }
             let resolved = pinned_path(&source)?;
             let reopened = open_declared(&resolved)?;
-            require_same_object(source.as_raw_fd(), reopened.as_raw_fd())
+            same_object(source.as_raw_fd(), reopened.as_raw_fd())
                 .map_err(io::Error::from_raw_os_error)?;
             Ok((source, Some(resolved)))
         }
@@ -124,7 +127,7 @@ impl RequestedAlias {
             )));
         }
         let reopened = landlock::open_path(&target)?;
-        require_same_object(source.as_raw_fd(), reopened.as_raw_fd())
+        same_object(source.as_raw_fd(), reopened.as_raw_fd())
             .map_err(io::Error::from_raw_os_error)?;
         Ok(Self {
             path: path.to_owned(),
@@ -133,6 +136,32 @@ impl RequestedAlias {
             writable,
             directory,
         })
+    }
+
+    // The root clone already contains the link. Never create or replace a
+    // host entry, or silently treat a writable target as a read-only alias.
+    pub(super) fn inherited_anchor(
+        self,
+        link: OwnedFd,
+        grants: &[Grant],
+    ) -> Result<Option<Mountpoint>, LaunchError> {
+        let target = grants
+            .iter()
+            .rev()
+            .find(|g| self.target.starts_with(&g.path));
+        if super::reserved_tree(&self.target)
+            || !target.is_some_and(|g| g.writable == self.writable)
+        {
+            return Err(invalid(format!(
+                "grant the canonical target of {} explicitly: {}",
+                self.path.display(),
+                self.target.display()
+            )));
+        }
+        if self.writable {
+            return Ok(None);
+        }
+        Mountpoint::link(self.path, link, self.source).map(Some)
     }
 
     pub(super) fn compile(
@@ -247,15 +276,10 @@ impl Alias {
     pub(super) unsafe fn install(&self, root: RawFd) -> Result<(), i32> {
         unsafe {
             let source = open_in_root(root, &self.target_relative)?;
-            require_same_object(source, self.source.as_raw_fd())?;
+            same_object(source, self.source.as_raw_fd())?;
             if self.readonly_mount {
                 let extra_flags = if self.directory { AT_RECURSIVE } else { 0 };
-                let tree = cvt(libc::syscall(
-                    libc::SYS_open_tree,
-                    source,
-                    c"".as_ptr(),
-                    OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH | extra_flags,
-                ))? as RawFd;
+                let tree = devices::clone_mount(source, extra_flags)?;
                 // An internal symlink could resolve back through the writable
                 // spelling of this tree, so traversal in a readonly view stops
                 // at symlinks. The original mount retains its own attributes.
@@ -306,8 +330,7 @@ fn resolve_link(path: &Path, link: &OwnedFd) -> io::Result<OwnedFd> {
         libc::O_NOFOLLOW,
         NO_MAGICLINKS | NO_SYMLINKS,
     )?;
-    require_same_object(link.as_raw_fd(), reopened.as_raw_fd())
-        .map_err(io::Error::from_raw_os_error)?;
+    same_object(link.as_raw_fd(), reopened.as_raw_fd()).map_err(io::Error::from_raw_os_error)?;
     // The empty pathname reads the pinned symlink itself, including when the
     // directory entry is replaced concurrently.
     let mut raw = [0u8; libc::PATH_MAX as usize];
@@ -343,6 +366,34 @@ unsafe fn open_in_root(root: RawFd, path: &CStr) -> Result<RawFd, i32> {
     unsafe { open_path_at(root, path, 0, BENEATH | NO_MAGICLINKS | NO_SYMLINKS) }
 }
 
+pub(super) unsafe fn open_link(root: RawFd, path: &CStr) -> Result<RawFd, i32> {
+    unsafe {
+        open_path_at(
+            root,
+            path,
+            libc::O_NOFOLLOW,
+            BENEATH | NO_MAGICLINKS | NO_SYMLINKS,
+        )
+    }
+}
+
+// Resolve absolute and relative link targets in the installed task view.
+pub(super) unsafe fn verify_destination(
+    root: RawFd,
+    path: &CStr,
+    expected: RawFd,
+) -> Result<(), i32> {
+    let fd = unsafe { open_path_at(root, path, 0, IN_ROOT | NO_MAGICLINKS)? };
+    same_object(fd, expected)?;
+    let mount =
+        super::MountIdentity::read(fd).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+    unsafe { libc::close(fd) };
+    if mount.flags & libc::ST_RDONLY == 0 {
+        return Err(libc::ESTALE);
+    }
+    Ok(())
+}
+
 unsafe fn open_path_at(
     parent: RawFd,
     path: &CStr,
@@ -364,23 +415,6 @@ unsafe fn open_path_at(
         ))
         .map(|fd| fd as RawFd)
     }
-}
-
-fn require_same_object(left: RawFd, right: RawFd) -> Result<(), i32> {
-    let mut left_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let mut right_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    unsafe {
-        if libc::fstat(left, left_stat.as_mut_ptr()) < 0
-            || libc::fstat(right, right_stat.as_mut_ptr()) < 0
-        {
-            return Err(errno());
-        }
-        let (left, right) = (left_stat.assume_init(), right_stat.assume_init());
-        if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino) {
-            return Err(libc::ESTALE);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -441,6 +475,11 @@ mod tests {
         assert!(mismatch.to_string().contains("targets readonly grant"));
         let missing = prepare(false).compile(&[], &[]).unwrap_err();
         assert!(missing.to_string().contains("requires a direct grant"));
+
+        let mismatch = prepare(false)
+            .inherited_anchor(open_declared(&link).unwrap(), &[grant(root, true)])
+            .unwrap_err();
+        assert!(mismatch.to_string().contains("grant the canonical target"));
 
         let deny = DirectoryDeny {
             declared: link.join("private"),

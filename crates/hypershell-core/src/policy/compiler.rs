@@ -295,11 +295,19 @@ fn compile_filesystem(
     } else {
         (DevicesDefault::Deny, Vec::new())
     };
+    // Only an explicit Linux profile can opt in. Bindings and per-job
+    // additions must never turn a workspace into a root grant.
+    let root_access = backend == "linux.process" && fields.read_write.iter().any(|p| p == "/");
     let expand = |field: &str, values: &[String]| {
         values
             .iter()
             .map(|text| {
                 let path = bindings.path(text)?;
+                if path == Path::new("/") && field == "filesystem.read_write" && text != "/" {
+                    return Err(invalid(
+                        "filesystem.read_write cannot expand a variable to /",
+                    ));
+                }
                 check_regular_filesystem_path(field, &path, linux)?;
                 Ok(path)
             })
@@ -360,6 +368,9 @@ fn compile_filesystem(
                 backend,
             )?;
         }
+        let original_writes = (root_access
+            && (job.read_only.is_some() || job.read_write.is_some()))
+        .then(|| writable.clone());
         if let Some(paths) = &job.read_write {
             (writable, _) = narrow_grants(
                 "job.filesystem.read_write",
@@ -385,6 +396,21 @@ fn compile_filesystem(
             }
             // Keep the read-only carve-outs inside the selected writable trees.
             add_carveouts(&writable, &protected, &mut readonly, &optional)?;
+        }
+        if let Some(original_writes) = original_writes {
+            // Narrowing cannot silently promote a read-only child. Only an
+            // explicit add_read_write below can request that promotion.
+            for grant in &writable {
+                let target = physical_location(grant)?;
+                if deepest_cover(grant, &target, &profile_readonly)?
+                    > deepest_cover(grant, &target, &original_writes)?
+                {
+                    return Err(invalid(
+                        "job.filesystem.read_write would upgrade a read-only path",
+                    ));
+                }
+            }
+            add_carveouts(&writable, &profile_readonly, &mut readonly, &optional)?;
         }
         // Additions come after narrowing, so a narrowing list never has to
         // name them. The calling Agent approved them; only shape is checked.
@@ -492,7 +518,7 @@ fn compile_filesystem(
             v1::valid_backend_deny,
         )?);
     }
-    if writable.contains(Path::new("/")) {
+    if !root_access && writable.contains(Path::new("/")) {
         return Err(invalid(
             "filesystem.read_write must not grant the host root",
         ));
@@ -514,7 +540,9 @@ fn compile_filesystem(
                     if name.as_encoded_bytes().iter().any(|byte| matches!(byte, b'*' | b'?')))
             })
     });
-    let (deny, missing_denies) = resolve_directory_denies(deny, &bindings.scratch)?;
+    // Narrowing a job's writes must keep the profile's file denies and
+    // missing-target checks even when the job no longer mounts the root.
+    let (deny, missing_denies) = resolve_denies(deny, &bindings.scratch, root_access)?;
     let denied = |grant: &Path| {
         deny.iter()
             .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
@@ -566,6 +594,11 @@ fn compile_filesystem(
         .map(|path| physical_location(&path))
         .transpose()?;
     for grant in &writable {
+        // Only the literal Linux profile entry can grant the deployment root.
+        // Keep the normal scope check for aliases, home and all job additions.
+        if root_access && grant == Path::new("/") {
+            continue;
+        }
         let resolved = physical_location(grant)?;
         check_write_scope(&resolved, home.as_deref())?;
     }
@@ -608,7 +641,17 @@ fn narrow_grants(
             continue;
         }
         let source = physical_location(&path)?;
-        if covered_by(&path, &source, required)? || covered_by(&path, &source, writable)? {
+        // The real root never grants the host kernel or device trees.
+        let ordinary = |grant: &&PathBuf| {
+            !(backend == "linux.process"
+                && grant.as_path() == Path::new("/")
+                && ["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|p| path.starts_with(p) || source.starts_with(p)))
+        };
+        if covered_by(&path, &source, required.iter().filter(ordinary))?
+            || covered_by(&path, &source, writable.iter().filter(ordinary))?
+        {
             narrowed_required.insert(path);
         } else if covered_by(&path, &source, optional)? {
             narrowed_optional.insert(path);
@@ -706,14 +749,18 @@ fn optional_grant_exists(path: &Path) -> Result<bool, PolicyError> {
     Ok(false)
 }
 
-fn resolve_directory_denies(
+fn resolve_denies(
     paths: BTreeSet<PathBuf>,
     scratch: &Path,
+    root_access: bool,
 ) -> Result<(Vec<DirectoryDeny>, Vec<PathBuf>), PolicyError> {
     let mut deny = Vec::new();
     let mut missing = Vec::new();
     for declared in paths {
-        let resolved = if declared == scratch {
+        if root_access && declared == Path::new("/") {
+            return Err(invalid("filesystem.deny conflicts with writable root"));
+        }
+        let resolved = if !root_access && declared == scratch {
             // The trusted backend creates this exact managed directory before
             // installing the task's filesystem view.
             declared.clone()
@@ -721,7 +768,19 @@ fn resolve_directory_denies(
             let lookup = fs::canonicalize(&declared)
                 .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
             match lookup {
-                Ok((path, metadata)) if metadata.is_dir() => path,
+                Ok((path, metadata))
+                    if metadata.is_dir() || (root_access && metadata.is_file()) =>
+                {
+                    if root_access && path == Path::new("/") {
+                        return Err(invalid("filesystem.deny resolves to writable root"));
+                    }
+                    path
+                }
+                Ok(_) if root_access => {
+                    return Err(unsupported(format!(
+                        "filesystem.deny expects a regular file or directory: {declared:?}"
+                    )))
+                }
                 Ok(_) => {
                     return Err(unsupported(format!(
                         "filesystem.deny supports directory targets only: {:?}",
@@ -734,6 +793,11 @@ fn resolve_directory_denies(
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                     ) =>
                 {
+                    if root_access {
+                        return Err(invalid(format!(
+                            "filesystem.deny target missing under writable root: {declared:?}"
+                        )));
+                    }
                     missing.push(declared);
                     continue;
                 }

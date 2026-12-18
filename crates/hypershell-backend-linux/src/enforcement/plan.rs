@@ -885,10 +885,11 @@ fn validate_cgroup_grants(writable: &[PathBuf]) -> Result<(), LaunchError> {
             }
         }
         let mount = PathBuf::from(OsString::from_vec(decoded));
-        if writable
-            .iter()
-            .any(|root| root.starts_with(&mount) || mount.starts_with(root))
-        {
+        if writable.iter().any(|root| {
+            // A root grant gets a separate, filtered sysfs view.
+            !(root == Path::new("/") && mount.starts_with("/sys"))
+                && (root.starts_with(&mount) || mount.starts_with(root))
+        }) {
             return Err(invalid(
                 "writable grant overlaps cgroup2 controls and could escape resource limits",
             ));

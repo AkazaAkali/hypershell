@@ -1375,7 +1375,16 @@ fn read_filesystem(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Filesy
         } else {
             Vec::new()
         },
-        read_write: sorted_strings(t.strings(v, "read_write", |value| value != "/" && normal_path(value), if linux { "expected a normalized absolute path or approved path variable outside /dev, other than the filesystem root" } else { "expected a normalized absolute path or approved path variable other than the filesystem root" })),
+        read_write: sorted_strings(t.strings(
+            v,
+            "read_write",
+            |value| (linux || value != "/") && normal_path(value),
+            if linux {
+                "expected a normalized absolute path or approved path variable outside /dev. Root access requires a literal /"
+            } else {
+                "expected a normalized absolute path or approved path variable other than the filesystem root"
+            },
+        )),
         read_write_files_if_exists,
         deny: sorted_strings(t.strings(
             v,
