@@ -1,3 +1,15 @@
+# Prefer dependency releases compatible with the workspace MSRV when
+# regenerating Cargo.lock (Rust 1.85).
+[resolver]
+incompatible-rust-versions = "fallback"
+
+# ring compiles a small C/assembly core. Select an architecture-compatible C
+# compiler for musl builds; final linking still uses the bundled toolchain's
+# rust-lld as configured below. Callers may override these variables.
+[env]
+CC_x86_64_unknown_linux_musl = "musl-gcc"
+CC_aarch64_unknown_linux_musl = "musl-gcc"
+
 # Use the toolchain's bundled musl via rust-lld (static-pie, no PT_INTERP).
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"

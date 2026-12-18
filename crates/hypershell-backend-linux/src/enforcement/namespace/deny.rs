@@ -122,7 +122,7 @@ impl DenyMounts {
 /// No other paths that happen to expose the same source are considered.
 fn visible_source<'a>(path: &Path, grants: &'a [Grant]) -> Option<(&'a Grant, PathBuf)> {
     grants.iter().rev().find_map(|grant| {
-        if !grant.directory {
+        if grant.runtime || !grant.directory {
             return None;
         }
         let suffix = path.strip_prefix(&grant.path).ok()?;

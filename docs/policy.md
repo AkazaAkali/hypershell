@@ -10,7 +10,7 @@
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
 | `filesystem` | 默认拒绝访问未被授权覆盖的宿主路径。通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径。设备通过独立的设备视图授权 |
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
-| `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。显式离线策略通过私有 network namespace 和 seccomp 执行。受控 DNS、出站白名单或 TLS/HTTP 检查在准备阶段拒绝 |
+| `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。macOS 公共出站白名单仍未实现 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |

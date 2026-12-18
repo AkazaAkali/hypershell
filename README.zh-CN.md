@@ -87,7 +87,7 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 ### 沙箱保证的边界
 
-沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内，网络出站暂未收口。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[策略](docs/policy.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
+沙箱内 agent 服务树与任务 workspace 是仅有的可写区域：其余文件系统只读或不可见、进程为私有视图、资源限额生效。捕获输出的 CLI 适用于非交互场景（`--version`、`serve`）；交互式 TUI 不在范围内。内置 Hermes 模板仍继承宿主网络；需要域名/CIDR/端口/HTTP 白名单时可改选 Linux 受管代理策略。若沙箱内 agent CLI 与其 gateway/worker 使用本地 Unix socket 通信，可设置 `network.unix_socket_clients = "allow"`，默认仍为 `deny`；IPC 两端必须位于同一 sandbox netns。模板启用的能力与验证边界见 `profiles/hermes.toml` 头部配方与[网络策略](docs/network.md)。其他 agent 可从 `profile init NAME --from hermes --agent-root /path/to/agent` 起步再调整授权。
 
 ## 平台执行细节
 
@@ -152,7 +152,7 @@ PY
 
 ## 从源码构建
 
-前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、Git，以及用于 SDK 的 Python 3.11+。
+前置条件：稳定版 Rust（>= 1.85）、原生 C 工具链、`musl-tools`（在 x86_64 上交叉构建 aarch64 时还需 `gcc-aarch64-linux-gnu` 并设置 `CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc`）、Git，以及用于 SDK 的 Python 3.11+。
 
 构建并运行 CLI（以 ARM64 Linux 为例）：
 

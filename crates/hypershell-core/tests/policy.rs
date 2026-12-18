@@ -577,6 +577,63 @@ allowlist = [["echo", "*"]]
 }
 
 #[test]
+fn policy_hash_includes_managed_network_rules() {
+    let fixture = Fixture::new();
+    let network = |host: &str| {
+        format!(
+            r#"
+[network]
+ingress_default = "deny"
+dns = "deny"
+allow_private_destinations = false
+block_cloud_metadata = true
+[network.egress]
+default = "allowlist"
+[[network.egress.allow]]
+id = "api"
+hosts = ["{host}"]
+cidrs = []
+ports = [443]
+protocols = ["tcp"]
+inspection = "l7"
+enforcement = "host"
+[network.tls]
+mode = "authorized_termination"
+[network.http]
+rules = []
+"#
+        )
+    };
+    let snapshot = |host: &str| {
+        let declaration =
+            PolicyDeclaration::parse(&format!("{}\n{}", Fixture::source(), network(host))).unwrap();
+        Arc::new(
+            PolicyCompiler::new(None)
+                .prepare(
+                    "network-hash",
+                    &declaration,
+                    &fixture.context(),
+                    1,
+                    &JobRestrictions::default(),
+                )
+                .unwrap(),
+        )
+    };
+    let registry = BackendRegistry::new(vec![Arc::new(MockBackend::default())]).unwrap();
+    let runtime = Runtime::new(registry).unwrap();
+    let first = runtime
+        .prepare(&JobSpec::new(snapshot("a.example.com"), ["one"]))
+        .unwrap();
+    let second = runtime
+        .prepare(&JobSpec::new(snapshot("b.example.com"), ["one"]))
+        .unwrap();
+    assert_ne!(first.policy_hash(), second.policy_hash());
+    first.discard().unwrap();
+    second.discard().unwrap();
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
     let fixture = Fixture::new();
     let compiler = PolicyCompiler::new(None);

@@ -44,6 +44,10 @@ def stage(root: Path, output: Path | None = None) -> None:
             supplemental = root / "licenses" / "windows" / f"{package['name']}-{package['version']}.txt"
             if supplemental.is_file():
                 files = [supplemental]
+        if not files:
+            supplemental = root / "licenses" / "crates" / f"{package['name']}-{package['version']}.txt"
+            if supplemental.is_file():
+                files = [supplemental]
         if not package["license"] or not files:
             raise RuntimeError(f"missing dependency license/notice: {package['name']}")
         sections.append(f"\n{'=' * 72}\n{package['name']} {package['version']}\n"

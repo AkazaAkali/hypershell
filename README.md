@@ -86,7 +86,7 @@ The personalized copy shadows the bundled template under its own name; `profile 
 
 ### What the sandbox guarantees
 
-Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope, and network egress is not yet confined. See the recipe header in `profiles/hermes.toml` and [policy](docs/policy.md) for what a profile declares. For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
+Inside the sandbox the agent's service tree and the task workspace are the only writable areas: everything outside is read-only or invisible, the agent gets a private process view, and resource limits apply. The captured-output CLI suits non-interactive use (`--version`, `serve`); interactive TUI sessions are out of scope. The built-in Hermes template still inherits host networking; use a Linux managed-proxy policy when domain, CIDR, port, or HTTP rules are required. When the sandboxed agent CLI and its gateway/worker communicate over a local Unix socket, set `network.unix_socket_clients = "allow"`; the default remains `deny`. Both IPC peers must run inside the same sandbox netns. See the recipe header in `profiles/hermes.toml` and [network policy](docs/network.md). For other agents, start from `profile init NAME --from hermes --agent-root /path/to/agent` and adjust the grants.
 
 ## Platform enforcement
 
@@ -152,7 +152,7 @@ See [Python SDK](docs/python-sdk.md) for the API and phase support.
 
 ## Build from source
 
-Prerequisites: stable Rust (>= 1.85), a native C toolchain, Git, and Python 3.11+ for the SDK.
+Prerequisites: stable Rust (>= 1.85), a native C toolchain, `musl-tools` (cross-building aarch64 from x86_64 additionally needs `gcc-aarch64-linux-gnu` and `CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc`), Git, and Python 3.11+ for the SDK.
 
 Build and run the CLI (ARM64 Linux example):
 

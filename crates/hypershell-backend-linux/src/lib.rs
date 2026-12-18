@@ -5,6 +5,7 @@ pub mod capabilities;
 pub mod enforcement;
 pub mod filesystem;
 mod identity;
+pub(crate) mod network_bridge;
 mod syscalls;
 mod worker;
 

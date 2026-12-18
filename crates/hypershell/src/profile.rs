@@ -26,6 +26,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("hermes", include_str!("../../../profiles/hermes.toml")),
     ("openclaw", include_str!("../../../profiles/openclaw.toml")),
     (
+        "linux-network-proxy",
+        include_str!("../../../profiles/linux-network-proxy.toml"),
+    ),
+    (
         "jiuwenswarm",
         include_str!("../../../profiles/jiuwenswarm.toml"),
     ),

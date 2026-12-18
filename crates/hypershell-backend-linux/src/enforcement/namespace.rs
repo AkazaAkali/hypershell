@@ -38,6 +38,15 @@ const MOUNT_ATTR_NOSUID: u64 = 2;
 const MOUNT_ATTR_NODEV: u64 = 4;
 const MAX_MOUNTS: usize = 245;
 
+/// A trusted runtime root projected read-only into the task's mount view.
+///
+/// The host and sandbox path are identical. The path is not part of the user
+/// policy and is appended after user filesystem policy compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeReadOnlyRoot {
+    pub path: PathBuf,
+}
+
 #[derive(Debug)]
 struct Grant {
     path: PathBuf,
@@ -50,6 +59,7 @@ struct Grant {
     writable: bool,
     directory: bool,
     device: bool,
+    runtime: bool,
     identity: MountIdentity,
     nested_mounts: Vec<(CString, MountIdentity)>,
 }
@@ -139,7 +149,7 @@ impl NamespacePlan {
 
     #[cfg(test)]
     pub(crate) fn prepare(filesystem: &PreparedFilesystem) -> Result<Self, LaunchError> {
-        Self::prepare_with_isolation(filesystem, 0, None, false)
+        Self::prepare_with_isolation(filesystem, 0, None, false, &[])
     }
 
     pub(crate) fn prepare_task(
@@ -147,6 +157,7 @@ impl NamespacePlan {
         isolation: libc::c_int,
         hostname: Option<String>,
         inherited_procfs: bool,
+        runtime_read_only: &[RuntimeReadOnlyRoot],
     ) -> Result<Self, LaunchError> {
         if hostname.is_some() && isolation & libc::CLONE_NEWUTS == 0 {
             return Err(invalid(
@@ -156,7 +167,13 @@ impl NamespacePlan {
         if inherited_procfs && isolation & libc::CLONE_NEWPID != 0 {
             return Err(invalid("inherited procfs requires inherited PID namespace"));
         }
-        Self::prepare_with_isolation(filesystem, isolation, hostname, inherited_procfs)
+        Self::prepare_with_isolation(
+            filesystem,
+            isolation,
+            hostname,
+            inherited_procfs,
+            runtime_read_only,
+        )
     }
 
     fn prepare_with_isolation(
@@ -164,6 +181,7 @@ impl NamespacePlan {
         isolation: libc::c_int,
         hostname: Option<String>,
         inherited_procfs: bool,
+        runtime_read_only: &[RuntimeReadOnlyRoot],
     ) -> Result<Self, LaunchError> {
         crate::kernel_compat::initialize();
         let mountpoints = mountpoints()?;
@@ -273,11 +291,19 @@ impl NamespacePlan {
                     writable,
                     directory,
                     device: false,
+                    runtime: false,
                     identity,
                     nested_mounts,
                 });
             }
         }
+        append_runtime_read_only_grants(
+            &mut grants,
+            filesystem,
+            &mountpoints,
+            runtime_read_only,
+            private_pid,
+        )?;
         // Parent mounts first. Opening a later nested target uses NO_SYMLINKS
         // beneath the already mounted parent; missing targets fail closed.
         grants.sort_by(|left, right| {
@@ -456,7 +482,7 @@ impl NamespacePlan {
     pub(crate) fn directory_grant_counts(&self) -> Vec<(String, usize)> {
         self.grants
             .iter()
-            .filter(|grant| grant.directory)
+            .filter(|grant| grant.directory && !grant.runtime)
             .map(|grant| {
                 (
                     grant
@@ -1133,6 +1159,98 @@ unsafe fn write_map_at(directory: RawFd, path: &CStr, data: &[u8]) -> Result<(),
     }
 }
 
+fn append_runtime_read_only_grants(
+    grants: &mut Vec<Grant>,
+    filesystem: &PreparedFilesystem,
+    mountpoints: &[MountPoint],
+    runtime_read_only: &[RuntimeReadOnlyRoot],
+    private_pid: bool,
+) -> Result<(), LaunchError> {
+    for root in runtime_read_only {
+        let path = &root.path;
+        validate_path(path, false, private_pid)?;
+        if ["/dev", "/proc"]
+            .iter()
+            .any(|reserved| path.starts_with(reserved))
+        {
+            return Err(invalid(format!(
+                "runtime read-only root {} conflicts with a reserved view",
+                path.display()
+            )));
+        }
+        if let Some(grant) = grants.iter().find(|grant| {
+            grant.path == *path
+                || (path.starts_with(&grant.path) && !grant.directory)
+                || grant.path.starts_with(path)
+        }) {
+            return Err(invalid(format!(
+                "runtime read-only root {} conflicts with filesystem policy path {}",
+                path.display(),
+                grant.path.display()
+            )));
+        }
+        for deny in filesystem.denied() {
+            for deny_path in [&deny.declared, &deny.resolved] {
+                if path.starts_with(deny_path) {
+                    let masks_runtime = grants
+                        .iter()
+                        .any(|grant| grant.directory && deny_path.starts_with(&grant.path));
+                    if masks_runtime {
+                        return Err(invalid(format!(
+                            "runtime read-only root {} is hidden by filesystem deny {}",
+                            path.display(),
+                            deny_path.display()
+                        )));
+                    }
+                } else if deny_path.starts_with(path) {
+                    return Err(invalid(format!(
+                        "filesystem deny {} targets runtime read-only root {}",
+                        deny_path.display(),
+                        path.display()
+                    )));
+                }
+            }
+        }
+
+        let source = super::landlock::open_path(path)?;
+        let stat = stat_fd(source.as_raw_fd())?;
+        let kind = stat.st_mode & libc::S_IFMT;
+        let directory = kind == libc::S_IFDIR;
+        if !directory && kind != libc::S_IFREG {
+            return Err(invalid(format!(
+                "runtime read-only source {} is not a file or directory",
+                path.display()
+            )));
+        }
+        let identity = MountIdentity::read(source.as_raw_fd())?;
+        check_mount_kind(path, identity.kind, false, private_pid)?;
+        let nested_mounts = if directory {
+            prepare_nested_mounts(path, mountpoints, |nested, _| {
+                Err(invalid(format!(
+                    "runtime read-only root {} contains an unexpected nested mount {}",
+                    path.display(),
+                    nested.display()
+                )))
+            })?
+        } else {
+            Vec::new()
+        };
+        grants.push(Grant {
+            path: path.clone(),
+            host_path: cstring(path.as_os_str().as_bytes())?,
+            relative: relative(path)?,
+            source,
+            writable: false,
+            directory,
+            device: false,
+            runtime: true,
+            identity,
+            nested_mounts,
+        });
+    }
+    Ok(())
+}
+
 fn validate_path(path: &Path, writable: bool, private_pid: bool) -> Result<(), LaunchError> {
     if !path.is_absolute()
         || path == Path::new("/")
@@ -1492,6 +1610,7 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
             writable: false,
             directory: false,
             device: true,
+            runtime: false,
             nested_mounts: Vec::new(),
         }],
         Vec::new(),
@@ -1839,10 +1958,11 @@ mod tests {
         let filesystem = filesystem::prepare(&snapshot).unwrap();
         let task = snapshot.task_policy().unwrap();
         let flags = NamespacePlan::task_flags(task, true);
-        let plan = NamespacePlan::prepare_task(&filesystem, flags, task.hostname.clone(), false)
-            .unwrap_or_else(|error| {
-                panic!("shipped python-code must prepare despite /usr submounts: {error}");
-            });
+        let plan =
+            NamespacePlan::prepare_task(&filesystem, flags, task.hostname.clone(), false, &[])
+                .unwrap_or_else(|error| {
+                    panic!("shipped python-code must prepare despite /usr submounts: {error}");
+                });
         let counts = plan.directory_grant_counts();
         let (_, count) = counts
             .iter()

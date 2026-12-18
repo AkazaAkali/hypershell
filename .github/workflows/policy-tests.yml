@@ -18,3 +18,27 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p hypershell-exec-rules -p hypershell-policy --lib
+
+  workspace:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  mitmdump:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned mitmproxy
+        run: python -m pip install "mitmproxy==12.3.1"
+      - name: Run shared mitmdump backend tests
+        run: |
+          export HYPERSHELL_MITMDPUMP_BIN="$(command -v mitmdump)"
+          cargo test --locked -p hypershell-gateway --test mitmdump_shared -- --ignored --nocapture

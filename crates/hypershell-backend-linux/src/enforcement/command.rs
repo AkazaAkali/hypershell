@@ -1,6 +1,7 @@
 //! Common launch request, environment construction and executable selection.
 use super::CgroupTarget;
 use super::{LaunchError, TerminalIo};
+use hypershell_gateway::managed_proxy::ManagedProxyJob;
 use std::os::fd::OwnedFd;
 use std::{
     collections::BTreeMap,
@@ -24,6 +25,7 @@ pub struct LaunchSpec {
     pub cgroup: Option<CgroupTarget>,
     pub terminal: Option<TerminalIo>,
     pub stdin: Option<Vec<u8>>,
+    pub managed_network: Option<ManagedProxyJob>,
 }
 
 impl LaunchSpec {
@@ -151,6 +153,7 @@ impl LaunchSpec {
             cgroup: None,
             terminal: None,
             stdin: None,
+            managed_network: None,
         }
     }
 }
