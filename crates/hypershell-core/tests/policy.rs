@@ -724,3 +724,104 @@ fn writable_grants_cannot_resolve_to_the_host_root_through_a_symlink() {
     let result = compiler.prepare("test", &Fixture::declaration(), &fixture.context(), 0, &job);
     assert!(matches!(result, Err(PolicyError::Invalid(message)) if message.contains("host root")));
 }
+
+#[cfg(unix)]
+#[test]
+fn linux_root_grant_is_explicit_and_requires_existing_denies() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    let compiler = PolicyCompiler::new(None);
+    let prepare = |source: &str, context: &CompileContext| {
+        let declaration = PolicyDeclaration::parse(source).unwrap();
+        compiler.prepare(
+            "test",
+            &declaration,
+            context,
+            0,
+            &JobRestrictions::default(),
+        )
+    };
+    let regular = Fixture::source().replacen("deny = []", r#"deny = ["${WORKSPACE}/secret"]"#, 1);
+    let root = regular.replace(
+        r#"read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]"#,
+        r#"read_write = ["/"]"#,
+    );
+    assert_eq!(
+        prepare(&regular, &context)
+            .unwrap()
+            .fs()
+            .missing_denies()
+            .len(),
+        1
+    );
+    assert!(prepare(&root, &context)
+        .unwrap_err()
+        .to_string()
+        .contains("secret"));
+    fs::write(context.workspace.join("secret"), b"fixture").unwrap();
+    assert!(prepare(&regular, &context).is_err());
+    assert_eq!(prepare(&root, &context).unwrap().fs().deny().len(), 1);
+    context.workspace = PathBuf::from("/");
+    assert!(prepare(&Fixture::source(), &context).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn root_narrowing_keeps_readonly_and_explicit_additions_respect_deny() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let path = context.workspace.join("limited");
+    let secret = path.join("secret");
+    fs::write(&secret, b"fixture").unwrap();
+    let source = Fixture::source()
+        .replace(
+            r#"read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]"#,
+            r#"read_write = ["/"]"#,
+        )
+        .replace("read_only = []", r#"read_only = ["${WORKSPACE}/limited"]"#)
+        .replacen("deny = []", r#"deny = ["${WORKSPACE}/limited/secret"]"#, 1);
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let prepare = |fs| {
+        PolicyCompiler::new(None).prepare(
+            "test",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(fs),
+                ..Default::default()
+            },
+        )
+    };
+    let mut job = JobFilesystemRestrictions {
+        read_only: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(prepare(job.clone())
+        .unwrap()
+        .fs()
+        .readonly()
+        .contains(&path));
+    job.read_write = Some(vec![path.display().to_string()]);
+    assert!(prepare(job.clone()).is_err());
+    job.read_write = None;
+    job.add_read_write = vec![path.display().to_string(), secret.display().to_string()];
+    let policy = prepare(job.clone()).unwrap();
+    assert!(policy.fs().writable().contains(&path));
+    assert!(!policy.fs().writable().contains(&secret));
+    assert_eq!(policy.fs().deny().len(), 1);
+    job.add_read_write = vec!["/".into()];
+    assert!(prepare(job).is_err());
+
+    let narrowed = JobFilesystemRestrictions {
+        read_write: Some(vec![context.workspace.display().to_string()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        prepare(narrowed.clone()).unwrap().fs().deny()[0].resolved,
+        secret
+    );
+    fs::remove_file(&secret).unwrap();
+    let error = prepare(narrowed).unwrap_err();
+    assert!(error.to_string().contains("target missing"), "{error}");
+}

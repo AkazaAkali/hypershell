@@ -92,7 +92,6 @@ impl From<Error> for io::Error {
     }
 }
 
-
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -341,9 +340,7 @@ pub fn init(
             OsStr::new(DEFAULT_PROFILE).to_owned()
         }
     };
-    let selector = from
-        .map(OsString::from)
-        .unwrap_or_else(default_selector);
+    let selector = from.map(OsString::from).unwrap_or_else(default_selector);
     if is_builtin(&name) && selector.as_os_str() != OsStr::new(&name) {
         return Err(Error::Rejected(format!(
             "profile {name:?} is a built-in name; copy it from itself to shadow it \
@@ -471,6 +468,19 @@ fn bind_template(
     template: &toml_edit::ImDocument<&str>,
     bindings: &[(&str, &str)],
 ) -> Result<String, Error> {
+    if let Some(writes) = template
+        .get("filesystem")
+        .and_then(|fs| fs.get("read_write"))
+        .and_then(|list| list.as_array())
+    {
+        if bindings.iter().any(|(key, value)| {
+            *value == "/" && writes.iter().any(|path| path.as_str() == Some(*key))
+        }) {
+            return Err(Error::Rejected(
+                "profile init cannot bind a writable placeholder to /".into(),
+            ));
+        }
+    }
     let source = template.raw();
     let Some(env) = template
         .get("identity")
@@ -660,6 +670,12 @@ fn render_named_template(source: &str, name: &str) -> Result<(String, bool), Err
 #[cfg(test)]
 mod tests {
     use super::{bind_placeholders, bind_template, parse_template};
+
+    #[test]
+    fn init_cannot_turn_workspace_into_root_access() {
+        let template = parse_template(r#"filesystem.read_write = ["${WORKSPACE}"]"#).unwrap();
+        assert!(bind_template(&template, &[("${WORKSPACE}", "/")]).is_err());
+    }
 
     #[test]
     fn environment_binding_preserves_escapes_and_deferred_variables() {

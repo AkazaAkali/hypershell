@@ -144,7 +144,7 @@ impl Source {
     unsafe fn install(&self, root: RawFd) -> Result<(), i32> {
         unsafe {
             let opened = self.reopen()?;
-            let tree = clone_mount(opened, self.recursive)?;
+            let tree = clone_mount(opened, if self.recursive { AT_RECURSIVE } else { 0 })?;
             libc::close(opened);
             if crate::kernel_compat::legacy_mounts() {
                 let installed = attach(root, &self.target, tree)?;
@@ -453,7 +453,7 @@ impl DevicePlan {
                         tmpfs(c"0000", None)?
                     } else {
                         let empty = open(root, mask_source)?;
-                        let tree = clone_mount(empty, false)?;
+                        let tree = clone_mount(empty, 0)?;
                         libc::close(empty);
                         tree
                     };
@@ -502,7 +502,7 @@ impl DevicePlan {
                 libc::close(attach(root, c"dev/pts", pts)?);
                 if self.host.as_ref().is_some_and(|plan| plan.bind_ptmx) {
                     let ptmx = open(root, c"dev/pts/ptmx")?;
-                    let tree = clone_mount(ptmx, false)?;
+                    let tree = clone_mount(ptmx, 0)?;
                     libc::close(ptmx);
                     libc::close(attach(root, c"dev/ptmx", tree)?);
                     add_rule(root, c"dev/ptmx", landlock, abi, DeviceAccess::Device)?;
@@ -650,7 +650,7 @@ unsafe fn same_object(first: RawFd, second: RawFd) -> Result<(), i32> {
     }
 }
 
-unsafe fn open(parent: RawFd, path: &CStr) -> Result<RawFd, i32> {
+pub(super) unsafe fn open(parent: RawFd, path: &CStr) -> Result<RawFd, i32> {
     let resolve = if path.to_bytes().starts_with(b"/") {
         0x06
     } else {
@@ -677,23 +677,19 @@ unsafe fn open_flags(parent: RawFd, path: &CStr, resolve: u64) -> Result<RawFd, 
     }
 }
 
-unsafe fn clone_mount(source: RawFd, recursive: bool) -> Result<RawFd, i32> {
+pub(super) unsafe fn clone_mount(source: RawFd, flags: u32) -> Result<RawFd, i32> {
     unsafe {
-        let flags = OPEN_TREE_CLONE
-            | libc::O_CLOEXEC as u32
-            | AT_EMPTY_PATH
-            | if recursive { AT_RECURSIVE } else { 0 };
         cvt(libc::syscall(
             libc::SYS_open_tree,
             source,
             c"".as_ptr(),
-            flags,
+            OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH | flags,
         ))
         .map(|fd| fd as RawFd)
     }
 }
 
-unsafe fn attach(root: RawFd, path: &CStr, mount: RawFd) -> Result<RawFd, i32> {
+pub(super) unsafe fn attach(root: RawFd, path: &CStr, mount: RawFd) -> Result<RawFd, i32> {
     unsafe {
         let target = open(root, path)?;
         cvt(libc::syscall(
@@ -723,7 +719,7 @@ unsafe fn tmpfs(mode: &CStr, limit: Option<&CStr>) -> Result<RawFd, i32> {
     }
 }
 
-unsafe fn fs_mount(
+pub(super) unsafe fn fs_mount(
     filesystem: &CStr,
     options: &[(&CStr, Option<&CStr>)],
     attributes: u64,
@@ -823,7 +819,8 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let mut plan = namespace::NamespacePlan::from_grants(Vec::new(), Vec::new()).unwrap();
+            let mut plan =
+                namespace::NamespacePlan::from_grants(Vec::new(), Vec::new(), false).unwrap();
             plan.devices =
                 DevicePlan::prepare(mode, &explicit_paths, false, false, None, None).unwrap();
             plan.configure_landlock(abi);
@@ -892,7 +889,8 @@ mod tests {
             .ok()
             .map(|metadata| metadata.dev());
         let unknown_mount_present = Path::new("/dev/vendor-cache/shared-object").exists();
-        let mut plan = namespace::NamespacePlan::from_grants(Vec::new(), Vec::new()).unwrap();
+        let mut plan =
+            namespace::NamespacePlan::from_grants(Vec::new(), Vec::new(), false).unwrap();
         plan.isolation = libc::CLONE_NEWIPC;
         plan.devices = DevicePlan::prepare(
             DevicesDefault::All,
@@ -1028,7 +1026,8 @@ exec "$2" --exact enforcement::namespace::devices::tests::all_private_ipc_instal
             .claim()
             .unwrap();
         let slave = terminal.slave.as_ref().unwrap().as_raw_fd();
-        let mut plan = namespace::NamespacePlan::from_grants(Vec::new(), Vec::new()).unwrap();
+        let mut plan =
+            namespace::NamespacePlan::from_grants(Vec::new(), Vec::new(), false).unwrap();
         plan.devices =
             DevicePlan::prepare(DevicesDefault::Allow, &[], false, false, Some(slave), None)
                 .unwrap();

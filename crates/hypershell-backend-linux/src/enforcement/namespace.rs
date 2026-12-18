@@ -10,7 +10,7 @@ use super::LaunchError;
 use crate::filesystem::PreparedFilesystem;
 use hypershell_policy::v1::DevicesDefault;
 use std::{
-    ffi::{CStr, CString, OsString},
+    ffi::{CStr, CString, OsStr, OsString},
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -201,12 +201,24 @@ impl NamespacePlan {
         };
         let mut grants = Vec::new();
         let mut requested_aliases = Vec::new();
+        let root_access = filesystem
+            .writable()
+            .iter()
+            .any(|path| path == Path::new("/"));
+        if root_access && !runtime_read_only.is_empty() {
+            return Err(invalid(
+                "writable root conflicts with private runtime mounts",
+            ));
+        }
         for (paths, writable) in [
             (filesystem.readonly(), false),
             (filesystem.writable(), true),
         ] {
             for path in paths {
-                validate_path(path, writable, private_pid)?;
+                let root = writable && path == Path::new("/");
+                if !root {
+                    validate_path(path, writable, private_pid)?;
+                }
                 if path.starts_with("/dev") && (has_device_view || path == Path::new("/dev/null")) {
                     return Err(invalid(format!(
                         "filesystem grant {} conflicts with the device view",
@@ -237,19 +249,18 @@ impl NamespacePlan {
                     if proc_root {
                         return Err(invalid("/proc must be the caller's procfs"));
                     }
-                    requested_aliases.push(RequestedAlias::resolve(
-                        path,
-                        &source,
-                        writable,
-                        private_pid,
-                    )?);
+                    let alias = RequestedAlias::resolve(path, &source, writable, private_pid)?;
+                    let inherited = root_access && !reserved_tree(path);
+                    requested_aliases.push((alias, inherited.then_some(source)));
                     continue;
                 }
-                if host_shm.as_ref().is_some_and(|shm| {
-                    [path, host_path]
-                        .iter()
-                        .any(|candidate| shm.starts_with(candidate) || candidate.starts_with(shm))
-                }) {
+                if !root
+                    && host_shm.as_ref().is_some_and(|shm| {
+                        [path, host_path].iter().any(|candidate| {
+                            shm.starts_with(candidate) || candidate.starts_with(shm)
+                        })
+                    })
+                {
                     return Err(invalid(format!(
                         "private IPC cannot expose host shared memory through {}",
                         path.display()
@@ -286,7 +297,11 @@ impl NamespacePlan {
                 grants.push(Grant {
                     path: path.to_path_buf(),
                     host_path: cstring(host_path.as_os_str().as_bytes())?,
-                    relative: relative(path)?,
+                    relative: if root {
+                        c"view".into()
+                    } else {
+                        relative(path)?
+                    },
                     source,
                     writable,
                     directory,
@@ -335,7 +350,14 @@ impl NamespacePlan {
             return Err(invalid("namespace grant count exceeds transport limit"));
         }
         let mut aliases: Vec<Alias> = Vec::new();
-        for requested in requested_aliases {
+        let mut readonly_links = Vec::new();
+        for (requested, link) in requested_aliases {
+            if let Some(link) = link {
+                if let Some(anchor) = requested.inherited_anchor(link, &grants)? {
+                    readonly_links.push(anchor);
+                }
+                continue;
+            }
             if aliases.iter().any(|alias| {
                 requested.path.starts_with(&alias.path) || alias.path.starts_with(&requested.path)
             }) {
@@ -346,8 +368,9 @@ impl NamespacePlan {
             }
             aliases.push(requested.compile(&grants, filesystem.denied())?);
         }
-        let deny_mounts = DenyMounts::prepare(filesystem.denied(), &grants)?;
-        let mut plan = Self::from_grants(grants, aliases)?;
+        let deny_mounts =
+            DenyMounts::prepare(filesystem.denied(), &grants, root_access, readonly_links)?;
+        let mut plan = Self::from_grants(grants, aliases, root_access)?;
         plan.deny_mounts = deny_mounts;
         plan.isolation = isolation;
         plan.hostname = hostname;
@@ -368,7 +391,11 @@ impl NamespacePlan {
         Ok(plan)
     }
 
-    fn from_grants(grants: Vec<Grant>, aliases: Vec<Alias>) -> Result<Self, LaunchError> {
+    fn from_grants(
+        grants: Vec<Grant>,
+        aliases: Vec<Alias>,
+        root_access: bool,
+    ) -> Result<Self, LaunchError> {
         crate::kernel_compat::initialize();
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
@@ -378,6 +405,9 @@ impl NamespacePlan {
             ));
         }
         let mut scaffold = std::collections::BTreeMap::<PathBuf, bool>::new();
+        if root_access {
+            scaffold.insert(PathBuf::from("/view"), true);
+        }
         let scaffold_paths = grants
             .iter()
             .map(|grant| (&grant.path, Some(grant.directory)))
@@ -387,6 +417,9 @@ impl NamespacePlan {
                     .map(|alias| (&alias.path, alias.readonly_mount.then_some(alias.directory))),
             );
         for (path, directory) in scaffold_paths {
+            if root_access && !reserved_tree(path) {
+                continue;
+            }
             let mut path = path.clone();
             if let Some(directory) = directory {
                 scaffold.insert(path.clone(), directory);
@@ -715,10 +748,14 @@ impl NamespacePlan {
                 for (index, grant) in self.grants.iter().enumerate() {
                     let base = grant.host_path.to_bytes();
                     let nested = grant.directory
-                        && path_bytes
-                            .strip_prefix(base)
-                            .is_some_and(|tail| tail.first() == Some(&b'/'));
-                    if !nested {
+                        && path_bytes != base
+                        && (base == b"/"
+                            || path_bytes
+                                .strip_prefix(base)
+                                .is_some_and(|tail| tail.first() == Some(&b'/')));
+                    if !nested
+                        || (base == b"/" && reserved_tree(Path::new(OsStr::from_bytes(path_bytes))))
+                    {
                         continue;
                     }
                     let Some(mount) =
@@ -870,30 +907,11 @@ impl NamespacePlan {
                 libc::close(reopened);
             }
 
-            let context = cvt(libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), 1))? as RawFd;
-            cvt(libc::syscall(
-                libc::SYS_fsconfig,
-                context,
-                1,
-                c"mode".as_ptr(),
-                c"0755".as_ptr(),
-                0,
-            ))?;
-            cvt(libc::syscall(
-                libc::SYS_fsconfig,
-                context,
-                6,
-                std::ptr::null::<libc::c_char>(),
-                std::ptr::null::<libc::c_char>(),
-                0,
-            ))?;
-            let root = cvt(libc::syscall(
-                libc::SYS_fsmount,
-                context,
-                1,
+            let root = devices::fs_mount(
+                c"tmpfs",
+                &[(c"mode", Some(c"0755"))],
                 MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
-            ))? as RawFd;
-            libc::close(context);
+            )?;
 
             // All creation occurs in the empty tmpfs, before any source mount.
             for entry in &self.scaffold {
@@ -944,6 +962,9 @@ impl NamespacePlan {
                 c"".as_ptr(),
                 MOVE_MOUNT_EMPTY,
             ))?;
+            // Ordinary destinations already exist in the root clone. Build
+            // kernel and device views only on the private scaffold.
+            let mut view = root;
             for (index, grant) in self.grants.iter().enumerate() {
                 // Private propagation was set above, so mounts created on the
                 // host after this clone cannot appear in the sandbox. Directory
@@ -962,18 +983,15 @@ impl NamespacePlan {
                 if !crate::kernel_compat::legacy_mounts() {
                     set_attributes(tree, attributes, attr_flags)?;
                 }
-                let how = OpenHow {
-                    flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-                    mode: 0,
-                    resolve: 0x0e,
+                let parent = if reserved_tree(&grant.path) {
+                    root
+                } else {
+                    view
                 };
-                let target = cvt(libc::syscall(
-                    libc::SYS_openat2,
-                    root,
-                    grant.relative.as_ptr(),
-                    &how,
-                    std::mem::size_of::<OpenHow>(),
-                ))? as RawFd;
+                let target = devices::open(parent, &grant.relative)?;
+                if parent != root {
+                    deny::same_object(target, grant.source.as_raw_fd())?;
+                }
                 cvt(libc::syscall(
                     libc::SYS_move_mount,
                     tree,
@@ -986,10 +1004,15 @@ impl NamespacePlan {
                     set_attributes(tree, attributes, attr_flags)?;
                 }
                 libc::close(target);
-                libc::close(tree);
+                if grant.path == Path::new("/") {
+                    view = tree;
+                } else {
+                    libc::close(tree);
+                }
             }
             let mask_source = self.staging.name.as_c_str();
-            let needs_mask_file = self.devices.needs_mask_file();
+            let needs_mask_file =
+                self.devices.needs_mask_file() || self.deny_mounts.needs_mask_file();
             if needs_mask_file {
                 let fd = cvt(libc::openat(
                     root,
@@ -1077,12 +1100,20 @@ impl NamespacePlan {
                 libc::rmdir(staging.as_ptr());
                 moved.map(|_| ())?;
             }
+            self.deny_mounts.install(view, root, mask_source)?;
             if needs_mask_file {
                 cvt(libc::unlinkat(root, mask_source.as_ptr(), 0) as libc::c_long)?;
             }
-            self.deny_mounts.install(root)?;
             for alias in &self.aliases {
                 alias.install(root)?;
+            }
+            if view != root {
+                // No grant means an empty, sealed directory, never a host view.
+                for path in RESERVED_DIRS {
+                    if libc::mkdirat(root, path.as_ptr(), 0o755) < 0 && errno() != libc::EEXIST {
+                        return Err(errno());
+                    }
+                }
             }
             // Seal only the scaffold mount. Dot/dot pivot needs no temporary
             // directory and cannot collide with a policy grant such as /old.
@@ -1094,10 +1125,16 @@ impl NamespacePlan {
                 MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
                 AT_EMPTY_PATH,
             )?;
-            // root is the fsmount descriptor for the new tmpfs. Enter it
-            // directly so the cutover stays bound to that mount even if the
-            // staging name changes after attachment.
-            cvt(libc::fchdir(root) as libc::c_long)?;
+            if view != root {
+                for path in RESERVED_DIRS {
+                    let source = devices::open(root, path)?;
+                    let tree = devices::clone_mount(source, AT_RECURSIVE)?;
+                    libc::close(source);
+                    libc::close(devices::attach(view, path, tree)?);
+                }
+                libc::close(root);
+            }
+            cvt(libc::fchdir(view) as libc::c_long)?;
             cvt(libc::syscall(
                 libc::SYS_pivot_root,
                 c".".as_ptr(),
@@ -1107,7 +1144,7 @@ impl NamespacePlan {
             cvt(libc::umount2(c".".as_ptr(), libc::MNT_DETACH) as libc::c_long)?;
             cvt(libc::chdir(c"/".as_ptr()) as libc::c_long)?;
             libc::close(attached);
-            libc::close(root);
+            libc::close(view);
             // These O_PATH descriptors bypass the new pathname boundary. Never
             // leave them available to code in either exec or non-exec backends.
             for grant in &self.grants {
@@ -1265,13 +1302,20 @@ fn append_runtime_read_only_grants(
     Ok(())
 }
 
+const RESERVED_DIRS: [&CStr; 3] = [c"dev", c"proc", c"sys"];
+
+fn reserved_tree(path: &Path) -> bool {
+    path.strip_prefix("/").is_ok_and(|relative| {
+        RESERVED_DIRS
+            .iter()
+            .any(|dir| relative.starts_with(OsStr::from_bytes(dir.to_bytes())))
+    })
+}
+
 fn validate_path(path: &Path, writable: bool, private_pid: bool) -> Result<(), LaunchError> {
     if !path.is_absolute()
         || path == Path::new("/")
-        || (writable
-            && ["/dev", "/proc", "/sys"]
-                .iter()
-                .any(|root| path.starts_with(root)))
+        || (writable && reserved_tree(path))
         || path
             .components()
             .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
@@ -1420,6 +1464,17 @@ fn prepare_nested_mounts(
         .iter()
         .filter(|mount| mount.path != grant && mount.path.starts_with(grant))
     {
+        // Only the separately prepared views survive the pivot. Do not
+        // require search permission on e.g. tracefs under the host /sys.
+        if grant == Path::new("/") && reserved_tree(&mount.path) {
+            continue;
+        }
+        if grant == Path::new("/") && mount.unbindable {
+            return Err(invalid(format!(
+                "cannot clone unbindable mount {}",
+                mount.path.display()
+            )));
+        }
         let name = cstring(mount.path.as_os_str().as_bytes())?;
         let Some(fd) =
             crate::kernel_compat::open_visible_mount(libc::AT_FDCWD, &name, mount.id, mount.parent)
@@ -1451,6 +1506,7 @@ struct MountPoint {
     path: PathBuf,
     id: u64,
     parent: u64,
+    unbindable: bool,
 }
 
 fn mountpoints() -> Result<Vec<MountPoint>, LaunchError> {
@@ -1471,6 +1527,10 @@ fn mountpoints() -> Result<Vec<MountPoint>, LaunchError> {
                 .ok_or_else(|| invalid("malformed namespace mountinfo"))?;
             Ok(MountPoint {
                 path: decode_mount_path(path)?,
+                unbindable: fields
+                    .skip(1)
+                    .take_while(|f| *f != "-")
+                    .any(|f| f == "unbindable"),
                 id,
                 parent,
             })
@@ -1628,6 +1688,7 @@ pub(crate) fn probe() -> io::Result<Result<(), i32>> {
             nested_mounts: Vec::new(),
         }],
         Vec::new(),
+        false,
     )
     .map_err(io::Error::other)?;
     probe_attempt(|| unsafe { plan.install().and_then(|()| plan.install_capabilities()) })
@@ -1814,6 +1875,27 @@ mod tests {
         filesystem,
         policy::{CompileContext, PolicyCompiler},
     };
+
+    #[test]
+    fn root_screening_rejects_uninspectable_and_unbindable_mounts() {
+        // A regular file in the parent position reliably fails lookup, even as root.
+        let mut mount = MountPoint {
+            path: std::env::current_exe().unwrap().join("child"),
+            id: 1,
+            parent: 0,
+            unbindable: false,
+        };
+        let reject = |mount: &MountPoint| {
+            prepare_nested_mounts(Path::new("/"), std::slice::from_ref(mount), |_, _| Ok(()))
+                .unwrap_err()
+                .to_string()
+        };
+        let error = reject(&mount);
+        assert!(error.contains("mount screening failed at"), "{error}");
+        assert!(error.contains(mount.path.to_str().unwrap()));
+        mount.unbindable = true;
+        assert!(reject(&mount).contains("cannot clone unbindable mount"));
+    }
 
     #[test]
     fn mountinfo_decodes_octal_escapes_and_rejects_bad_ones() {

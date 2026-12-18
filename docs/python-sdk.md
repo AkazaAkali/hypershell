@@ -45,11 +45,13 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 | `argv` | 非空字符串列表或元组。Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows 按 [启动器的原生搜索规则](cli.md#windows-可执行文件查找) 查找。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
 | `env` | 当前任务的字符串映射。策略在 `identity.environment` 显式固定的值受保护。 |
-| `filesystem` | 可提供 `read_only`、`read_write`、`deny`、`add_read_only` 和 `add_read_write`。使用绝对路径。前两项分别替换并收窄基线授权。`deny` 追加目录及其子树的拒绝，`windows.mxc` 还支持按 glob 拒绝文件和目录。`add_*` 在收窄后追加调用方已批准的授权（见下文）。Linux 准备报告会警告不存在的拒绝目标。 |
+| `filesystem` | 可提供 `read_only`、`read_write`、`deny`、`add_read_only` 和 `add_read_write`。使用绝对路径。前两项分别替换并收窄基线授权。`deny` 追加拒绝规则，`windows.mxc` 还支持按 glob 拒绝文件和目录。`add_*` 在收窄后追加调用方已批准的授权（见下文）。 |
 | `capability_drop` | 附加移除的 Linux capability 名称，`ALL` 单独使用。 |
 | `additional_deny` | 追加精确 syscall 名称。沿用基线的 seccomp 预设及动作。 |
 | `timeout` | 执行时间上限，单位为秒，向上取整为毫秒。Linux 默认使用策略的 `wall_time`，传参只可收紧。 |
 | `max_output_bytes` | stdout 和 stderr 的合计预算，协议上限为 1 MiB。Linux 同时执行策略声明的两路独立上限。 |
+
+Linux 默认只允许 `filesystem.deny` 指定目录及其子树。目标缺失时，Runtime 在准备报告中发出警告并跳过该项。若可信 profile [显式授权可写根目录](policy.md#linux-根目录授权)，也可拒绝普通文件，目标缺失时任务准备失败。
 
 可信调用方可注册不同的完整 Policy 来改变基线。任务级的收紧和追加只作用于本次执行。Linux 资源限额和延期的磁盘配额参见 [Linux 资源限额](resources.md)。
 

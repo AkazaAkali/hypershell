@@ -119,7 +119,7 @@ pub struct FsPolicy {
     backend: FsBackend,
 }
 
-/// One explicit deny and its resolved directory path. Other names for the
+/// One explicit deny and its resolved path (also files with Linux root access). Other names for the
 /// same object are outside this rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirectoryDeny {

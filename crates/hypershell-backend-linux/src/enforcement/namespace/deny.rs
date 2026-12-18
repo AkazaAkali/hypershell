@@ -1,13 +1,13 @@
-//! Directory denies in a private mount namespace.
+//! Deny masks and mount points that keep protected paths in place.
 use super::{
-    cvt, relative, stat_fd, Grant, OpenHow, AT_EMPTY_PATH, AT_RECURSIVE, MAX_MOUNTS,
-    MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOVE_MOUNT_EMPTY, OPEN_TREE_CLONE,
+    alias, cvt, devices, relative, set_attributes, stat_fd, Grant, AT_EMPTY_PATH, AT_RECURSIVE,
+    MAX_MOUNTS, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOVE_MOUNT_EMPTY,
 };
 use crate::enforcement::LaunchError;
 use hypershell_core::policy::DirectoryDeny;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CString, OsStr},
+    ffi::{CStr, CString, OsStr},
     os::{
         fd::{AsRawFd, OwnedFd, RawFd},
         unix::ffi::OsStrExt,
@@ -16,6 +16,8 @@ use std::{
 };
 
 const MOUNT_ATTR_NOEXEC: u64 = 0x08;
+const MASK_FLAGS: u64 =
+    MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
 
 #[derive(Debug, Default)]
 pub(super) struct DenyMounts {
@@ -24,19 +26,37 @@ pub(super) struct DenyMounts {
 }
 
 #[derive(Debug)]
-struct Mountpoint {
+pub(super) struct Mountpoint {
     path: PathBuf,
     target: CString,
     host: OwnedFd,
+    kind: MountTarget,
+}
+
+#[derive(Debug)]
+enum MountTarget {
+    Directory,
+    File,
+    Link { destination: OwnedFd },
 }
 
 impl DenyMounts {
-    pub(super) fn prepare(denies: &[DirectoryDeny], grants: &[Grant]) -> Result<Self, LaunchError> {
+    pub(super) fn prepare(
+        denies: &[DirectoryDeny],
+        grants: &[Grant],
+        root_access: bool,
+        links: Vec<Mountpoint>,
+    ) -> Result<Self, LaunchError> {
         let paths: BTreeSet<_> = denies.iter().map(|deny| deny.resolved.as_path()).collect();
 
         let mut masks: Vec<Mountpoint> = Vec::new();
         let mut anchors = BTreeMap::new();
         for path in paths {
+            if root_access && super::reserved_tree(path) {
+                return Err(super::invalid(format!(
+                    "deny {path:?} conflicts with a reserved view"
+                )));
+            }
             if masks.iter().any(|mask| path.starts_with(&mask.path)) {
                 continue;
             }
@@ -44,23 +64,40 @@ impl DenyMounts {
                 // A directory outside all grants is already hidden by default.
                 continue;
             };
-            masks.push(Mountpoint::pin(path, &source)?);
+            // The compiler admits file denies by profile. A narrowed job
+            // still needs these masks even when its effective root_access is false.
+            masks.push(Mountpoint::pin(path, &source, true)?);
+        }
+        // A writable root also exposes the parents of read-only grants.
+        // Keep those parents in place just as we do for deny masks.
+        let protected = grants
+            .iter()
+            .filter(|g| root_access && !g.writable && !super::reserved_tree(&g.path));
+        for path in masks
+            .iter()
+            .chain(&links)
+            .map(|m| &m.path)
+            .chain(protected.map(|g| &g.path))
+        {
             for ancestor in path.ancestors().skip(1) {
                 let Some((grant, source)) = visible_source(ancestor, grants) else {
                     break;
                 };
                 if ancestor != grant.path && grant.writable && !anchors.contains_key(ancestor) {
-                    anchors.insert(ancestor.to_owned(), Mountpoint::pin(ancestor, &source)?);
+                    anchors.insert(
+                        ancestor.to_owned(),
+                        Mountpoint::pin(ancestor, &source, false)?,
+                    );
                 }
             }
         }
-        if grants.len() + anchors.len() + masks.len() > MAX_MOUNTS {
+        if grants.len() + anchors.len() + links.len() + masks.len() > MAX_MOUNTS {
             return Err(LaunchError::Unsupported(
                 "filesystem deny mount count exceeds supported limit",
             ));
         }
         Ok(Self {
-            anchors: anchors.into_values().collect(),
+            anchors: anchors.into_values().chain(links).collect(),
             masks,
         })
     }
@@ -69,48 +106,45 @@ impl DenyMounts {
         self.masks.iter().map(|entry| entry.path.as_path())
     }
 
+    pub(super) fn needs_mask_file(&self) -> bool {
+        self.masks
+            .iter()
+            .any(|mask| matches!(mask.kind, MountTarget::File))
+    }
+
     /// Called after the grants are visible in the disposable child. All
     /// path strings and descriptors were prepared before fork.
-    pub(super) unsafe fn install(&self, root: RawFd) -> Result<(), i32> {
+    pub(super) unsafe fn install(
+        &self,
+        root: RawFd,
+        scaffold: RawFd,
+        mask_source: &CStr,
+    ) -> Result<(), i32> {
         unsafe {
             for anchor in &self.anchors {
                 let target = anchor.reopen(root)?;
-                // Keep a writable ancestor at its current path in this
-                // namespace. A recursive clone retains its approved submounts.
-                let tree = cvt(libc::syscall(
-                    libc::SYS_open_tree,
-                    target,
-                    c"".as_ptr(),
-                    OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_EMPTY_PATH | AT_RECURSIVE,
-                ))? as RawFd;
+                // A mount point cannot be unlinked or renamed. Keep submounts
+                // on ancestors, but bind the link itself without following it.
+                let flags = if matches!(anchor.kind, MountTarget::Link { .. }) {
+                    libc::AT_SYMLINK_NOFOLLOW as u32
+                } else {
+                    AT_RECURSIVE
+                };
+                let tree = devices::clone_mount(target, flags)?;
                 anchor.attach(root, tree, target)?;
             }
             for mask in &self.masks {
                 let target = mask.reopen(root)?;
-                let context = cvt(libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), 1))? as RawFd;
-                cvt(libc::syscall(
-                    libc::SYS_fsconfig,
-                    context,
-                    1,
-                    c"mode".as_ptr(),
-                    c"0000".as_ptr(),
-                    0,
-                ))?;
-                cvt(libc::syscall(
-                    libc::SYS_fsconfig,
-                    context,
-                    6,
-                    std::ptr::null::<libc::c_char>(),
-                    std::ptr::null::<libc::c_char>(),
-                    0,
-                ))?;
-                let hidden = cvt(libc::syscall(
-                    libc::SYS_fsmount,
-                    context,
-                    1,
-                    MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
-                ))? as RawFd;
-                libc::close(context);
+                let hidden = if matches!(mask.kind, MountTarget::Directory) {
+                    devices::fs_mount(c"tmpfs", &[(c"mode", Some(c"0000"))], MASK_FLAGS)?
+                } else {
+                    // An empty mode-000 file on the private scaffold matches
+                    // the target type. Seal the bind before entering the view.
+                    let file = devices::open(scaffold, mask_source)?;
+                    let tree = devices::clone_mount(file, 0)?;
+                    libc::close(file);
+                    tree
+                };
                 mask.attach(root, hidden, target)?;
             }
         }
@@ -132,46 +166,54 @@ fn visible_source<'a>(path: &Path, grants: &'a [Grant]) -> Option<(&'a Grant, Pa
 }
 
 impl Mountpoint {
-    fn pin(path: &Path, source: &Path) -> Result<Self, LaunchError> {
+    pub(super) fn link(
+        path: PathBuf,
+        host: OwnedFd,
+        destination: OwnedFd,
+    ) -> Result<Self, LaunchError> {
+        Ok(Self {
+            target: relative(&path)?,
+            path,
+            host,
+            kind: MountTarget::Link { destination },
+        })
+    }
+
+    fn pin(path: &Path, source: &Path, allow_file: bool) -> Result<Self, LaunchError> {
         let host = super::super::landlock::open_path(source).map_err(|error| {
             LaunchError::InvalidPlan(format!("cannot pin filesystem deny path {path:?}: {error}"))
         })?;
-        if stat_fd(host.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(LaunchError::Unsupported(
-                "filesystem.deny supports directory targets only",
-            ));
-        }
+        let kind = match stat_fd(host.as_raw_fd())?.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => MountTarget::Directory,
+            libc::S_IFREG if allow_file => MountTarget::File,
+            _ => {
+                return Err(LaunchError::Unsupported(
+                    "unexpected filesystem.deny target type",
+                ))
+            }
+        };
         Ok(Self {
             path: path.to_owned(),
             target: relative(path)?,
             host,
+            kind,
         })
     }
 
+    unsafe fn open(&self, root: RawFd) -> Result<RawFd, i32> {
+        if matches!(self.kind, MountTarget::Link { .. }) {
+            unsafe { alias::open_link(root, &self.target) }
+        } else {
+            unsafe { devices::open(root, &self.target) }
+        }
+    }
+
     unsafe fn reopen(&self, root: RawFd) -> Result<RawFd, i32> {
-        let target = unsafe { self.open_in(root)? };
+        let target = unsafe { self.open(root)? };
         // Verify the exact mount target across preparation and installation.
         // This comparison does not extend the rule to any other name.
         same_object(target, self.host.as_raw_fd())?;
         Ok(target)
-    }
-
-    unsafe fn open_in(&self, root: RawFd) -> Result<RawFd, i32> {
-        let how = OpenHow {
-            flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY) as u64,
-            mode: 0,
-            resolve: 0x0e, // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
-        };
-        unsafe {
-            cvt(libc::syscall(
-                libc::SYS_openat2,
-                root,
-                self.target.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            ))
-            .map(|fd| fd as RawFd)
-        }
     }
 
     unsafe fn attach(&self, root: RawFd, tree: RawFd, target: RawFd) -> Result<(), i32> {
@@ -184,8 +226,20 @@ impl Mountpoint {
                 c"".as_ptr(),
                 MOVE_MOUNT_EMPTY,
             ))?;
-            let installed = self.open_in(root)?;
+            let installed = self.open(root)?;
             same_object(installed, tree)?;
+            if let MountTarget::Link { destination } = &self.kind {
+                // A bind and its source share an inode. Verify the actual mount.
+                if crate::kernel_compat::mount_id(installed)?
+                    != crate::kernel_compat::mount_id(tree)?
+                {
+                    return Err(libc::ESTALE);
+                }
+                alias::verify_destination(root, &self.target, destination.as_raw_fd())?;
+                libc::close(destination.as_raw_fd());
+            } else if matches!(self.kind, MountTarget::File) {
+                set_attributes(installed, MASK_FLAGS, AT_EMPTY_PATH)?;
+            }
             libc::close(installed);
             libc::close(tree);
             libc::close(target);
@@ -195,7 +249,7 @@ impl Mountpoint {
     }
 }
 
-fn same_object(left: RawFd, right: RawFd) -> Result<(), i32> {
+pub(super) fn same_object(left: RawFd, right: RawFd) -> Result<(), i32> {
     let stat = |fd| stat_fd(fd).map_err(|error| error.raw_os_error().unwrap_or(libc::EIO));
     let (left, right) = (stat(left)?, stat(right)?);
     if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino) {

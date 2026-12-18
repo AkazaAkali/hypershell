@@ -12,7 +12,7 @@ use hypershell_core::policy::{
 };
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -20,6 +20,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const DEFAULT_PROFILE: &str = include_str!("../../../profiles/default.toml");
 
 struct Fixture {
     workspace: PathBuf,
@@ -49,7 +51,7 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join(", ");
         let mut in_filesystem = false;
-        include_str!("../../../profiles/default.toml")
+        DEFAULT_PROFILE
             .lines()
             .map(|line| {
                 if line.starts_with('[') {
@@ -89,6 +91,14 @@ impl Fixture {
         &self,
         source: &str,
     ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
+        self.snapshot_for_job(source, &JobRestrictions::default())
+    }
+
+    fn snapshot_for_job(
+        &self,
+        source: &str,
+        job: &JobRestrictions,
+    ) -> Result<Arc<PolicySnapshot>, hypershell_core::policy::PolicyError> {
         let declaration = PolicyDeclaration::parse(source)?;
         let context = CompileContext {
             workspace: self.workspace.clone(),
@@ -97,13 +107,7 @@ impl Fixture {
             uid: unsafe { libc::geteuid() },
         };
         PolicyCompiler::new(None)
-            .prepare(
-                "test-policy",
-                &declaration,
-                &context,
-                1,
-                &JobRestrictions::default(),
-            )
+            .prepare("test-policy", &declaration, &context, 1, job)
             .map(Arc::new)
     }
 
@@ -558,6 +562,16 @@ fn validates_all_path_entries_and_preserves_fixed_job_environment() {
     );
 }
 
+fn report_skip(reason: &str) {
+    // Keep environment skips visible even when libtest captures output.
+    let test = thread::current();
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIP reason={reason} test={}",
+        test.name().unwrap_or("process_v1")
+    );
+}
+
 fn delegated_probe() -> Option<ProbeReport> {
     let probe = capabilities::probe().unwrap();
     let uid = unsafe { libc::geteuid() };
@@ -566,7 +580,7 @@ fn delegated_probe() -> Option<ProbeReport> {
             std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
             "real non-root task lifecycle required, probe={probe:?}",
         );
-        eprintln!("SKIP reason=Linux namespace/cgroup ordinary-user runner unavailable");
+        report_skip("Linux namespace/cgroup ordinary-user runner unavailable");
         return None;
     }
     Some(probe)
@@ -932,4 +946,293 @@ fn direct_script_under_a_shared_directory_is_refused_before_execution() {
     assert_eq!(result.exit_code, 126);
     assert!(!fixture.work("unexpected").exists());
     assert!(!cgroup.exists());
+}
+
+// Recheck the reported mount on the host. OS error text can vary by locale.
+fn host_mount_unavailable(reason: &str) -> bool {
+    if reason.starts_with("cannot clone unbindable mount ") {
+        return true;
+    }
+    let (path, nsfs) = if let Some((path, _)) = reason
+        .strip_prefix("namespace grant mount screening failed at ")
+        .and_then(|message| message.rsplit_once(": "))
+    {
+        (path, false)
+    } else if let Some((path, _)) = reason
+        .strip_prefix("namespace grant contains unsupported pseudo-filesystem at ")
+        .and_then(|message| message.rsplit_once(": nsfs ("))
+    {
+        (path, true)
+    } else {
+        return false;
+    };
+    let path = std::ffi::CString::new(path).unwrap();
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the path is terminated and stat points to writable storage.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } == 0 {
+        // SAFETY: statfs initialized the buffer on success.
+        return nsfs && unsafe { stat.assume_init() }.f_type as u32 == libc::NSFS_MAGIC as u32;
+    }
+    !nsfs
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::ENOTCONN)
+        )
+}
+
+fn root_test_plan(
+    snapshot: Arc<PolicySnapshot>,
+    launch: LaunchSpec,
+    probe: &ProbeReport,
+) -> Option<LaunchPlan> {
+    let root = snapshot.fs().writable().iter().any(|p| p == Path::new("/"));
+    match LaunchPlan::prepare(snapshot, launch).and_then(|plan| plan.compile_enforcement(probe)) {
+        Ok(plan) => Some(plan),
+        Err(LaunchError::InvalidPlan(reason))
+            if root
+                && std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none()
+                && host_mount_unavailable(&reason) =>
+        {
+            report_skip(&reason);
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn writable_root_access_outside_workspace_is_scoped_to_the_profile() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("original"), b"fixture").unwrap();
+    let with_root = DEFAULT_PROFILE.replacen("read_write = [", r#"read_write = ["/", "#, 1);
+    let code = r#"
+from pathlib import Path
+import errno
+import sys
+directory = Path(sys.argv[1])
+result = directory / 'result'
+if sys.argv[2] == 'allow':
+    result.write_bytes(b'shared')
+    (directory / 'original').unlink()
+else:
+    assert not directory.exists()
+    try:
+        result.write_bytes(b'unexpected')
+    except OSError as error:
+        assert error.errno in (errno.ENOENT, errno.EACCES, errno.EROFS), error
+    else:
+        raise AssertionError('default profile wrote outside the workspace')
+"#;
+    for (source, expected) in [
+        (DEFAULT_PROFILE, "deny"),
+        (with_root.as_str(), "allow"),
+        (DEFAULT_PROFILE, "deny"),
+    ] {
+        let snapshot = fixture.snapshot_from_source(source).unwrap();
+        let argv = [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            code,
+            outside.to_str().unwrap(),
+            expected,
+        ];
+        let Some(plan) = root_test_plan(snapshot, LaunchSpec::new(argv), &probe) else {
+            return;
+        };
+        let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+        assert_eq!(outcome.exit_code, 0, "expected={expected} {outcome:?}");
+    }
+    assert_eq!(fs::read(outside.join("result")).unwrap(), b"shared");
+    assert!(!outside.join("original").exists());
+}
+
+#[test]
+fn writable_root_narrowed_to_workspace_keeps_file_deny() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::write(fixture.work("secret"), b"fixture").unwrap();
+    let source = fixture.source(&["${WORKSPACE}/secret"], &[]).replacen(
+        "read_write = [",
+        r#"read_write = ["/", "#,
+        1,
+    );
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            read_write: Some(vec![fixture.workspace.display().to_string()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let snapshot = fixture.snapshot_for_job(&source, &job).unwrap();
+    assert_eq!(
+        snapshot.fs().writable(),
+        std::slice::from_ref(&fixture.workspace)
+    );
+    let code = r#"
+from pathlib import Path
+import errno
+Path('output').write_bytes(b'ok')
+for mode in ('rb', 'r+b'):
+    try:
+        open('secret', mode).close()
+    except OSError as error:
+        assert error.errno == errno.EACCES or (mode == 'r+b' and error.errno == errno.EROFS), error
+    else:
+        raise AssertionError(mode)
+"#;
+    let launch = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]);
+    let plan = root_test_plan(snapshot, launch, &probe).unwrap();
+    let outcome = Launcher::new().unwrap().execute(plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(fixture.work("secret")).unwrap(), b"fixture");
+    assert_eq!(fs::read(fixture.work("output")).unwrap(), b"ok");
+}
+
+#[test]
+fn writable_root_preserves_private_views_and_nested_protections() {
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.work("readonly/output")).unwrap();
+    fs::create_dir(fixture.work("hidden")).unwrap();
+    fs::write(fixture.work("secret"), b"fixture").unwrap();
+    std::os::unix::fs::symlink("secret", fixture.work("link")).unwrap();
+    let source = fixture
+        .source(&["${WORKSPACE}/secret", "${WORKSPACE}/hidden"], &[])
+        .replace(
+            r#"devices_default = "allow""#,
+            r#"devices_default = "deny""#,
+        )
+        .replace(
+            r#"read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]"#,
+            r#"read_write = ["/", "${WORKSPACE}/readonly/output"]"#,
+        );
+    let snapshot = fixture.snapshot_from_source(&source).unwrap();
+    assert!(snapshot.fs().writable().contains(&PathBuf::from("/")));
+    let code = r#"
+from pathlib import Path
+import os
+assert os.getpid() == int(os.readlink('/proc/self'))
+assert not Path('/sys/kernel').exists()
+assert os.statvfs('/dev').f_flag & os.ST_RDONLY
+assert os.statvfs('readonly').f_flag & os.ST_RDONLY
+for path in ('secret', 'link'):
+    try:
+        Path(path).read_bytes()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(path)
+try:
+    os.listdir('hidden')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('hidden')
+Path('output').write_bytes(b'shared')
+Path('readonly/output/result').write_bytes(b'exception')
+"#;
+    let launch = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]);
+    let Some(plan) = root_test_plan(snapshot, launch, &probe) else {
+        return;
+    };
+    let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None));
+    let outcome = Launcher::new()
+        .unwrap()
+        .execute_controlled(plan, control)
+        .unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(fixture.work("secret")).unwrap(), b"fixture");
+    assert_eq!(fs::read(fixture.work("output")).unwrap(), b"shared");
+    assert_eq!(
+        fs::read(fixture.work("readonly/output/result")).unwrap(),
+        b"exception"
+    );
+}
+
+#[test]
+fn writable_root_pins_only_declared_readonly_links() {
+    use std::os::unix::fs::symlink;
+    let Some(probe) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.work("readonly")).unwrap();
+    fs::write(fixture.work("readonly/data"), b"original").unwrap();
+    fs::write(fixture.work("readonly/secret"), b"hidden").unwrap();
+    fs::create_dir(fixture.work("links")).unwrap();
+    let directory = fixture.work("links/dir");
+    let file = fixture.work("links/file");
+    symlink("../readonly", &directory).unwrap();
+    symlink(fixture.work("readonly/data"), &file).unwrap();
+    let source = fixture
+        .source(&["${WORKSPACE}/readonly/secret"], &[&directory])
+        .replacen(
+            "read_only_if_exists = [",
+            &format!("read_only_if_exists = [{file:?}, "),
+            1,
+        )
+        .replacen("read_write = [", r#"read_write = ["/", "#, 1);
+    let snapshot = fixture.snapshot_from_source(&source).unwrap();
+    let code = r#"
+import errno, os, subprocess
+from pathlib import Path
+def refused(op, expected):
+    try:
+        op()
+    except OSError as error:
+        assert error.errno == expected, error
+    else:
+        raise AssertionError('protected operation succeeded')
+assert os.readlink('links/dir') == '../readonly'
+assert Path('links/dir/data').read_bytes() == Path('links/file').read_bytes() == b'original'
+refused(lambda: Path('links/dir/secret').read_bytes(), errno.EACCES)
+refused(lambda: Path('links/file').write_bytes(b'changed'), errno.EROFS)
+for name in ('links/dir', 'links/file'):
+    os.symlink('../readonly', 'links/new')
+    refused(lambda: os.unlink(name), errno.EBUSY)
+    refused(lambda: os.rename(name, 'links/moved'), errno.EBUSY)
+    refused(lambda: os.replace('links/new', name), errno.EBUSY)
+    os.unlink('links/new')
+refused(lambda: os.rename('links', 'moved'), errno.EBUSY)
+subprocess.run(['/bin/sh', '-c', 'echo ok > ran'], check=True)
+"#;
+    let launch = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]);
+    let Some(plan) = root_test_plan(snapshot.clone(), launch, &probe) else {
+        return;
+    };
+    let launcher = Launcher::new().unwrap();
+    let outcome = launcher.execute(plan).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(fs::read(fixture.work("ran")).unwrap(), b"ok\n");
+    assert_eq!(
+        fs::read(fixture.work("readonly/data")).unwrap(),
+        b"original"
+    );
+
+    // Even a replacement pointing at the same target must fail the identity check.
+    let launch = LaunchSpec::new(["/bin/sh", "-c", ": > unexpected"]);
+    let plan = root_test_plan(snapshot, launch, &probe).unwrap();
+    fs::rename(&directory, fixture.work("original-link")).unwrap();
+    symlink("../readonly", &directory).unwrap();
+    let outcome = launcher.execute(plan).unwrap();
+    assert_eq!(
+        outcome.reason,
+        LaunchReason::SetupFailed {
+            stage: Stage::Namespace,
+            errno: libc::ESTALE,
+        }
+    );
+    assert!(!fixture.work("unexpected").exists());
 }
