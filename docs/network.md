@@ -2,11 +2,11 @@
 
 ## 继承宿主网络
 
-内置 profile 省略 `[network]`，任务沿用启动器的网络。宿主的路由、防火墙和进程权限继续生效。Linux profile 可另外声明 [socket 创建限制](linux-seccomp.md#socket-创建限制)。通过文件路径访问 Unix socket、读取 DNS 配置或加载 CA 证书仍需相应的文件系统授权。依赖宿主解析器配置的 Linux 程序通常需要读取 `/etc/resolv.conf`。
+当 profile 省略 `[network]`，任务沿用启动器的网络。宿主的路由、防火墙和进程权限继续生效。Linux profile 可另外声明 [socket 创建限制](linux-seccomp.md#socket-创建限制)。通过文件路径访问 Unix socket、读取 DNS 配置或加载 CA 证书仍需相应的文件系统授权。依赖宿主解析器配置的 Linux 程序通常需要读取 `/etc/resolv.conf`。
 
 ## 显式离线策略
 
-Linux 和 macOS 继续支持已有的显式离线策略。需要离线执行的自定义 profile 可使用下列声明。
+Linux、Windows MXC 和 macOS 支持已有的显式离线策略。需要离线执行的自定义 profile 可使用下列声明。
 
 ```toml
 [network]
@@ -26,9 +26,15 @@ mode = "passthrough"
 rules = []
 ```
 
-Linux 对离线策略创建私有 network namespace，并编译 `none` 模式的 seccomp 过滤器。过滤器拒绝通过 `socket()` 创建网络客户端，覆盖 IPv4、IPv6、Netlink、Packet 和未知地址族。`allow_private_destinations` 和 `block_cloud_metadata` 这两个布尔值在拒绝全部出站的策略下均无法开放目标。macOS 通过 Seatbelt 拒绝网络操作。Linux 的非离线白名单策略使用下一节的受管代理；macOS 的公共出站白名单当前仍在准备阶段拒绝。
+Linux 对离线策略创建私有 network namespace，并编译 `none` 模式的 seccomp 过滤器。默认入站策略下，过滤器拒绝通过 `socket()` 创建网络客户端，覆盖 IPv4、IPv6、Netlink、Packet 和未知地址族。`allow_private_destinations` 和 `block_cloud_metadata` 这两个布尔值在拒绝全部出站的策略下均无法开放目标。macOS 通过 Seatbelt 拒绝网络操作。Linux 的非离线白名单策略使用下一节的受管代理；macOS 的公共出站白名单当前仍在准备阶段拒绝。
 
 继承的 socket 是已有网络能力。离线计划以受控 FD 提供 stdin、stdout 和 stderr，交互计划使用独立私有 PTY。额外 `keep_fds` 会被拒绝，其他 FD 经 `close_range(CLOEXEC)` 清理。
+
+## Linux 入站
+
+离线与代理模式都可在 `[network]` 设置 `ingress_default = "allow"`。该功能要求 `isolation.process_view = "private"`。启动器约每 500 ms 检查私有网络命名空间内的 TCP 监听，最多同时发布 64 个端口，跳过保留的 3128。宿主入口只绑定 `127.0.0.1`，优先使用同一端口，冲突时分配临时端口。服务应监听回环或通配地址。宿主上的其他用户也能连接，请为敏感服务启用认证。该设置不会开放外部出站、UDP 或 Unix 客户端。
+
+发布和撤销时输出日志。监听消失或任务结束时撤销映射。`execution.network_ingress.published` 保留最近 4096 条发布记录，每条包含 `sandbox_port` 和 `host_addr`。启动检查有超时限制。运行中控制通道接收超时会继续等待同一响应，保留已有映射。等待期间暂停发现和新连接处理，工厂进程恢复后自动继续。发现或控制通道失败后撤销映射，并在 `execution.network_ingress.error` 中记录原因。
 
 ## 离线策略的 Unix socket 边界
 
@@ -36,9 +42,32 @@ Linux 的显式离线策略启用 UnixDeny，拒绝创建 pathname 和 abstract 
 
 Policy v1 按授权路径控制文件系统暴露。若策略不应暴露某个 socket 文件，需从授权范围排除其路径，或拒绝覆盖它的目录。目录拒绝约束该路径下的文件系统访问。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
+## Windows MXC 受管代理
+
+| 配置 | 模式 | MXC 策略 |
+| --- | --- | --- |
+| 显式离线（默认 profile） | `offline` | 拒绝出站及宿主回环，按 ingress_default 控制入站 |
+| 省略整个 `[network]`，并从 required_controls 移除 network | `host` | 允许出站、入站及宿主回环 |
+| 非空白名单 | `proxy` | 默认拒绝出站，仅通过 PSEC 指定的 IPv4 回环 HTTP 代理访问 |
+
+代理模式要求显式设置 `network.dns = "inherit"`。旧代理配置中的 `deny` 或 `controlled` 需要手动迁移。沙箱不能直接连接 DNS 端口，但 Windows DNS Client 可以代为解析白名单之外的域名。此类查询不经过网关审计，存在 DNS 数据外泄风险。需要禁止系统解析时，请使用默认离线配置。
+
+每个控制器按需启动一个共享的 AppContainer Rust 网关，控制器在恢复网关线程前将匿名管道句柄复制到目标进程。控制请求超时（30 秒）会终止该网关，影响所有共享任务。未确认清理的端口累计到 256 个时，现有任务继续运行，新任务改用新身份。WFP 将每个任务限制到自己的回环端口，`allowedProxyPeer` 绑定网关身份。网关按端口选择策略、CA 和审计。共享进程被攻破可能泄露所有并发任务的密钥和流量，单个任务也可能耗尽网关资源。报告中 `gateway = "shared"` 和 `gateway_instance` 标识共享实例。
+
+`ingress_default = "allow"` 允许私有网络入站。离线和代理模式都拒绝宿主回环与直接出站。MXC 代理必须显式允许入站，省略或设置为 `deny` 会导致策略校验失败。有效策略中的 `network_ingress` 和 `mxc_ingress` 分别表示请求和原生动作，`ingress_enforcement` 为 `native`。此映射需要在目标 Windows 版本验证入站隔离。无法创建身份或启动代理时任务失败。参见 [Windows 验收步骤](../tests/windows/README.md#mxc-network-acceptance)。宿主进程的 PID 尚未核验。仅支持 Rust 引擎，不提供 UDP、SOCKS 或 Unix socket 放行。
+
+MXC 注入 `HTTP_PROXY` 和 `HTTPS_PROXY`，移除 `NO_PROXY` 和 `ALL_PROXY`。忽略环境变量的 WinHTTP 客户端可能需要显式指定代理。授权终止时，任务临时目录中的网关 CA 通过环境变量提供，不写入系统信任库。
+
+| 客户端 | `passthrough` | `authorized_termination` |
+| --- | --- | --- |
+| Schannel、.NET | 使用原有系统信任库 | 未信任任务 CA 时证书校验失败 |
+| OpenSSL、Node、Python requests | 使用原有信任配置 | 支持相应变量时使用 `SSL_CERT_FILE`、`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE` |
+
+Windows 和 Linux 的 Rust 代理都按 CONNECT 主机和端口求值，固定 DNS 地址，只连接匹配规则允许的 IP。透传检查首段 TLS ClientHello（最多 16 KiB），域名目标必须提供匹配的可见 SNI。仅 IP 字面量目标允许无 SNI 或非 TLS 流量。域名目标的首个 ClientHello 若含 ECH 扩展（包括 GREASE 探测），即使外层 SNI 匹配也会被拒绝，审计原因为 `sni_mismatch`。透传无法检查加密的 HTTP `Host` 或 `:authority`。要防止 HTTP 域名前置或限制方法和路径，须启用授权终止。
+
 ## Linux 受管代理白名单
 
-Linux 非离线网络策略使用受管代理执行域名、IP、端口和 HTTP 方法/路径过滤。代理运行在宿主网络命名空间；任务进入私有 network namespace，只能连接 loopback 上的代理入口。
+Linux 非离线网络策略使用受管代理执行域名、IP、端口和 HTTP 方法/路径过滤。代理运行在宿主网络命名空间；任务进入私有 network namespace，通过 loopback 上的代理入口访问外部网络。
 
 `[network].proxy_backend` 选择实际代理引擎，缺省为 `rust`：
 
@@ -90,12 +119,12 @@ seccomp 无法按 `connect()` 的 socket 路径过滤，因此这是粗粒度信
 
 启用条件：
 
-- `ingress_default = "deny"`
+- `ingress_default` 可选 `"deny"`（默认）或 `"allow"`
 - `[network.egress]` 至少有一条允许规则
 - 每条规则使用 `protocols = ["tcp"]`
 - 每条规则使用 `inspection = "l7"`
 - `enforcement = "host"`
-- `[network.tls].mode = "authorized_termination"`
+- `[network.tls].mode = "authorized_termination"`，或在 Rust 引擎上使用 `passthrough`（所有规则为 `l4` 且无 HTTP 规则）
 
 示例 profile 见 [linux-network-proxy.toml](../profiles/linux-network-proxy.toml)。可先复制并修改目标：
 
@@ -108,7 +137,7 @@ hypershell profile init linux-network-proxy
 - `hosts`：精确 FQDN，按 TLS SNI 或 HTTP `Host` 匹配。
 - `cidrs`：目标 DNS 解析结果命中任一 CIDR 才可继续。
 - `ports`：CONNECT 端口或 HTTP Host/authority 端口必须命中。
-- `inspection = "l7"`：代理终止 TLS 后按域名、IP、端口与 HTTP 规则求值；当前不支持 `l4` 或 TLS `passthrough`，声明后会在策略校验或准备阶段明确拒绝，不会静默升级检查范围。
+- `inspection = "l7"`：代理终止 TLS 后按域名、IP、端口与 HTTP 规则求值。使用 Rust 透传时必须声明 `inspection = "l4"`。
 - `network.http.rules`：按精确 HTTP 方法与绝对路径执行 allow/deny；未配置 HTTP 规则时只执行目标地址、端口和协议授权。
 - `allow_private_destinations = false`：额外拒绝回环、RFC1918、link-local、ULA 和 IPv6 link-local 目标。
 - `block_cloud_metadata = true`：无论私网开关如何，都拒绝常见云元数据地址。
@@ -157,7 +186,9 @@ export HYPERSHELL_MITMDPUMP_BIN=/path/to/venv/bin/mitmdump
 
 ## 网关内存测量
 
-网关在 Hypershell 进程内运行，无法像独立服务一样只读取一个专属 RSS。仓库提供
+Windows 可用 `python tests/windows/smoke.py --runtime <路径> --measure-gateway` 采集 1、4、16 个并发任务的控制器与网关内存，详见 [Windows 验收步骤](../tests/windows/README.md#shared-gateway-checks)。
+
+Linux Rust 网关在 Hypershell 进程内运行，无法像独立服务一样只读取一个专属 RSS。仓库提供
 独立的 release harness，使用 `/proc/self/status` 的 `VmRSS`/`VmHWM` 和
 `/proc/self/smaps_rollup` 的 PSS 测量以下阶段。测试目标和负载客户端运行在
 独立子进程中，因此父子进程的 RSS/PSS 不会混入测量结果：
@@ -196,7 +227,7 @@ Hypershell 的父进程上采样 VmRSS/PSS，并结合任务并发和环境变�
 - HTTP/HTTPS 以外没有透明隧道；UDP、ICMP 和任意 TCP 透传不会建立。
 - 当前不提供 SOCKS4/SOCKS5 客户端入口。
 - 不支持 DPU 执行；`enforcement = "dpu"` 或 `"both"` 在准备阶段拒绝。
-- 不支持 TLS `passthrough` 或 `inspection = "l4"` 白名单。需要匹配域名时必须显式声明 `inspection = "l7"` 并允许代理终止 TLS。
-- 应用应遵循标准代理环境变量。直接 IP TLS、没有 SNI 的 TLS，以及忽略代理变量的客户端不会得到旁路，而是被拒绝。
+- Rust 引擎支持仅含 L4 规则的 CONNECT 透传。mitmdump 仅支持授权终止。
+- 应用应遵循标准代理环境变量。授权终止需要 SNI。透传到域名时也要求匹配 CONNECT 目标的 SNI。
 
 依据：[Linux seccomp BPF](https://docs.kernel.org/userspace-api/seccomp_filter.html)、[Landlock ABI 能力边界](https://docs.kernel.org/userspace-api/landlock.html)、[Unix socket 语义](https://man7.org/linux/man-pages/man7/unix.7.html)。

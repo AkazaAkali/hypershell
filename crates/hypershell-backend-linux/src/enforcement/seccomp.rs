@@ -44,8 +44,45 @@ const CLONE_NAMESPACES: u32 = 0x0000_0080
     | 0x2000_0000
     | 0x4000_0000;
 
+// The factory runs after fork. Keep construction allocation-free.
+pub(super) fn install_factory_filter() -> bool {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let mut filter = [
+            instruction(LOAD, 0, 0, 4),
+            instruction(EQUAL, 1, 0, AUDIT_ARCH_NATIVE),
+            instruction(RETURN, 0, 0, KILL),
+            instruction(LOAD, 0, 0, 0),
+            instruction(EQUAL, 6, 0, libc::SYS_recvfrom as u32),
+            instruction(EQUAL, 5, 0, libc::SYS_socket as u32),
+            instruction(EQUAL, 4, 0, libc::SYS_sendmsg as u32),
+            instruction(EQUAL, 3, 0, libc::SYS_close as u32),
+            instruction(EQUAL, 2, 0, libc::SYS_exit as u32),
+            instruction(EQUAL, 1, 0, libc::SYS_exit_group as u32),
+            instruction(RETURN, 0, 0, KILL),
+            instruction(RETURN, 0, 0, ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    0,
+                    &program,
+                ) == 0
+        }
+    }
+}
+
 pub(super) fn compile(
     net_mode: NetMode,
+    ingress: bool,
     allow_unix_socket_clients: bool,
     needs_truncate_compensation: bool,
     interactive: bool,
@@ -84,7 +121,12 @@ pub(super) fn compile(
             UnixMode::Host
         };
         Ok(build_with_plan(
-            net_mode,
+            // Both paths have only loopback. Unix clients stay independently gated.
+            if net_mode == NetMode::None && ingress {
+                NetMode::Proxy
+            } else {
+                net_mode
+            },
             unix_mode,
             needs_truncate_compensation,
             // SAFETY: getpid is parent-only and cannot fail.
@@ -918,6 +960,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn factory_can_create_sockets_but_cannot_open_files() {
+        let allow = [instruction(RETURN, 0, 0, ALLOW)];
+        let status = installed_program_status(&allow, || unsafe {
+            if !install_factory_filter() {
+                return 1;
+            }
+            let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            if socket < 0 || libc::close(socket) < 0 {
+                return 2;
+            }
+            libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                c"/".as_ptr(),
+                libc::O_RDONLY,
+            );
+            3
+        });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "{status}"
+        );
+    }
+
     fn installed_guard_status(program: &[libc::sock_filter]) -> i32 {
         installed_program_status(program, || {
             // SAFETY: getpid has no input pointers or memory requirements.
@@ -1584,6 +1651,30 @@ mod tests {
             assert_eq!(action(&proxy, libc::SYS_socket, args), DENY);
         }
         assert_fixed_peer_pairs(&proxy);
+    }
+
+    #[test]
+    fn offline_ingress_only_enables_ip_sockets() {
+        let program = super::compile(
+            NetMode::None,
+            true,
+            false,
+            false,
+            false,
+            &SyscallPlan::default(),
+        )
+        .unwrap();
+        for domain in [
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_UNIX,
+            libc::AF_PACKET,
+        ] {
+            assert_eq!(
+                action(&program, libc::SYS_socket, [domain as u64, 1, 0, 0, 0, 0]) == ALLOW,
+                matches!(domain, libc::AF_INET | libc::AF_INET6)
+            );
+        }
     }
 
     #[test]

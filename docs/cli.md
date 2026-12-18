@@ -59,3 +59,7 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 hypershell run --profile windows-tool-execution --workspace 'C:\work' -- $powershell -NoProfile -NonInteractive -Command 'Get-ChildItem'
 ```
+
+## Windows 网络 profile
+
+`hypershell profile init windows-network-proxy` 导出仅允许 example.com HTTPS 透传的模板。部署前修改 hosts 和 ports。`windows-network-host` 开放宿主网络。默认的 `windows-tool-execution` 保持离线。

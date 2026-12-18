@@ -248,3 +248,48 @@ unsafe fn report_error(fd: RawFd, error: i32) {
 fn errno() -> i32 {
     unsafe { *libc::__errno_location() }
 }
+
+/// Fork before CLONE_NEWPID so this process cannot become sandbox init.
+/// The only command channel is the launcher's private seqpacket socket.
+pub(super) unsafe fn start_factory(fd: RawFd) -> Result<(), i32> {
+    unsafe {
+        crate::network_bridge::ensure_loopback()?;
+        let parent = libc::getpid();
+        if clone_child()? != 0 {
+            libc::close(fd);
+            return Ok(());
+        }
+        if close_except(fd).is_err()
+            || crate::identity::install_capabilities(0).is_err()
+            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) < 0
+            || set_parent_death_signal().is_err()
+            || libc::getppid() != parent
+            || !super::seccomp::install_factory_filter()
+        {
+            libc::_exit(125);
+        }
+        loop {
+            let mut kind = 0u8;
+            if libc::recv(fd, (&raw mut kind).cast(), 1, 0) != 1 {
+                libc::_exit(0);
+            }
+            let socket = match kind as i32 {
+                libc::AF_INET | libc::AF_INET6 => libc::socket(
+                    kind.into(),
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    libc::IPPROTO_TCP,
+                ),
+                libc::AF_NETLINK => libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_SOCK_DIAG,
+                ),
+                _ => libc::_exit(125),
+            };
+            if socket < 0 || crate::network_bridge::send_listener_descriptor(fd, socket).is_err() {
+                libc::_exit(125);
+            }
+            libc::close(socket);
+        }
+    }
+}

@@ -681,10 +681,74 @@ with left, right:
     .unwrap();
     let report = plan.enforcement_report().unwrap();
     assert_eq!(report.network_mode, NetMode::None);
+    assert_eq!(report.network_ingress, "deny");
     assert!(report.namespace_views.network);
 
     let outcome = Launcher::new().unwrap().execute(plan).unwrap();
     assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+
+    // Ingress enables private IP sockets without granting a route to the host.
+    use std::{io::Write, net::TcpStream};
+    let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host_port = host.local_addr().unwrap().port().to_string();
+    // Force a host-side collision and follow the actual published address.
+    let port = host_port.clone();
+    let source = source.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
+    fs::write(fixture.work("index.html"), "sandbox response").unwrap();
+    let code = r#"
+import http.server, socket, sys
+with socket.socket() as sock:
+    sock.settimeout(1)
+    assert sock.connect_ex(("127.0.0.1", int(sys.argv[1]))) != 0
+with http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), http.server.SimpleHTTPRequestHandler) as server:
+    server.timeout = 6
+    server.handle_request()
+"#;
+    let plan = LaunchPlan::prepare(
+        fixture.snapshot_from_source(&source).unwrap(),
+        LaunchSpec::new([
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            code,
+            &host_port,
+            &port,
+        ]),
+    )
+    .and_then(|plan| plan.compile_enforcement(&probe))
+    .unwrap();
+    let report = plan.enforcement_report().unwrap();
+    assert_eq!(report.network_mode, NetMode::None);
+    assert_eq!(report.network_ingress, "allow");
+    let publications = plan.ingress_publications();
+    let worker = thread::spawn(move || Launcher::new().unwrap().execute(plan).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let address: std::net::SocketAddr = loop {
+        if let Some(mapping) = publications().first() {
+            assert_eq!(mapping["sandbox_port"], host.local_addr().unwrap().port());
+            break serde_json::from_value(mapping["host_addr"].clone()).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline && !worker.is_finished(),
+            "missing publication"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut response = String::new();
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    client.read_to_string(&mut response).unwrap();
+    let outcome = worker.join().unwrap();
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert!(
+        response.ends_with("sandbox response"),
+        "{response:?} {outcome:?}"
+    );
+    assert!(TcpStream::connect(address).is_err());
 }
 
 #[test]

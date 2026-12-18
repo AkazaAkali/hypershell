@@ -95,6 +95,7 @@ impl RuntimeRegistry for FakeRegistry {
 
 fn valid_fc(domain: &str) -> FilterConfig {
     FilterConfig {
+        tls: Default::default(),
         default_policy: Policy::Deny,
         rule_list: vec![RuleSet {
             rule_id: None,
@@ -119,6 +120,7 @@ fn valid_fc(domain: &str) -> FilterConfig {
 /// path 多星的非法过滤配置。
 fn invalid_fc() -> FilterConfig {
     FilterConfig {
+        tls: Default::default(),
         default_policy: Policy::Deny,
         rule_list: vec![RuleSet {
             rule_id: None,

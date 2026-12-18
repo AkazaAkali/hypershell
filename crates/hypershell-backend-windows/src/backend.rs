@@ -1,3 +1,7 @@
+use crate::network_plan::{self, LaunchNetwork, NetworkMode};
+use crate::peer::GatewayJob;
+use hypershell_gateway::managed_proxy::NetworkError;
+
 use super::{
     capabilities,
     compatibility::{LEGACY_BLOCKER, LEGACY_RUNTIME_BLOCKER},
@@ -36,7 +40,34 @@ use std::{
 const ID: &str = "windows.mxc";
 const SCOPE: CleanupScope = CleanupScope::ProcessTree;
 
-pub struct WindowsBackend;
+static NEXT_JOB_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn network_error(error: NetworkError) -> ExecutionError {
+    match error {
+        NetworkError::Io(e) => ExecutionError::Io(e),
+        e => ExecutionError::Unsupported(format!("managed network: {e}")),
+    }
+}
+
+fn finish_network(managed: Option<GatewayJob>, drained: bool) -> Value {
+    let mut details = json!({"job_drain_confirmed": drained});
+    if let Some(mut job) = managed {
+        details["network_proxy"] = job.report.clone();
+        match job.finish(drained) {
+            Ok(mut audit) => {
+                details["network_proxy_audit"] = audit["entries"].take();
+                details["network_proxy_audit_errors"] = audit["errors"].take();
+            }
+            Err(e) => details["network_proxy_error"] = json!(e.to_string()),
+        }
+    }
+    details
+}
+
+#[derive(Default)]
+pub struct WindowsBackend {
+    _gateway: crate::peer::GatewayLease,
+}
 
 /// Explicit Windows compatibility profile; never substitutes for native MXC.
 pub struct WindowsLegacyBackend;
@@ -380,6 +411,9 @@ impl Backend for WindowsBackend {
         let mut details = json!({
             "psec_api_present": native.psec,
             "deny_paths": native.deny_paths,
+            "network_modes":["offline","host","proxy"],
+            "proxy_backends":["rust"],
+            "proxy_attribution":"dedicated_listener",
             "policy_installation": "at_launch",
         });
         if !native.psec {
@@ -429,15 +463,6 @@ impl Backend for WindowsBackend {
                 "unsupported Windows execution control".into(),
             ));
         }
-        if !declaration
-            .network
-            .as_ref()
-            .is_some_and(|policy| policy.is_offline())
-        {
-            return Err(ExecutionError::Unsupported(
-                "MXC requires an offline policy".into(),
-            ));
-        }
         if !declaration.identity.clear_environment {
             return Err(ExecutionError::Unsupported(
                 "MXC requires identity.clear_environment".into(),
@@ -447,12 +472,40 @@ impl Backend for WindowsBackend {
             .snapshot
             .task_policy()
             .ok_or(ExecutionError::WrongBackend)?;
+        let mode = network_plan::select(declaration.network.as_ref())
+            .map_err(|message| ExecutionError::Unsupported(message.into()))?;
+        let (network, managed_network) = match mode {
+            NetworkMode::Offline => (LaunchNetwork::Offline, None),
+            NetworkMode::Host => (LaunchNetwork::Host, None),
+            NetworkMode::Proxy(policy) => {
+                let id = format!(
+                    "hypershell-mxc-{}-{}",
+                    job.snapshot.generation(),
+                    NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+                );
+                let proxy = GatewayJob::start(
+                    policy,
+                    job.snapshot.job_scratch_root(),
+                    id,
+                    declaration.audit.record_allowed,
+                )
+                .map_err(network_error)?;
+                (
+                    LaunchNetwork::Proxy {
+                        url: proxy.url.clone(),
+                        peer: proxy.name.clone(),
+                    },
+                    Some(proxy),
+                )
+            }
+        };
         let mut env = BTreeMap::new();
         for (key, value) in task
             .inherited_environment
             .iter()
             .chain(&task.environment)
             .chain(&job.env)
+            .chain(managed_network.iter().flat_map(GatewayJob::env))
         {
             env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
         }
@@ -514,6 +567,11 @@ impl Backend for WindowsBackend {
             removed: Vec::new(),
         };
         let mut request = LaunchRequest {
+            ingress: declaration
+                .network
+                .as_ref()
+                .is_none_or(|n| n.allows_ingress()),
+            network,
             argv: job
                 .argv
                 .iter()
@@ -563,6 +621,26 @@ impl Backend for WindowsBackend {
         if !scratch.as_os_str().is_empty() {
             local_path("scratch", &scratch, false)?;
         }
+        if let Some(ca_path) = managed_network.as_ref().and_then(GatewayJob::ca_path) {
+            if scratch.as_os_str().is_empty() {
+                return Err(ExecutionError::Unsupported(
+                    "proxy CA requires job scratch".into(),
+                ));
+            }
+            let directory = ca_path
+                .parent()
+                .ok_or_else(|| ExecutionError::Rejected("missing proxy CA directory".into()))?;
+            if !request
+                .read_write
+                .iter()
+                .chain(&request.read_only)
+                .any(|root| directory.starts_with(root))
+            {
+                request
+                    .read_only
+                    .push(local_path("gateway", directory, false)?);
+            }
+        }
         let payload = launcher::encode_request(&request)
             .map_err(|error| ExecutionError::Rejected(error.to_string()))?;
         probe_request(&request)?;
@@ -583,15 +661,41 @@ impl Backend for WindowsBackend {
         if let Some(warning) = grants.warning {
             report.details["filesystem_deny_glob_warnings"] = json!([warning]);
         }
-        let effective = json!({"backend": ID, "network": "offline", "filesystem": {
-            "read_only": request.read_only, "read_write": request.read_write, "deny": request.deny
-        }});
+        let mode = match &request.network {
+            LaunchNetwork::Offline => "offline",
+            LaunchNetwork::Host => "host",
+            LaunchNetwork::Proxy { .. } => "proxy",
+        };
+        let mut effective = json!({
+            "backend": ID,
+            "network": mode,
+            "network_ingress": if request.ingress {"allow"} else {"deny"},
+            "ingress_enforcement": "native",
+            "mxc_ingress": if crate::network_plan::plan(&request.network, request.ingress).ingress {"allow"} else {"deny"},
+            "filesystem": {
+                "read_only": request.read_only,
+                "read_write": request.read_write,
+                "deny": request.deny,
+            }
+        });
         if !scratch.as_os_str().is_empty() {
             fs::create_dir(&scratch)?;
+        }
+        if let Some(managed) = &managed_network {
+            if let Err(e) = managed.materialize_ca() {
+                let _ = remove_scratch(&scratch);
+                return Err(network_error(e));
+            }
+            report.details["network_proxy"] = managed.report.clone();
+            effective["network_proxy_revision"] = json!(2);
+            effective["network_proxy_backend"] = json!("rust");
+            effective["network_proxy_tls"] = managed.report["tls"].clone();
+            effective["proxy_ingress_shape"] = json!("identity-scoped");
         }
         Ok(Box::new(Prepared {
             payload,
             job: job_object,
+            managed_network,
             stdin,
             stdout_max: declaration.resources.stdout_max,
             stderr_max: declaration.resources.stderr_max,
@@ -605,6 +709,7 @@ impl Backend for WindowsBackend {
 
 #[derive(Debug)]
 struct Prepared {
+    managed_network: Option<GatewayJob>,
     payload: Vec<u8>,
     job: Job,
     stdin: Option<Vec<u8>>,
@@ -731,16 +836,24 @@ impl PreparedTask for Prepared {
         &self.removed_grants
     }
     fn discard(self: Box<Self>) -> Result<(), ExecutionError> {
+        finish_network(self.managed_network, true);
         Ok(remove_scratch(&self.scratch)?)
     }
 
-    fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
+    fn execute(
+        mut self: Box<Self>,
+        control: Arc<TaskControl>,
+    ) -> Result<TaskOutcome, ExecutionError> {
+        if let Some(proxy) = &mut self.managed_network {
+            proxy.mark_launch_attempt();
+        }
         let started = Instant::now();
         let job = self.job;
         let mut child = match launcher::start(&job, self.payload, &self.stdin) {
             Ok(child) => child,
             Err(error) => {
                 let drained = job.terminate_and_confirm(Duration::from_secs(5)).is_ok();
+                let details = finish_network(self.managed_network, drained);
                 let cleanup_completed = drained && remove_scratch(&self.scratch).is_ok();
                 return Ok(TaskOutcome {
                     pid: None,
@@ -753,7 +866,7 @@ impl PreparedTask for Prepared {
                     elapsed: started.elapsed(),
                     queue_duration: Duration::ZERO,
                     cleanup_completed,
-                    details: json!({"job_drain_confirmed": drained}),
+                    details,
                 });
             }
         };
@@ -815,6 +928,7 @@ impl PreparedTask for Prepared {
             thread::sleep(Duration::from_millis(10));
         };
         let drained = job.terminate_and_confirm(Duration::from_secs(5));
+        let mut details = finish_network(self.managed_network, drained.is_ok());
         drop(job);
         let [out_incomplete, err_incomplete] = if drained.is_err() {
             drain_after_failure([&stdout, &stderr], Duration::from_millis(200))
@@ -853,9 +967,12 @@ impl PreparedTask for Prepared {
                 };
             } else if exceeded.load(Ordering::Acquire) {
                 reason = TerminationReason::OutputLimit;
+            } else if let Some(error) = details["network_proxy_error"].as_str() {
+                reason = TerminationReason::RuntimeError {
+                    message: format!("gateway finish failed: {error}"),
+                };
             }
         }
-        let mut details = json!({"job_drain_confirmed": drained.is_ok()});
         if out_incomplete || err_incomplete {
             details["output_drain_confirmed"] = json!(false);
         }
@@ -878,6 +995,35 @@ impl PreparedTask for Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn termination_ca_is_materialized_in_job_scratch_and_removed() {
+        use hypershell_gateway::managed_proxy::{
+            materialize_ca_file, proxy_environment, ManagedProxyJob,
+        };
+        let profile = include_str!("../../../profiles/windows/network-proxy.toml")
+            .replace("passthrough", "authorized_termination")
+            .replace("l4", "l7");
+        let policy = hypershell_core::policy::v1::PolicyDocumentV1::parse(&profile)
+            .unwrap()
+            .network
+            .unwrap();
+        let job = ManagedProxyJob::prepare_dedicated(&policy, "scratch-ca", false).unwrap();
+        let scratch =
+            std::env::temp_dir().join(format!("hypershell-ca-test-{}", std::process::id()));
+        fs::create_dir(&scratch).unwrap();
+        let path = crate::peer::scratch_ca_path(&scratch);
+        let pem = job.ca_bundle().unwrap();
+        materialize_ca_file(&path, pem).unwrap();
+        let endpoint = serde_json::from_value(job.report()["sandbox_endpoint"].clone()).unwrap();
+        let env = proxy_environment(Some(&path), endpoint);
+        assert!(env
+            .iter()
+            .any(|(key, value)| key == "SSL_CERT_FILE" && value == path.as_os_str()));
+        assert_eq!(fs::read(&path).unwrap(), pem);
+        remove_scratch(&scratch).unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn failed_cleanup_accepts_finished_readers_and_bounds_stalled_ones() {

@@ -40,6 +40,14 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("default", WINDOWS_PROFILE),
     (DEFAULT_PROFILE, WINDOWS_PROFILE),
     (
+        "windows-network-host",
+        include_str!("../../../profiles/windows/network-host.toml"),
+    ),
+    (
+        "windows-network-proxy",
+        include_str!("../../../profiles/windows/network-proxy.toml"),
+    ),
+    (
         "windows-legacy",
         include_str!("../../../profiles/windows/legacy-tool-execution.toml"),
     ),

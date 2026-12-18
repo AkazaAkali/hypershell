@@ -4,15 +4,14 @@ use std::{
     io,
     mem::{size_of, zeroed},
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
-    process::Child,
     ptr, thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
 #[derive(Debug)]
@@ -51,7 +50,7 @@ impl Job {
         Ok(job)
     }
 
-    pub(crate) fn assign(&self, launcher: &Child) -> io::Result<()> {
+    pub(crate) fn assign(&self, launcher: &impl AsRawHandle) -> io::Result<()> {
         // SAFETY: both handles are live for this call.
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), launcher.as_raw_handle()) }
             == 0

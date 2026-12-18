@@ -142,7 +142,13 @@ impl CertIssuer {
         }
         let leaf_key = KeyPair::generate().map_err(|_| CertError)?;
         let mut params = CertificateParams::new(vec![domain.to_string()]).map_err(|_| CertError)?;
+        // Keep a non-empty subject for strict X.509 verifiers. The SAN carries
+        // the requested DNS identity.
         params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Hypershell Gateway");
+        params.use_authority_key_identifier_extension = true;
         let leaf = params
             .signed_by(&leaf_key, &self.ca.cert, &self.ca.key)
             .map_err(|_| CertError)?;
@@ -394,6 +400,11 @@ mod container_tests {
         assert_eq!(svc2.cache_len(), 0, "覆盖清空该容器缓存");
         // 容器隔离：c2 未受 c1 覆盖影响（仍无服务）。
         assert!(holder.service_for("c2").is_none());
+        let leaf = svc.certificate_for("a.example.com").unwrap();
+        let weak = Arc::downgrade(&leaf);
+        drop((leaf, svc, svc2));
+        assert!(holder.remove("c1"));
+        assert!(weak.upgrade().is_none());
     }
 
     // 非法 CA 拒绝（parse_ca 失败 → CaError::Invalid）。

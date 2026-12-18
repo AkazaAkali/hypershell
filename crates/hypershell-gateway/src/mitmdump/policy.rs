@@ -32,11 +32,6 @@ pub(crate) fn policy_json(
     record_allowed: bool,
     container_id: &str,
 ) -> Result<Value, PolicyError> {
-    if network.ingress_default != "deny" {
-        return Err(PolicyError::Unsupported(
-            "managed proxy network requires ingress_default = deny",
-        ));
-    }
     if network.tls.mode != "authorized_termination" {
         return Err(PolicyError::Unsupported(
             "managed proxy network requires TLS authorized_termination",

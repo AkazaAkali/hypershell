@@ -260,6 +260,7 @@ impl PreparedTask for LinuxTask {
 
     fn execute(self: Box<Self>, control: Arc<TaskControl>) -> Result<TaskOutcome, ExecutionError> {
         let control = Arc::new(LaunchControl::for_task(control));
+        let ingress = self.plan.ingress.clone();
         let network_audit_handle = self
             .plan
             .managed_network
@@ -296,6 +297,9 @@ impl PreparedTask for LinuxTask {
             if let Some(setup) = self.report.resource_setup_after_exec() {
                 details["resource_setup"] = setup;
             }
+        }
+        if let Some(history) = ingress {
+            details["network_ingress"] = json!(*history.lock().unwrap());
         }
         details["network_proxy_audit"] = json!(network_audit.entries);
         details["network_proxy_audit_errors"] = json!(network_audit.errors);

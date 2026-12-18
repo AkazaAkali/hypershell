@@ -15,7 +15,7 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 |---|---|
 | Linux AArch64 / x86_64 | User/mount namespaces, optional Landlock, seccomp, cgroup v2; static musl runtime |
 | macOS 26 arm64 | Native Seatbelt runtime |
-| Windows 11 x64 | MXC process containers with launch-time policy; Job Object supervision |
+| Windows 11 x64 | MXC process containers with offline, host or proxy networking and Job Object supervision |
 
 Policy v1 and the controller are shared; each build links its native backend. How every platform maps the shared policy — resource modes, command rules, the Windows MXC mapping — is covered in [platform enforcement](#platform-enforcement).
 
@@ -95,6 +95,8 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
+
+Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
 
 The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).
 

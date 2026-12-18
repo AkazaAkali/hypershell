@@ -67,8 +67,34 @@ pub fn evaluate(
         target_port,
     };
 
+    decide(&req, fc).0
+}
+
+/// Deny rules inspect every answer. An IP allow selects only the matching
+/// addresses, even when several rules share a public audit ID.
+pub(crate) fn evaluate_pinned(
+    req: &RequestMeta<'_>,
+    fc: &FilterConfig,
+) -> (Decision, Vec<std::net::IpAddr>) {
+    let (decision, matched) = decide(req, fc);
+    let mut ips = req.target_ips.to_vec();
+    if let Some(rs) = matched.filter(|rs| rs.host.host_type == HostType::Ip) {
+        ips.retain(|ip| {
+            ruleset_matches(
+                &RequestMeta {
+                    target_ips: std::slice::from_ref(ip),
+                    ..*req
+                },
+                rs,
+            )
+        });
+    }
+    (decision, ips)
+}
+
+fn decide<'a>(req: &RequestMeta<'_>, fc: &'a FilterConfig) -> (Decision, Option<&'a RuleSet>) {
     for rs in &fc.rule_list {
-        if !ruleset_matches(&req, rs) {
+        if !ruleset_matches(req, rs) {
             crate::log_debug!(
                 "filter",
                 "ruleset skipped: name={} prio={}",
@@ -95,12 +121,15 @@ pub fn evaluate(
                         rule_id_dbg,
                         rs.host.prio
                     );
-                    return Decision {
-                        action: Action::Deny,
-                        reason: Reason::BlacklistMatch,
-                        alert: false,
-                        rule_id,
-                    };
+                    return (
+                        Decision {
+                            action: Action::Deny,
+                            reason: Reason::BlacklistMatch,
+                            alert: false,
+                            rule_id,
+                        },
+                        Some(rs),
+                    );
                 }
                 RuleAction::Alert => {
                     crate::log_debug!(
@@ -110,19 +139,22 @@ pub fn evaluate(
                         rule_id_dbg,
                         rs.host.prio
                     );
-                    return Decision {
-                        action: Action::Allow,
-                        reason: Reason::BlacklistMatch,
-                        alert: true,
-                        rule_id,
-                    };
+                    return (
+                        Decision {
+                            action: Action::Allow,
+                            reason: Reason::BlacklistMatch,
+                            alert: true,
+                            rule_id,
+                        },
+                        Some(rs),
+                    );
                 }
                 RuleAction::Allow => {} // 透传。
             }
         }
         // targetrules：首个命中即决策。
         for tr in &rs.targetrules {
-            if !METHOD.matches(&req, Some(&tr.method)) || !URI.matches(&req, Some(&tr.path)) {
+            if !METHOD.matches(req, Some(&tr.method)) || !URI.matches(req, Some(&tr.path)) {
                 continue;
             }
             match tr.action {
@@ -134,12 +166,15 @@ pub fn evaluate(
                         rule_id_dbg,
                         rs.host.prio
                     );
-                    return Decision {
-                        action: Action::Deny,
-                        reason: Reason::BlacklistMatch,
-                        alert: false,
-                        rule_id,
-                    };
+                    return (
+                        Decision {
+                            action: Action::Deny,
+                            reason: Reason::BlacklistMatch,
+                            alert: false,
+                            rule_id,
+                        },
+                        Some(rs),
+                    );
                 }
                 RuleAction::Alert => {
                     crate::log_debug!(
@@ -149,12 +184,15 @@ pub fn evaluate(
                         rule_id_dbg,
                         rs.host.prio
                     );
-                    return Decision {
-                        action: Action::Allow,
-                        reason: Reason::BlacklistMatch,
-                        alert: true,
-                        rule_id,
-                    };
+                    return (
+                        Decision {
+                            action: Action::Allow,
+                            reason: Reason::BlacklistMatch,
+                            alert: true,
+                            rule_id,
+                        },
+                        Some(rs),
+                    );
                 }
                 RuleAction::Allow => {
                     crate::log_debug!(
@@ -164,12 +202,15 @@ pub fn evaluate(
                         rule_id_dbg,
                         rs.host.prio
                     );
-                    return Decision {
-                        action: Action::Allow,
-                        reason: Reason::WhitelistMatch,
-                        alert: false,
-                        rule_id,
-                    };
+                    return (
+                        Decision {
+                            action: Action::Allow,
+                            reason: Reason::WhitelistMatch,
+                            alert: false,
+                            rule_id,
+                        },
+                        Some(rs),
+                    );
                 }
             }
         }
@@ -184,7 +225,7 @@ pub fn evaluate(
 
     // 默认策略（全部规则集未命中——无规则集上下文，rule_id 为 None）。
     crate::log_debug!("filter", "no ruleset hit; default policy applies");
-    match fc.default_policy {
+    let decision = match fc.default_policy {
         Policy::Allow => Decision {
             action: Action::Allow,
             reason: Reason::DefaultPolicy,
@@ -203,7 +244,8 @@ pub fn evaluate(
             alert: true,
             rule_id: None,
         },
-    }
+    };
+    (decision, None)
 }
 
 /// 规则集命中判定（host 与可选端口同时匹配；端口缺省表示任意端口）。
@@ -280,6 +322,7 @@ mod tests {
 
     fn fc(default: Policy, rule_list: Vec<RuleSet>) -> FilterConfig {
         FilterConfig {
+            tls: Default::default(),
             default_policy: default,
             rule_list,
         }
@@ -384,6 +427,30 @@ mod tests {
     }
 
     // host 匹配——type=ip（DNS 预解析 IP 任一命中；CIDR 网段）。
+    #[test]
+    fn pins_only_winning_cidr() {
+        let ips = ["203.0.113.1".parse().unwrap(), "192.0.2.9".parse().unwrap()];
+        let req = RequestMeta {
+            domain: "test.example",
+            method: "CONNECT",
+            url_path: "/",
+            binary_path: None,
+            target_ips: &ips,
+            target_port: 443,
+        };
+        let config = fc(
+            Policy::Deny,
+            vec![mk_ip_ruleset(
+                "192.0.2.0/24",
+                100,
+                vec![t("*", "*", RuleAction::Allow)],
+            )],
+        );
+        let (decision, pinned) = evaluate_pinned(&req, &config);
+        assert_eq!(decision.action, Action::Allow);
+        assert_eq!(pinned, ips[1..]);
+    }
+
     #[test]
     fn host_ip_matching() {
         let _serial = crate::logging::testing::serial_guard();

@@ -306,6 +306,12 @@ fn run_plan_inner(
     let (error_read, error_write) = pipe()?;
     let (ready_read, ready_write) = pipe()?;
     let (go_parent, go_child) = socketpair()?;
+    let (mut ingress_parent, ingress_child) = if plan.ingress.is_some() {
+        let (a, b) = socketpair_type(libc::SOCK_SEQPACKET)?;
+        (Some(a), Some(b))
+    } else {
+        (None, None)
+    };
     let (mut proxy_parent, mut proxy_child) = if plan.managed_network.is_some() {
         let (parent, child) = UnixStream::pair()?;
         parent.set_nonblocking(true)?;
@@ -323,16 +329,18 @@ fn run_plan_inner(
         ready_read.as_raw_fd(),
         go_parent.as_raw_fd(),
     ];
+    parent_close.extend(ingress_parent.iter().map(AsRawFd::as_raw_fd));
     if let Some(proxy_parent) = &proxy_parent {
         parent_close.push(proxy_parent.as_raw_fd());
     }
     parent_close.extend(output.parent_fds());
     let mut signal_mask = SignalMask::block_all()?;
     let cgroup_before_fork = plan.cgroup.is_some()
-        && plan
-            .namespace
-            .as_ref()
-            .is_some_and(|namespace| namespace.private_pid());
+        && (plan.ingress.is_some()
+            || plan
+                .namespace
+                .as_ref()
+                .is_some_and(|namespace| namespace.private_pid()));
     let view = ChildView {
         cgroup_before_fork,
         executable: &plan.executable,
@@ -349,6 +357,7 @@ fn run_plan_inner(
         envp: &envp,
         keep_fds: &keep_fds,
         namespace: plan.namespace.as_ref(),
+        ingress_control: ingress_child.as_ref().map(AsRawFd::as_raw_fd),
         proxy_control: proxy_child.as_ref().map(AsRawFd::as_raw_fd),
         landlock_fd: plan.landlock_fd.as_ref().map(AsRawFd::as_raw_fd),
         seccomp: &plan.seccomp,
@@ -386,6 +395,7 @@ fn run_plan_inner(
     drop(ready_write);
     drop(go_child);
     drop(proxy_child.take());
+    drop(ingress_child);
     if plan.inject_failure == Some(Stage::CgroupAttach) {
         return finish_setup(
             &mut child,
@@ -437,6 +447,7 @@ fn run_plan_inner(
     // Keep the bridge alive until the launcher returns: dropping it stops the
     // connection worker and closes any remaining handoff connections.
     let mut _proxy_bridge = None;
+    let mut _ingress_guard = None;
     loop {
         if let Some(reason) = control.stop_reason() {
             child.kill_and_wait()?;
@@ -543,6 +554,11 @@ fn run_plan_inner(
             }
         }
         if ready && proxy_received && !go_sent {
+            if let (Some(fd), Some(history)) = (ingress_parent.take(), plan.ingress.clone()) {
+                _ingress_guard = Some(crate::network_bridge::ingress::start(
+                    fd, child.pid, history,
+                )?);
+            }
             execution_deadline = timeout
                 .map(|duration| {
                     Instant::now().checked_add(duration).ok_or_else(|| {
@@ -1189,11 +1205,14 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    socketpair_type(libc::SOCK_STREAM)
+}
+fn socketpair_type(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            kind | libc::SOCK_CLOEXEC,
             0,
             fds.as_mut_ptr(),
         )

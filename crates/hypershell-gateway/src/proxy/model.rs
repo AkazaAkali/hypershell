@@ -48,6 +48,7 @@ pub enum Reason {
     LogWriteError,
     TargetTlsError,
     TargetIoError,
+    SniMismatch,
     ConnectionRefused,
     ConnectionTimeout,
     RequestAborted,
@@ -140,6 +141,14 @@ pub struct RuleSet {
     pub port: Option<u16>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    #[default]
+    Terminate,
+    Passthrough,
+}
+
 /// 过滤策略配置（单份结构，交付通道区分两场景）。
 ///
 /// 求值顺序：rule_list 按 `host.prio` **降序**链式遍历——
@@ -149,6 +158,8 @@ pub struct RuleSet {
 /// [`crate::registry::Registry::set_container_config`] 存储时归一化。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterConfig {
+    #[serde(default)]
+    pub tls: TlsMode,
     /// 无规则命中时默认策略。
     pub default_policy: Policy,
     /// 规则集列表（按 host.prio 降序求值）。
@@ -309,6 +320,7 @@ mod tests {
             port: None,
         };
         FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![mk_ruleset(binaryrules)],
         }
@@ -322,6 +334,7 @@ mod tests {
         assert!(entry(3).has_binary_condition());
         // 空列表。
         assert!(!FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![],
         }
@@ -333,6 +346,7 @@ mod tests {
     #[test]
     fn has_ip_condition_host_type() {
         let mk = |host_type: HostType| FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![RuleSet {
                 rule_id: None,
@@ -352,6 +366,7 @@ mod tests {
         assert!(!mk(HostType::Host).has_ip_condition());
         // 空列表。
         assert!(!FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![],
         }
@@ -363,6 +378,7 @@ mod tests {
     #[test]
     fn ruleset_serde_roundtrip() {
         let fc = FilterConfig {
+            tls: Default::default(),
             default_policy: Policy::Deny,
             rule_list: vec![RuleSet {
                 rule_id: Some("rule-md-001".to_string()),

@@ -1,0 +1,53 @@
+version = 1
+
+[metadata]
+name = "windows-network-host"
+description = "Host networking in a Windows MXC sandbox"
+labels = ["windows", "agent"]
+owner = "hypershell"
+
+[runtime]
+backend = "windows.mxc"
+minimum_boundary = "process"
+on_unsupported = "fail"
+required_controls = ["identity", "filesystem"]
+preferred_backends = []
+
+[identity]
+mode = "unprivileged"
+clear_environment = true
+inherit_environment = ["SystemRoot"]
+working_directory = "${WORKSPACE}"
+
+[identity.environment]
+PATHEXT = ".EXE"
+LOCALAPPDATA = "${SANDBOX_TMP}"
+TEMP = "${SANDBOX_TMP}"
+TMP = "${SANDBOX_TMP}"
+
+[filesystem]
+read_only = []
+read_only_if_exists = [
+    "${WORKSPACE}/.git",
+    "${WORKSPACE}/.agents",
+    "${WORKSPACE}/.codex",
+]
+read_write = ["${WORKSPACE}", "${SANDBOX_TMP}"]
+deny = []
+
+# hypershell profile init windows-network-host copies this unrestricted template.
+# Omitting network grants host networking, including loopback and private services.
+# Use windows-network-proxy for selected endpoints or windows-tool-execution for offline jobs.
+
+[resources]
+wall_time = "120s"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+
+[execution]
+process_model = "fresh"
+
+[exec_rules]
+default = "allow"
+allowlist = []
+denylist = []

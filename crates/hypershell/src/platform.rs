@@ -43,7 +43,9 @@ fn native() -> io::Result<Arc<dyn Backend>> {
 
 #[cfg(windows)]
 fn native() -> io::Result<Arc<dyn Backend>> {
-    Ok(Arc::new(hypershell_backend_windows::WindowsBackend))
+    Ok(Arc::new(
+        hypershell_backend_windows::WindowsBackend::default(),
+    ))
 }
 
 fn probe_native(backend: &dyn Backend) -> io::Result<BackendProbe> {

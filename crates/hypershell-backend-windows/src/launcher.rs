@@ -77,6 +77,9 @@ fn relay(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
 }
 
 pub fn run_helper() -> io::Result<()> {
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("proxy")) {
+        return crate::peer::serve();
+    }
     let mut input = io::stdin().lock();
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
@@ -174,6 +177,11 @@ mod tests {
     #[test]
     fn preparation_limits_the_encoded_request_including_json_escapes() {
         let mut request = LaunchRequest {
+            ingress: true,
+            network: crate::network_plan::LaunchNetwork::Proxy {
+                url: "http://127.0.0.1:54321".into(),
+                peer: "test".into(),
+            },
             argv: vec!["test".into()],
             cwd: r"C:\work".into(),
             environment: Vec::new(),
@@ -181,7 +189,11 @@ mod tests {
             read_write: Vec::new(),
             deny: vec![r"C:\work\test".into()],
         };
-        let overhead = encode_request(&request).unwrap().len();
+        let encoded = encode_request(&request).unwrap();
+        let decoded: LaunchRequest = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.ingress);
+        assert_eq!(decoded.network, request.network);
+        let overhead = encoded.len();
         request.deny[0].push_str(&"x".repeat(REQUEST_MAX - 1 - overhead));
         assert_eq!(encode_request(&request).unwrap().len(), REQUEST_MAX - 1);
         request.deny[0].push('x');

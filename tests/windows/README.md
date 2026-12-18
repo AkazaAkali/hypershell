@@ -136,3 +136,27 @@ descriptors match exactly before and after the test. The Win11 26H2 VM passed
 this test with a clean journal and no disposable account left. This does
 not qualify an installed CLI, interrupted file-ACL recovery, or a host
 without MXC.
+
+## MXC network acceptance
+
+On Windows 11 x64 with PSEC, use a Python installation with requests, inbox curl.exe and working HTTPS to example.com and example.org. Run both shells against the matching wheel and runtime.
+
+```powershell
+python tests/windows/smoke.py --runtime $runtime --sdk --require-network
+python tests/windows/smoke.py --runtime $runtime --sdk --require-network --powershell (Get-Command pwsh.exe).Source
+```
+
+To use your own endpoints, append `--network-target one.example.net --network-denied two.example.net` to both commands, substituting two distinct public DNS names. Both must resolve on the controller and serve trusted HTTPS on port 443. The primary must return 200 for GET / without redirecting. The second is denied by the primary policy and allowed by the concurrent job, which denies the primary. The direct socket check uses an address resolved by the controller.
+
+With `--sdk`, verify dedicated listener attribution, the TLS mode, a null CA path for passthrough, a populated path for termination and the denial reasons in the audit. A passing test does not establish caller identity for local host processes. Windows PSEC acceptance is pending.
+
+The UDP checks need a routed IPv4 interface with UDP ports 53 and 853 free. They verify delivery from the host first and then require that no sandbox datagram arrives. Windows may report a successful send even when WFP drops the packet.
+
+Check offline and host access, proxy-only loopback, direct socket error 10013, direct TCP/UDP denial on ports 53 and 853 (system DNS is inherited and logged separately), CONNECT status and audit, SNI mismatch, concurrent policies, method/path filtering, trust failure and cleanup. Record the PowerShell 5.1 auto-proxy result. CLI coverage runs without the wheel when omitting `--sdk`.
+
+### Shared gateway checks
+
+1. Hold two concurrent proxy jobs open in **one controller process**. Verify the same `gateway_instance`, distinct ports, one gateway.exe child, and successful requests through each assigned port. Try the opposite port from each container and require WFP denial. From the host, send CONNECT to the shared default listener and expect HTTP 503.
+2. In offline and proxy modes, run a TCP listener for each ingress setting. Test from a private LAN peer and from host loopback. Allow should admit the LAN peer only. Offline deny should block both. Verify that proxy policies with deny or omitted ingress fail before launch. Check that `mxc_ingress` matches `network_ingress` on successful launches. Use host mode as a positive control.
+3. Stop gateway.exe during concurrent jobs. Verify failed connections and `network_proxy_error`, then a fresh identity on the next prepare. Check that the gateway process, temporary directory and AppContainer profile disappear on normal controller exit. After a forced exit check stale cleanup on restart.
+4. On Windows 11 24H2 or later repeat with 1, 4 and 16 active jobs before and after the change. With the Python SDK installed, run `python tests/windows/smoke.py --runtime $runtime --measure-gateway` against each binary. This uses one stdio client per batch and invokes `tools/measure-windows-gateway-memory.ps1` after all jobs connect. Compare combined private bytes and working sets against the reported 184% increase, recording the OS build and workload. Expect one gateway and a small incremental cost per job.

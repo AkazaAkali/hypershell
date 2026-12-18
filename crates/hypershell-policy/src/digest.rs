@@ -116,7 +116,7 @@ mod tests {
             ),
             (
                 include_str!("../../../profiles/windows/tool-execution.toml"),
-                "ecb716187490535942efe016643bd4a40983f5e46a70c9829685a84652fde63f",
+                "94a297373d0823a9f5511bce8197d88034c87d4ff658c29c7de6e6ef489da09d",
             ),
         ] {
             let mut table: toml::Table = source.parse().unwrap();

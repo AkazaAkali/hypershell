@@ -22,6 +22,7 @@ use hypershell_gateway::server::{serve, ServeContext};
 
 fn fc(whitelist_domain: &str) -> FilterConfig {
     FilterConfig {
+        tls: Default::default(),
         default_policy: Policy::Deny,
         rule_list: vec![RuleSet {
             rule_id: Some("e2e-allow-rule".to_string()),
@@ -1101,6 +1102,9 @@ async fn case_e2e15_no_ca_plain_serves_tls_rejected() {
 // 故单测试内串联）。
 #[tokio::test]
 async fn e2e_full_chain_all() {
+    tokio::time::timeout(Duration::from_secs(10), case_connect_passthrough())
+        .await
+        .unwrap();
     case_e2e_deny_returns_403().await;
     case_e2e_target_failure_returns_502().await;
     case_e2e_config_missing_returns_503().await;
@@ -1117,4 +1121,109 @@ async fn e2e_full_chain_all() {
     case_e2e13_mixed_protocol_same_port().await;
     case_e2e14_plain_upgrade_tunnel().await;
     case_e2e15_no_ca_plain_serves_tls_rejected().await;
+}
+async fn case_connect_passthrough() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (port, registry, capture) = setup("localhost").await;
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = target.local_addr().unwrap().port();
+    let mut config = fc("localhost");
+    config.tls = hypershell_gateway::TlsMode::Passthrough;
+    config.rule_list[0].port = Some(destination);
+    registry.set_container_config("c-test", config).unwrap();
+    let task = tokio::spawn(async move {
+        let (stream, _) = target.accept().await.unwrap();
+        let mut tls = e2e_ca_target_acceptor("localhost")
+            .accept(stream)
+            .await
+            .unwrap();
+        let mut buf = [0; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        tls.write_all(b"pong").await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+    for (name, dst) in [
+        ("localhost", 0),
+        ("wrong.example", destination),
+        ("localhost", destination),
+    ] {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let dst = if dst == 0 {
+            if destination == 443 {
+                444
+            } else {
+                443
+            }
+        } else {
+            dst
+        };
+        tcp.write_all(
+            format!("CONNECT LOCALHOST.:{dst} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tcp.read_u8().await.unwrap());
+        }
+        if dst != destination {
+            assert!(head.starts_with(b"HTTP/1.1 403"));
+            continue;
+        }
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(client_roots())
+            .with_no_client_auth();
+        let handshake = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name.try_into().unwrap(), tcp)
+            .await;
+        if name != "localhost" {
+            assert!(handshake.is_err());
+            continue;
+        }
+        let mut tls = handshake.unwrap();
+        tls.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+    }
+    task.await.unwrap();
+    // Invalid DNS input fails locally and deterministically, without a public resolver.
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tcp.write_all(b"CONNECT invalid\0host:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    tcp.read_to_string(&mut response).await.unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 502 Bad Gateway"),
+        "{response}"
+    );
+
+    let entries: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter_map(|e| e.audit.clone())
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert!(entries
+        .iter()
+        .all(|e| e.method == "CONNECT" && e.url_path.is_empty()));
+    assert_eq!(entries[0].action, Action::Deny);
+    assert!(entries[0]
+        .target_ip
+        .as_deref()
+        .unwrap()
+        .contains("127.0.0.1"));
+    assert_eq!(entries[1].reason, Reason::SniMismatch);
+    assert!(entries[1].target_ip.is_some());
+    assert_eq!(entries[2].status_code, 200);
+    assert_eq!(entries[2].target_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(entries[3].reason, Reason::DnsResolveError);
+    drop(capture);
 }

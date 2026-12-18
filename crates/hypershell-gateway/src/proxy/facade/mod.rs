@@ -303,6 +303,44 @@ pub fn proxy_init(config: &ProxyConfig) -> Result<(), ProxyInitError> {
     Ok(())
 }
 
+struct GatewayRuntime {
+    handle: tokio::runtime::Handle,
+    context: Arc<crate::server::ServeContext>,
+}
+
+static GATEWAY: std::sync::OnceLock<GatewayRuntime> = std::sync::OnceLock::new();
+
+#[derive(Debug)]
+pub struct ListenerHandle(tokio::sync::watch::Sender<()>);
+
+impl Drop for ListenerHandle {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Register and serve the socket on the original gateway runtime, even from a synchronous caller.
+pub fn spawn_listener(listener: std::net::TcpListener) -> std::io::Result<ListenerHandle> {
+    let gateway = GATEWAY
+        .get()
+        .ok_or_else(|| std::io::Error::other("gateway not initialized"))?;
+    let ctx = Arc::clone(&gateway.context);
+    listener.set_nonblocking(true)?;
+    let listener = {
+        let _entered = gateway.handle.enter();
+        tokio::net::TcpListener::from_std(listener)?
+    };
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    gateway.handle.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => (),
+            _ = crate::server::serve(listener,ctx) => (),
+        }
+    });
+    Ok(ListenerHandle(tx))
+}
+
 /// spawn serve 任务（共享生产组件单例装配）。
 fn spawn_serve(
     forward_listener: tokio::net::TcpListener,
@@ -318,6 +356,10 @@ fn spawn_serve(
     let serve_ctx = crate::server::ServeContext::new(registry, cert_services, connector);
     let ctx = Arc::new(serve_ctx);
     let _ = SERVE_CONTEXT.set(Arc::clone(&ctx));
+    let _ = GATEWAY.set(GatewayRuntime {
+        handle: tokio::runtime::Handle::current(),
+        context: ctx.clone(),
+    });
     tokio::spawn(async move {
         crate::server::serve(forward_listener, ctx).await;
     });
@@ -351,6 +393,14 @@ fn map_forward_bind(e: std::io::Error) -> ProxyInitError {
 /// 保证；default_policy 取值由类型系统保证。
 pub(crate) fn validate_filter_config(fc: &FilterConfig) -> Result<(), ConfigError> {
     for rs in &fc.rule_list {
+        if fc.tls == crate::TlsMode::Passthrough
+            && rs
+                .targetrules
+                .iter()
+                .any(|t| t.method != "*" || t.path != "*")
+        {
+            return Err(ConfigError::Format);
+        }
         validate_ruleset(rs)?;
     }
     Ok(())
@@ -435,7 +485,9 @@ fn load_upstream_roots() -> Result<rustls::RootCertStore, String> {
     if count == 0 && crate::ca_bundle::has_explicit_upstream_ca_config() {
         return Err("no valid upstream CA certificate".to_string());
     }
-    if count == 0 {
+    #[cfg(windows)]
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
         crate::log_warn!(
             "facade",
             "no upstream CA certificates are available; TLS target verification will fail closed"
@@ -574,6 +626,17 @@ mod tests {
     // 规则集校验：name 空 / host 字段缺失或非法 / 规则 glob 多星
     // → Format；合法结构通过；port 类型由结构体保证。
     #[test]
+    fn passthrough_rejects_http_constraints() {
+        let mut config = FilterConfig {
+            tls: crate::TlsMode::Passthrough,
+            default_policy: crate::Policy::Deny,
+            rule_list: vec![rs_host("api", "example.com", "GET", "/")],
+        };
+        assert!(validate_filter_config(&config).is_err());
+        config.rule_list[0] = rs_host("api", "example.com", "*", "*");
+        assert!(validate_filter_config(&config).is_ok());
+    }
+    #[test]
     fn ruleset_validation_rules() {
         // 合法：host 型完整结构。
         let ok = RuleSet {
@@ -621,6 +684,29 @@ mod tests {
             action: RuleAction::Deny,
         }];
         assert_eq!(validate_ruleset(&bad_bin), Err(ConfigError::Format));
+    }
+
+    #[test]
+    fn explicit_upstream_ca_is_trusted() {
+        let _serial = crate::logging::testing::serial_guard();
+        let dir = crate::test_support::TempDir::new().unwrap();
+        let path = dir.path().join("root.pem");
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        std::fs::write(&path, cert.pem()).unwrap();
+        let previous = std::env::var_os("HYPERSHELL_UPSTREAM_CA");
+        std::env::set_var("HYPERSHELL_UPSTREAM_CA", &path);
+        let result = load_upstream_roots();
+        match previous {
+            Some(value) => std::env::set_var("HYPERSHELL_UPSTREAM_CA", value),
+            None => std::env::remove_var("HYPERSHELL_UPSTREAM_CA"),
+        }
+        let mut expected = rustls::RootCertStore::empty();
+        expected.add(cert.der().clone()).unwrap();
+        assert!(result.unwrap().roots.contains(&expected.roots[0]));
     }
 
     #[test]

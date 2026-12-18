@@ -47,6 +47,8 @@ pub struct CapabilityRequirements {
     #[serde(default)]
     pub landlock: LandlockMode,
     pub net_mode: NetMode,
+    #[serde(default)]
+    pub ingress: bool,
     pub supervisor_required: bool,
     pub degrade_allow: Vec<Degrade>,
 }
@@ -57,6 +59,7 @@ impl CapabilityRequirements {
             abi_required: 1,
             landlock: LandlockMode::Auto,
             net_mode,
+            ingress: false,
             supervisor_required: false,
             degrade_allow: Vec::new(),
         }

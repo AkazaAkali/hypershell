@@ -51,6 +51,7 @@ action = "errno"
 notify = []
 
 [network]
+# Set ingress_default = "allow" with private process_view to publish TCP listeners on host loopback.
 ingress_default = "deny"
 dns = "deny"
 allow_private_destinations = false
