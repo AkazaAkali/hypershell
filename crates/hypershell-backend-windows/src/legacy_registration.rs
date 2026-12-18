@@ -5,12 +5,13 @@
 
 use crate::{
     legacy_file_plan::{
-        PinnedRegistrationObject, VerifiedObject, inspect_registration_object,
-        pin_registration_object, registration_program_outside_workspace, same_local_path,
+        inspect_registration_object, pin_caller_workspace, pin_registration_object,
+        pin_trusted_image, registration_program_outside_workspace, same_local_path, FileIdentity,
+        PinnedRegistrationObject,
     },
-    legacy_journal_dir::{TrustedJournalDir, verify_record_security},
-    legacy_journal_io::{JournalOpen, open_registration_record},
-    legacy_run_request::{RunIntent, valid_registration_id},
+    legacy_journal_dir::{verify_record_security, TrustedJournalDir},
+    legacy_journal_io::{open_registration_record, JournalOpen},
+    legacy_run_request::{valid_registration_id, RunIntent},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,32 +39,40 @@ const MAX_RECORD: u64 = 4096;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ObjectId {
-    volume_serial: u32,
-    file_index: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Registration {
     version: u8,
     id: String,
     generation: u64,
     policy_hash: String,
     program: PathBuf,
-    program_id: ObjectId,
+    program_id: FileIdentity,
     workspace: PathBuf,
-    workspace_id: ObjectId,
+    workspace_id: FileIdentity,
     workspace_parent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     python: Option<RegisteredProgram>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<RegisteredGit>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegisteredGit {
+    cmd_git: FileIdentity,
+    native_git: FileIdentity,
+    bash: FileIdentity,
+}
+
+struct PinnedGit {
+    root: PathBuf,
+    programs: [PinnedRegistrationObject; 3],
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RegisteredProgram {
     path: PathBuf,
-    identity: ObjectId,
+    identity: FileIdentity,
 }
 
 pub(crate) struct RegisteredIntent {
@@ -73,7 +82,8 @@ pub(crate) struct RegisteredIntent {
     policy_hash: String,
     generation: u64,
     program: PathBuf,
-    _program: PinnedRegistrationObject,
+    _program: Option<PinnedRegistrationObject>,
+    git: Option<PinnedGit>,
     _workspace: PinnedRegistrationObject,
     args: Vec<OsString>,
 }
@@ -86,30 +96,65 @@ fn deny(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-fn observe(path: &Path, is_directory: bool) -> io::Result<ObjectId> {
+fn observe(path: &Path, is_directory: bool) -> io::Result<FileIdentity> {
     let object = inspect_registration_object(path).map_err(io::Error::other)?;
     if object.directory != is_directory {
         return Err(deny(
             "registered executable/workspace has the wrong object type",
         ));
     }
-    Ok(object_id(&object))
+    Ok(object.identity)
 }
 
-fn object_id(object: &VerifiedObject) -> ObjectId {
-    ObjectId {
-        volume_serial: object.identity.volume_serial,
-        file_index: object.identity.file_index,
-    }
-}
-
-impl ObjectId {
+impl FileIdentity {
     fn pin(&self, path: &Path, directory: bool) -> io::Result<PinnedRegistrationObject> {
         let pin = pin_registration_object(path, directory).map_err(io::Error::other)?;
-        if object_id(&pin.object) != *self {
+        if pin.object.identity != *self {
             return Err(deny("Legacy registered path identity changed"));
         }
         Ok(pin)
+    }
+}
+
+impl RegisteredGit {
+    fn root() -> io::Result<PathBuf> {
+        Ok(crate::legacy_installation::program_files()?.join("Git"))
+    }
+
+    fn paths(root: &Path) -> [PathBuf; 3] {
+        [
+            root.join(r"cmd\git.exe"),
+            root.join(r"mingw64\bin\git.exe"),
+            root.join(r"usr\bin\bash.exe"),
+        ]
+    }
+
+    fn pin(&self) -> io::Result<PinnedGit> {
+        let git = PinnedGit::open()?;
+        if git.identities() != *self {
+            return Err(deny("Legacy registered Git executable identity changed"));
+        }
+        Ok(git)
+    }
+}
+
+impl PinnedGit {
+    fn open() -> io::Result<Self> {
+        let root = RegisteredGit::root()?;
+        let [cmd, native, bash] = RegisteredGit::paths(&root).map(|path| pin_trusted_image(&path));
+        Ok(Self {
+            root,
+            programs: [cmd?, native?, bash?],
+        })
+    }
+
+    fn identities(&self) -> RegisteredGit {
+        let [cmd_git, native_git, bash] = self.programs.each_ref().map(|p| p.object.identity);
+        RegisteredGit {
+            cmd_git,
+            native_git,
+            bash,
+        }
     }
 }
 
@@ -130,6 +175,7 @@ impl Registration {
             workspace_id: observe(&approved_parent, true)?,
             workspace_parent: true,
             python: None,
+            git: None,
             program,
             workspace: approved_parent,
         };
@@ -142,6 +188,13 @@ impl Registration {
             identity: observe(&path, false)?,
             path,
         });
+        self.encode()?;
+        Ok(self)
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn with_git(mut self) -> io::Result<Self> {
+        self.git = Some(PinnedGit::open()?.identities());
         self.encode()?;
         Ok(self)
     }
@@ -180,6 +233,21 @@ impl Registration {
         {
             return Err(invalid("invalid Legacy registration"));
         }
+        if let Some(git) = &self.git {
+            let paths = RegisteredGit::paths(&RegisteredGit::root()?);
+            for (path, identity) in paths.iter().zip([&git.cmd_git, &git.native_git, &git.bash]) {
+                if !self.checked_executable(path)?
+                    || identity.file_index == 0
+                    || identity == &self.program_id
+                    || self
+                        .python
+                        .as_ref()
+                        .is_some_and(|python| &python.identity == identity)
+                {
+                    return Err(invalid("invalid Legacy Git registration"));
+                }
+            }
+        }
         let bytes = serde_json::to_vec(self)
             .map_err(|_| invalid("invalid Legacy registration serialization"))?;
         if bytes.len() as u64 > MAX_RECORD {
@@ -214,6 +282,7 @@ impl Registration {
         if parent.object.identity.volume_serial != root.volume_serial() {
             return Err(deny("scoped Legacy installed path identity changed"));
         }
+        let _git = record.git.as_ref().map(RegisteredGit::pin).transpose()?;
         if let Some(python) = record.python {
             python.identity.pin(&python.path, false)?;
         }
@@ -225,17 +294,9 @@ impl Registration {
         root: &TrustedJournalDir,
         workspace: &Path,
         caller: &[u8; 28],
-    ) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
+    ) -> io::Result<PinnedRegistrationObject> {
         let (_file, record) = Self::read(root)?;
-        crate::legacy_file_plan::pin_caller_workspace(
-            workspace,
-            &record.workspace,
-            crate::legacy_file_plan::FileIdentity {
-                volume_serial: record.workspace_id.volume_serial,
-                file_index: record.workspace_id.file_index,
-            },
-            caller,
-        )
+        pin_caller_workspace(workspace, &record.workspace, record.workspace_id, caller)
     }
 
     fn read(root: &TrustedJournalDir) -> io::Result<(File, Self)> {
@@ -244,6 +305,31 @@ impl Registration {
         let mut bytes = Vec::new();
         (&mut record).take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
         Ok((record, Self::decode(&bytes)?))
+    }
+
+    fn select_program(
+        &self,
+        claim: &Path,
+        git: Option<&PinnedGit>,
+    ) -> io::Result<(PathBuf, Option<PinnedRegistrationObject>)> {
+        let shell = (&self.program, &self.program_id);
+        let python = self.python.as_ref().map(|p| (&p.path, &p.identity));
+        for (path, identity) in std::iter::once(shell).chain(python) {
+            if same_local_path(claim, path)? {
+                return Ok((path.clone(), Some(identity.pin(path, false)?)));
+            }
+        }
+        // Git images are already held for the entire job, including nested launches.
+        if let Some(git) = git {
+            for image in &git.programs {
+                if same_local_path(claim, &image.object.path)? {
+                    return Ok((image.object.path.clone(), None));
+                }
+            }
+        }
+        Err(deny(
+            "Legacy process launch refused an unregistered executable",
+        ))
     }
 
     pub(crate) fn persist(&self, root: &TrustedJournalDir) -> io::Result<()> {
@@ -273,24 +359,16 @@ impl RegisteredIntent {
         }
         let binding = &intent.trial;
         let claim = Path::new(&binding.program);
-        let (path, identity) = if same_local_path(claim, &registration.program)? {
-            (registration.program, registration.program_id)
-        } else {
-            let unregistered = || deny("Legacy process launch refused an unregistered executable");
-            let python = registration.python.ok_or_else(unregistered)?;
-            if !same_local_path(claim, &python.path)? {
-                return Err(unregistered());
-            }
-            (python.path, python.identity)
-        };
-        let program = identity.pin(&path, false)?;
-        let workspace = crate::legacy_file_plan::pin_caller_workspace(
+        let git = registration
+            .git
+            .as_ref()
+            .map(RegisteredGit::pin)
+            .transpose()?;
+        let (path, program) = registration.select_program(claim, git.as_ref())?;
+        let workspace = pin_caller_workspace(
             Path::new(&binding.workspace),
             &registration.workspace,
-            crate::legacy_file_plan::FileIdentity {
-                volume_serial: registration.workspace_id.volume_serial,
-                file_index: registration.workspace_id.file_index,
-            },
+            registration.workspace_id,
             caller,
         )?;
         Ok(Self {
@@ -299,6 +377,7 @@ impl RegisteredIntent {
             generation: registration.generation,
             program: path,
             _program: program,
+            git,
             _workspace: workspace,
             args: intent.args.iter().map(OsString::from).collect(),
         })
@@ -352,12 +431,16 @@ impl RegisteredIntent {
     }
 
     #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn git_root(&self) -> Option<&Path> {
+        self.git.as_ref().map(|git| git.root.as_path())
+    }
+
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn workspace_pin(&self) -> std::os::windows::io::BorrowedHandle<'_> {
         self._workspace.handle()
     }
 
-    pub(crate) fn workspace_identity(&self) -> crate::legacy_file_plan::FileIdentity {
+    pub(crate) fn workspace_identity(&self) -> FileIdentity {
         self._workspace.object.identity
     }
 

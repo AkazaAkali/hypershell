@@ -36,7 +36,7 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 ## 命令权限
 
-Linux、macOS 和 Windows 的内置默认 profile 都包含 `[exec_rules]`。默认动作为 `allow`，Windows 模板另有直接调用的拒绝规则。文件系统和进程隔离照常生效。可用 `hypershell profile show default` 查看模板，或用 `hypershell profile init my-agent` 创建可编辑的副本。
+Linux、macOS 和 Windows 的内置默认 profile 都包含 `[exec_rules]`。默认动作为 `allow`。各平台的默认模板会拒绝直接提交的 `git reset --hard`、`git clean -fdx`、`git stash drop` 和 `git stash clear`。默认规则还覆盖 Git credential 操作和 terraform、terragrunt、pulumi、cdk 的 destroy 子命令。Windows 的 MXC 和 Legacy 模板还会拒绝 `cmd /c echo hi`。文件系统和进程隔离照常生效。可用 `hypershell profile show default` 查看模板，或用 `hypershell profile init my-agent` 创建可编辑的副本。
 
 `[exec_rules]` 检查通过 CLI `run` 或 IPC `job.run` 提交的外层 `argv`。`[execution]` 继续配置任务的启动和运行选项。`allowlist` 和 `denylist` 里的每条规则是 TOML 字符串数组，程序名和各个参数分别占一个元素。Claude Code 的 `Bash(git push *)` 规则在 HyperShell 中写作 `["git", "push", "*"]`。
 
@@ -63,6 +63,10 @@ denylist = [["git", "push", "*"]]
 >
 > 使用无效配置执行 `hypershell run --profile ...` 时，会在启动目标命令前报错并以退出码 `126` 结束。可先用 `hypershell profile validate NAME_OR_PATH` 定位错误；校验失败同样返回 `126`。通过 `serve --stdio` 注册时，仅本次 `policy.register` 请求失败（`policy_invalid`），服务继续运行。错误配置不会被忽略，也不会自动换成放行策略。
 
+默认配置也列出固定脚本参数，例如 `["bash", "-c", "git clean -fdx"]`。规则不解析 Shell，不会自动检查子进程的参数。额外空格、路径、变量和组合命令都可能使脚本不再匹配。不要依赖这些规则保护已授权写入的文件。
+
+可写授权会检查解析后的路径。文件系统根目录、当前宿主账户的主目录及其祖先不能作为整棵可写目录授权。请将工作区和额外写入授权限定在具体子目录。
+
 通过准入检查的命令继续进入沙箱。沙箱内的文件、网络和进程权限由平台后端约束。脚本内容和解释器内部命令由对应程序处理，IPC 的 Python `code`、`path` 和 `call` 继续按 Python 任务处理。接入 Agent 时，由可信宿主选择并绑定 profile，Agent 提交命令和参数。权限规则参与 `document_hash`，后端有效策略摘要继续使用后端约束。
 
 ### Linux、macOS 和 Windows 配置示例
@@ -71,7 +75,7 @@ denylist = [["git", "push", "*"]]
 
 在拒绝名单中，`["git", "push", "*"]` 匹配 `/usr/bin/git push origin main`。`git --no-pager push origin main` 仍因参数顺序不同而不匹配。若添加前置通配符，例如 `["git", "*", "push", "*"]`，它也可能匹配 `git branch push` 等参数序列。
 
-将对应平台的示例替换到完整 profile 的 `[exec_rules]` 表中，然后用 `hypershell profile validate NAME_OR_PATH` 校验配置。Windows 默认模板包含少量直接调用的拒绝规则。
+将对应平台的示例替换到完整 profile 的 `[exec_rules]` 表中，然后用 `hypershell profile validate NAME_OR_PATH` 校验配置。示例会替换模板内置的命令规则。
 
 #### Linux 和 macOS
 
@@ -229,6 +233,8 @@ Linux 目前仅支持目录级拒绝，准备时发现已存在的目标为非�
 ### Windows glob 拒绝规则
 
 仅 `windows.mxc` 的 `filesystem.deny` 支持 glob。Job 追加规则时须使用本地盘符绝对路径，Profile 还可使用受信任的路径变量。`read_only`、`read_only_if_exists` 和 `read_write` 均不接受通配符，包括以路径变量开头的授权。
+
+Windows MXC 和 macOS Seatbelt 的 `filesystem.read_write_files_if_exists` 为工作区内已存在的普通文件声明精确读写授权。目标缺失、为目录或为符号链接时跳过。后端在下发授权前拒绝重解析点路径和存在多个硬链接的目标。默认工具配置将工作区内的 `.git` 作为普通可写目录。任务可以修改配置、写入 hooks 或删除整个仓库元数据。宿主后续执行 Git 时可能自动运行任务写入的 hooks，或通过 config 中的 credential.helper、core.fsmonitor、core.pager 等配置启动宿主进程。这些操作可能使用宿主用户权限，命令准入规则及沙箱内 Git 的隔离设置无法阻止这种延迟执行。对不可信任务，使用一次性工作副本，并在宿主执行 Git 前审查仓库元数据。Windows 仍保护工作区根目录中的 `.agents` 和 `.codex`。
 
 `*` 匹配单个路径组件内的零个或多个字符，`?` 匹配一个字符，独立的 `**` 匹配零层或多层路径组件。方括号按字面匹配。首个含通配符的组件之前的路径按文件系统规则查找，从该组件起按 Windows 序号规则忽略大小写比较。
 

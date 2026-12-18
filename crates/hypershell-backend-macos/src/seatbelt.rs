@@ -165,6 +165,23 @@ impl LaunchPlan {
                 .collect()
         };
         let readonly = canonicalize(filesystem.readonly())?;
+        for path in filesystem.optional_writable_files() {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = fs::symlink_metadata(path)?;
+            let workspace = job.snapshot.workspace_root();
+            let relative = path.strip_prefix(workspace).map_err(|_| {
+                invalid("filesystem.read_write_files_if_exists requires a workspace file")
+            })?;
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || fs::canonicalize(path)? != fs::canonicalize(workspace)?.join(relative)
+            {
+                return Err(invalid(
+                    "filesystem.read_write_files_if_exists requires a regular, singly linked workspace file with no symlinks below the workspace root",
+                ));
+            }
+        }
         let writable = canonicalize(filesystem.writable())?;
         let mut deny: Vec<_> = filesystem
             .deny()

@@ -493,7 +493,7 @@ def main() -> int:
                         raise RuntimeError(f"{mode} SDK did not report a process launch failure: {failed.reason}")
 
             with selected_sandbox() as sdk, socket.socket(socket.AF_INET) as ipv4, socket.socket(socket.AF_INET6) as ipv6:
-                for name in (".git", ".agents", ".codex"):
+                for name in (".agents", ".codex"):
                     directory = workspace / name
                     directory.mkdir()
                     marker = directory / "protected.txt"

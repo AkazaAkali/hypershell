@@ -87,4 +87,52 @@ emergency_action = "terminate"
 [exec_rules]
 default = "allow"
 allowlist = []
-denylist = []
+denylist = [
+    # Direct command arguments. Bare executables match by file name.
+    ["git", "credential", "fill", "*"],
+    ["git.exe", "credential", "fill", "*"],
+    ["git", "credential", "approve", "*"],
+    ["git.exe", "credential", "approve", "*"],
+    ["git", "credential", "reject", "*"],
+    ["git.exe", "credential", "reject", "*"],
+    ["git", "credential-cache", "store", "*"],
+    ["git.exe", "credential-cache", "store", "*"],
+    ["git", "reset", "--hard", "*"],
+    ["git.exe", "reset", "--hard", "*"],
+    ["git", "clean", "-fdx", "*"],
+    ["git.exe", "clean", "-fdx", "*"],
+    ["git", "stash", "drop", "*"],
+    ["git.exe", "stash", "drop", "*"],
+    ["git", "stash", "clear"],
+    ["git.exe", "stash", "clear"],
+    ["terraform", "destroy", "*"],
+    ["terragrunt", "destroy", "*"],
+    ["pulumi", "destroy", "*"],
+    ["cdk", "destroy", "*"],
+
+    # Fixed Bash -c and -lc script arguments.
+    ["bash", "-c", "git credential fill"],
+    ["bash", "-c", "git credential approve"],
+    ["bash", "-c", "git credential reject"],
+    ["bash", "-c", "git credential-cache store"],
+    ["bash", "-c", "git reset --hard"],
+    ["bash", "-c", "git clean -fdx"],
+    ["bash", "-c", "git stash drop"],
+    ["bash", "-c", "git stash clear"],
+    ["bash", "-c", "terraform destroy"],
+    ["bash", "-c", "terragrunt destroy"],
+    ["bash", "-c", "pulumi destroy"],
+    ["bash", "-c", "cdk destroy"],
+    ["bash", "-lc", "git credential fill"],
+    ["bash", "-lc", "git credential approve"],
+    ["bash", "-lc", "git credential reject"],
+    ["bash", "-lc", "git credential-cache store"],
+    ["bash", "-lc", "git reset --hard"],
+    ["bash", "-lc", "git clean -fdx"],
+    ["bash", "-lc", "git stash drop"],
+    ["bash", "-lc", "git stash clear"],
+    ["bash", "-lc", "terraform destroy"],
+    ["bash", "-lc", "terragrunt destroy"],
+    ["bash", "-lc", "pulumi destroy"],
+    ["bash", "-lc", "cdk destroy"],
+]

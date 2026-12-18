@@ -238,6 +238,32 @@ fn windows_path(
     text(path.as_os_str())
 }
 
+fn validate_optional_writable_file(path: &Path) -> Result<(), ExecutionError> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+
+    let rejected = || ExecutionError::Unsupported(format!(
+        "filesystem.read_write_files_if_exists requires a regular, singly linked file with no reparse-point ancestors: {}",
+        path.display()
+    ));
+    for component in path.ancestors() {
+        if fs::symlink_metadata(component)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(rejected());
+        }
+    }
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if !file.metadata()?.is_file() || info.nNumberOfLinks != 1 {
+        return Err(rejected());
+    }
+    Ok(())
+}
+
 // MXC can let a more specific grant override a deny on its parent.
 struct GrantFilter<'a> {
     glob_roots: &'a BTreeSet<PathBuf>,
@@ -477,6 +503,9 @@ impl Backend for WindowsBackend {
             }
             deny.sort_unstable();
             deny.dedup();
+        }
+        for path in fs.optional_writable_files() {
+            validate_optional_writable_file(path)?;
         }
         let mut grants = GrantFilter {
             glob_roots: &glob_roots,

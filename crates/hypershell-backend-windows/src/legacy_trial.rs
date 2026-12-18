@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+        Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
     },
     System::StationsAndDesktops::{
         CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
-        GetProcessWindowStation, HDESK, HWINSTA, SetProcessWindowStation,
+        GetProcessWindowStation, SetProcessWindowStation, HDESK, HWINSTA,
     },
 };
 
@@ -59,18 +59,25 @@ impl TrialLimits {
     }
 }
 
-const RESULT_MAGIC: &[u8; 8] = b"HSLRES3\0";
-const HEADER: usize = 28;
+const RESULT_MAGIC: &[u8; 8] = b"HSLRES4\0";
+const HEADER: usize = 36;
+const SHARED_CLEANUP_PENDING: u32 = 1 << 31;
 
 pub(crate) struct TrialResult {
     pub kind: u32,
+    pub pending_shared_cleanup: bool,
     pub code: u32,
     pub pid: Option<u32>,
+    pub queue_duration: Duration,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
 
-pub(crate) fn reply(run: CapturedRun) -> Vec<u8> {
+pub(crate) fn reply(
+    run: CapturedRun,
+    pending_shared_cleanup: bool,
+    queue_duration: Duration,
+) -> Vec<u8> {
     use crate::legacy_run_guard::CapturedExit::*;
     let (kind, code): (u32, u32) = match run.status {
         Exited(code) => (0, code),
@@ -81,10 +88,16 @@ pub(crate) fn reply(run: CapturedRun) -> Vec<u8> {
     let mut frame = Vec::with_capacity(HEADER + run.stdout.len() + run.stderr.len());
     frame.extend_from_slice(RESULT_MAGIC);
     frame.extend_from_slice(&code.to_le_bytes());
-    frame.extend_from_slice(&kind.to_le_bytes());
+    let flags = if pending_shared_cleanup {
+        SHARED_CLEANUP_PENDING
+    } else {
+        0
+    };
+    frame.extend_from_slice(&(kind | flags).to_le_bytes());
     frame.extend_from_slice(&run.pid.to_le_bytes());
     frame.extend_from_slice(&(run.stdout.len() as u32).to_le_bytes());
     frame.extend_from_slice(&(run.stderr.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&(queue_duration.as_millis() as u64).to_le_bytes());
     frame.extend_from_slice(&run.stdout);
     frame.extend_from_slice(&run.stderr);
     frame
@@ -102,6 +115,7 @@ pub(crate) fn rejected_reply(error: io::Error, cleanup_confirmed: bool) -> Vec<u
     frame.extend_from_slice(&0u32.to_le_bytes());
     frame.extend_from_slice(&0u32.to_le_bytes());
     frame.extend_from_slice(&(stderr.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&0u64.to_le_bytes());
     frame.extend(stderr);
     frame
 }
@@ -143,7 +157,7 @@ pub(crate) fn request(
         &crate::legacy_run_request::encode(&request)?,
         input,
         HEADER + limits.output.max(512),
-        limits.wall + Duration::from_secs(23),
+        QUEUE_BUDGET + limits.wall + Duration::from_secs(23),
         cancelled,
         |pid| {
             observed_pid = Some(pid);
@@ -156,9 +170,12 @@ pub(crate) fn request(
         ));
     }
     let code = u32::from_le_bytes(result[8..12].try_into().unwrap());
-    let kind = u32::from_le_bytes(result[12..16].try_into().unwrap());
+    let status = u32::from_le_bytes(result[12..16].try_into().unwrap());
+    let pending_shared_cleanup = status & SHARED_CLEANUP_PENDING != 0;
+    let kind = status & !SHARED_CLEANUP_PENDING;
     let pid = u32::from_le_bytes(result[16..20].try_into().unwrap());
     if kind > 5
+        || (kind >= 4 && pending_shared_cleanup)
         || (kind >= 4) != (pid == 0)
         || (kind == 1 && code != 130)
         || (kind == 2 && code != 124)
@@ -178,8 +195,12 @@ pub(crate) fn request(
     }
     Ok(TrialResult {
         kind,
+        pending_shared_cleanup,
         code,
         pid: (pid != 0).then_some(pid),
+        queue_duration: Duration::from_millis(u64::from_le_bytes(
+            result[28..36].try_into().unwrap(),
+        )),
         stdout: result[HEADER..HEADER + stdout].to_vec(),
         stderr: result[HEADER + stdout..].to_vec(),
     })
@@ -300,8 +321,10 @@ impl TrialPrepared {
             Ok(result) => result,
             Err(error) => TrialResult {
                 kind: 5,
+                pending_shared_cleanup: false,
                 code: 125,
                 pid: None,
+                queue_duration: Duration::ZERO,
                 stdout: Vec::new(),
                 stderr: format!("hypershell: internal Legacy trial: {error}\n").into_bytes(),
             },
@@ -331,9 +354,11 @@ impl TrialPrepared {
                 Vec::new()
             },
             elapsed: start.elapsed(),
-            queue_duration: Duration::ZERO,
+            queue_duration: result.queue_duration,
             cleanup_completed: result.kind <= 4,
-            details: crate::backend::legacy_boundary_details(serde_json::json!({})),
+            details: crate::backend::legacy_boundary_details(serde_json::json!({
+                "shared_workspace_cleanup_pending": result.pending_shared_cleanup
+            })),
         })
     }
 }
@@ -471,157 +496,374 @@ fn plan_exact(
         let is_root = same_local_path(&object.path, root)?;
         saw_root |= object.directory && is_root;
         let mut readonly = false;
+        let mut protected_descendant = false;
         for protected in &plan.read_only {
             readonly |= local_path_within(&object.path, protected)?;
+            protected_descendant |= local_path_within(protected, &object.path)?;
+        }
+        for protected in &plan.absent_optional {
+            protected_descendant |= local_path_within(protected, &object.path)?;
         }
         let access = match (object.directory, readonly) {
             (true, true) => ExactAccess::DirectoryReadOnly,
-            (true, false) => ExactAccess::DirectoryCreate,
+            (true, false) if is_root || protected_descendant => ExactAccess::DirectoryCreate,
+            (true, false) => ExactAccess::DirectoryCreateDelete,
             (false, true) => ExactAccess::ReadOnly,
-            (false, false) => ExactAccess::ReadWrite,
+            (false, false) => ExactAccess::ReadWriteDelete,
         };
         capture(object, access, !is_root && !readonly)?;
     }
     if !saw_root {
         return Err(refused("Legacy trial workspace root is not pinned"));
     }
-    legacy_acl::plan_scoped_files(targets, &caller, sid, words)
+    let mut acl = legacy_acl::plan_scoped_files(targets, &caller, sid, words)?;
+    for object in &plan.workspace_objects {
+        acl.label_target(
+            legacy_acl::FileIdentity {
+                volume_serial: object.identity.volume_serial,
+                file_index: object.identity.file_index,
+                directory: object.directory,
+            },
+            &object.path,
+        );
+    }
+    Ok(acl)
 }
 
-pub(crate) fn run(
-    installed: &mut InstalledController,
-    peer: &AuthenticatedPeer,
-    request: &RunIntent,
-    connection: &mut LocalPipe,
-    stopped: impl Fn() -> bool,
-) -> io::Result<CapturedRun> {
-    if request.registration != ID || request.generation != GENERATION {
-        return Err(refused("Legacy trial registration is unavailable"));
+// The registered caller, installed worker, and effective built-in profile are
+// fixed for the lifetime of this controller. The key below identifies their
+// workspace authorization; timeouts and output limits remain per request.
+struct ActiveWorkspace<'a> {
+    identity: crate::legacy_file_plan::FileIdentity,
+    root: std::path::PathBuf,
+    lease: crate::legacy_run_guard::LegacyRunLease<'a>,
+    namespace: crate::legacy_namespace::Namespace,
+    jobs: usize,
+    unconfirmed: bool,
+}
+
+#[derive(Default)]
+struct Admission<'a> {
+    tickets: std::collections::VecDeque<u64>,
+    next_ticket: u64,
+    active: Option<ActiveWorkspace<'a>>,
+    failed_cleanup: bool,
+}
+
+pub(crate) struct TrialCoordinator<'a> {
+    installed: &'a InstalledController,
+    admission: std::sync::Mutex<Admission<'a>>,
+    changed: std::sync::Condvar,
+    authorizing: std::sync::atomic::AtomicBool,
+    connections: std::sync::atomic::AtomicUsize,
+}
+
+const RUN_CONNECTIONS: usize = 4;
+const QUEUE_BUDGET: Duration = Duration::from_secs(4 * (WALL.as_secs() + 23));
+
+struct RunConnection<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for RunConnection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
-    let binding = &request.trial;
-    if stopped() || !connection.connected() {
-        return Err(refused("Legacy trial client disconnected before admission"));
-    }
-    let profile = crate::legacy_registration::legacy_profile()?;
-    if binding.document_hash != profile.document_hash() {
-        return Err(refused(
-            "Legacy trial requires the exact installed built-in profile",
-        ));
-    }
-    let input = connection.receive_trial_input(binding.stdin_length as usize, |sender| {
-        installed.verify_status_peer(sender)
-    })?;
-    if stopped() || !connection.idle_client_alive() {
-        return Err(refused(
-            "Legacy trial client disconnected or cancelled during admission",
-        ));
-    }
-    installed.recover_before_run(peer)?;
-    let (receipt, plan) = installed.preflight_registered_run(peer, request)?;
-    let workspace_id = receipt.workspace_identity();
-    let caller = installed.bound_caller_sid();
-    let root = receipt.workspace().to_owned();
-    let program = receipt.program().to_owned();
-    let worker = installed.open_worker_primary(peer)?;
-    let words = random_cap()?;
-    let desktop = Desktop::create(installed.worker_sid(), words)?;
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| refused("missing SystemRoot"))?;
-    let root_control = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&root)?;
-    let root_id = legacy_acl::FileIdentity::inspect(&root_control)?;
-    if !root_id.directory
-        || root_id.volume_serial != installed.install_root().volume_serial()
-        || root_id.volume_serial != workspace_id.volume_serial
-        || root_id.file_index != workspace_id.file_index
-        || legacy_acl::inspect_workspace_owner(&root_control)? != caller
-    {
-        return Err(refused(
-            "Legacy trial needs an authorized same-volume workspace root",
-        ));
-    }
-    for missing in &plan.absent_optional {
-        if !missing.parent().is_some_and(|parent| {
-            crate::legacy_file_plan::same_local_path(parent, &root).unwrap_or(false)
-        }) {
-            return Err(refused(
-                "Legacy namespace reservation escaped the registered root",
-            ));
+}
+
+impl<'a> TrialCoordinator<'a> {
+    pub(crate) fn new(installed: &'a InstalledController) -> Self {
+        Self {
+            installed,
+            admission: Default::default(),
+            changed: Default::default(),
+            authorizing: Default::default(),
+            connections: Default::default(),
         }
     }
-    let environment = legacy_launch::private_environment(Path::new(&system), &plan.create_scratch)?;
-    if !installed.run_journal_empty()? {
-        return Err(refused(
-            "Legacy run journal requires authenticated recovery",
-        ));
+
+    pub(crate) fn ready(&self) -> bool {
+        (self.authorizing.load(std::sync::atomic::Ordering::Acquire)
+            || self.installed.ready_or_recoverable().unwrap_or(false))
+            && crate::legacy_registration::Registration::validate_scoped_installation(
+                self.installed.install_root(),
+            )
+            .is_ok()
     }
-    let namespace = crate::legacy_namespace::Namespace::begin(
-        installed.install_root(),
-        receipt.workspace_pin(),
-        &root,
-        root_id,
-        &plan.absent_optional,
-        &plan.create_scratch,
-        installed.worker_sid(),
-    )?;
-    drop(receipt);
-    let result = (|| -> io::Result<CapturedRun> {
-        let guard = installed.arm_registered(
-            peer,
-            request,
-            profile.document_hash(),
-            words,
-            |registered_again, sid, cap| {
-                if registered_again.workspace() != root || registered_again.program() != program {
-                    return Err(refused("Legacy trial workspace changed after preflight"));
+
+    fn reserve_connection(&self) -> io::Result<RunConnection<'_>> {
+        use std::sync::atomic::Ordering;
+        self.connections
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < RUN_CONNECTIONS).then_some(count + 1)
+            })
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::WouldBlock, "Legacy execution queue is full")
+            })?;
+        Ok(RunConnection(&self.connections))
+    }
+
+    fn enter(
+        &self,
+        peer: &AuthenticatedPeer,
+        receipt: &crate::legacy_registration::RegisteredIntent,
+        profile: &hypershell_core::policy::PolicyDeclaration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Duration> {
+        let begin = std::time::Instant::now();
+        let mut state = self
+            .admission
+            .lock()
+            .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+        let ticket = state.next_ticket;
+        state.next_ticket = state
+            .next_ticket
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Legacy admission ticket exhausted"))?;
+        state.tickets.push_back(ticket);
+        loop {
+            if state.failed_cleanup || cancelled() || begin.elapsed() >= QUEUE_BUDGET {
+                state.tickets.retain(|waiting| *waiting != ticket);
+                self.changed.notify_all();
+                return Err(refused("Legacy admission stopped before launch"));
+            }
+            // Compatible tasks can join an existing authorization even when
+            // another workspace is queued. FIFO still governs new leases.
+            if let Some(active) = state.active.as_mut() {
+                if !active.unconfirmed
+                    && active.identity == receipt.workspace_identity()
+                    && crate::legacy_file_plan::same_local_path(&active.root, receipt.workspace())
+                        .unwrap_or(false)
+                {
+                    active.jobs += 1;
+                    state.tickets.retain(|waiting| *waiting != ticket);
+                    self.changed.notify_all();
+                    return Ok(begin.elapsed());
                 }
-                if registered_again.workspace_identity() != workspace_id {
-                    return Err(refused("Legacy caller-owned workspace identity changed"));
+            } else if state.tickets.front() == Some(&ticket) {
+                state.tickets.pop_front();
+                let queued = begin.elapsed();
+                self.authorizing
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let prepared = self.prepare(peer, receipt, profile);
+                if prepared.is_err() {
+                    self.authorizing
+                        .store(false, std::sync::atomic::Ordering::Release);
                 }
-                plan_exact(
-                    registered_again.workspace(),
-                    &plan,
-                    sid,
-                    cap,
-                    (caller, workspace_id),
-                )
-            },
+                self.changed.notify_all();
+                state.active = Some(prepared?);
+                return Ok(queued);
+            }
+            (state, _) = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(25))
+                .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+        }
+    }
+
+    fn prepare(
+        &self,
+        peer: &AuthenticatedPeer,
+        receipt: &crate::legacy_registration::RegisteredIntent,
+        profile: &hypershell_core::policy::PolicyDeclaration,
+    ) -> io::Result<ActiveWorkspace<'a>> {
+        self.installed.recover_before_run(peer)?;
+        let plan = receipt.plan_profile(profile, self.installed.scratch_parent()?)?;
+        let caller = self.installed.bound_caller_sid();
+        let root = receipt.workspace();
+        let workspace_id = receipt.workspace_identity();
+        let root_control = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root)?;
+        let root_id = legacy_acl::FileIdentity::inspect(&root_control)?;
+        if !root_id.directory
+            || root_id.volume_serial != self.installed.install_root().volume_serial()
+            || root_id.volume_serial != workspace_id.volume_serial
+            || root_id.file_index != workspace_id.file_index
+            || legacy_acl::inspect_workspace_owner(&root_control)? != caller
+        {
+            return Err(refused(
+                "Legacy trial needs an authorized same-volume workspace root",
+            ));
+        }
+        for missing in &plan.absent_optional {
+            if !missing.parent().is_some_and(|parent| {
+                crate::legacy_file_plan::same_local_path(parent, root).unwrap_or(false)
+            }) {
+                return Err(refused(
+                    "Legacy namespace reservation escaped the registered root",
+                ));
+            }
+        }
+        let words = random_cap()?;
+        let namespace = crate::legacy_namespace::Namespace::begin(
+            self.installed.install_root(),
+            receipt.workspace_pin(),
+            root,
+            root_id,
+            &plan.absent_optional,
+            &plan.create_scratch,
+            self.installed.worker_sid(),
         )?;
-        let limits = TrialLimits::from_restrictions(
-            binding.timeout_ms.map(Duration::from_millis),
-            binding.max_output_bytes,
-        );
-        guard.capture(
-            worker.as_handle(),
-            &environment,
-            OsStr::new(&desktop.selector),
-            input,
-            CaptureLimits {
-                wall: limits.wall,
-                stdout: limits.output.min(STREAM),
-                stderr: limits.output.min(STREAM),
-                combined: limits.output,
-            },
-            |pid| connection.trial_started(pid),
-            || stopped() || !connection.idle_client_alive(),
-        )
-    })();
-    // A failed reply or early cancellation may still have reaped the exact
-    // Job. The run record is retired only after reap + ACL/WFP restoration.
-    // Never remove namespace state while that recovery record survives.
-    if installed.run_journal_empty()? {
-        namespace.finish(installed.install_root())?;
-    } else if result.is_ok() {
-        return Err(refused("Legacy runtime left a pending recovery record"));
+        let lease = self.installed.arm_lease(peer, words, |sid, cap| {
+            plan_exact(root, &plan, sid, cap, (caller, workspace_id))
+        });
+        let lease = match lease {
+            Ok(lease) => lease,
+            Err(error) => {
+                if self.installed.run_journal_empty()? {
+                    namespace.finish(self.installed.install_root())?;
+                }
+                return Err(error);
+            }
+        };
+        Ok(ActiveWorkspace {
+            identity: workspace_id,
+            root: root.to_owned(),
+            lease,
+            namespace,
+            jobs: 1,
+            unconfirmed: false,
+        })
     }
-    result
+
+    fn leave(&self, reaped: bool) -> io::Result<bool> {
+        let mut state = self
+            .admission
+            .lock()
+            .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+        let active = state
+            .active
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing Legacy authorization"))?;
+        active.unconfirmed |= !reaped;
+        active.jobs -= 1;
+        if active.jobs > 0 {
+            return Ok(true);
+        }
+        let active = state.active.take().unwrap();
+        // Leave the journal, fence and namespace marker for restart recovery
+        // if even one process tree could not be confirmed empty.
+        let result = if active.unconfirmed {
+            Err(refused(
+                "Legacy process tree cleanup could not be confirmed",
+            ))
+        } else {
+            active
+                .lease
+                .finish_after_reap()
+                .and_then(|()| active.namespace.finish(self.installed.install_root()))
+        };
+        state.failed_cleanup = result.is_err();
+        self.authorizing
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.changed.notify_all();
+        result.map(|()| false)
+    }
+
+    pub(crate) fn run(
+        &self,
+        peer: &AuthenticatedPeer,
+        request: &RunIntent,
+        connection: &mut LocalPipe,
+        stopped: impl Fn() -> bool,
+    ) -> io::Result<(CapturedRun, bool, Duration)> {
+        let _connection = self.reserve_connection()?;
+        if request.registration != ID || request.generation != GENERATION {
+            return Err(refused("Legacy trial registration is unavailable"));
+        }
+        let binding = &request.trial;
+        if stopped() || !connection.connected() {
+            return Err(refused("Legacy trial client disconnected before admission"));
+        }
+        let profile = crate::legacy_registration::legacy_profile()?;
+        if binding.document_hash != profile.document_hash() {
+            return Err(refused(
+                "Legacy trial requires the exact installed built-in profile",
+            ));
+        }
+        let input = connection.receive_trial_input(binding.stdin_length as usize, |sender| {
+            self.installed.verify_status_peer(sender)
+        })?;
+        let receipt =
+            self.installed
+                .prepare_registered_intent(peer, request, profile.document_hash())?;
+        let worker = self.installed.open_worker_primary(peer)?;
+        let logon = crate::legacy_token::logon_sid_text(worker.as_handle())?;
+        let words = random_cap()?;
+        let [a, b, c, d] = words;
+        let leaf = format!("task-{a:08x}{b:08x}{c:08x}{d:08x}");
+        let job = crate::job::Job::new()?;
+        let queue_duration = self.enter(peer, &receipt, &profile, || {
+            stopped() || !connection.idle_client_alive()
+        })?;
+        let mut reaped = true;
+        let result = (|| {
+            let (token, scratch) = {
+                let state = self
+                    .admission
+                    .lock()
+                    .map_err(|_| io::Error::other("Legacy admission lock poisoned"))?;
+                let active = state
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing Legacy authorization"))?;
+                let token = active.lease.token(worker.as_handle())?;
+                let scratch = active.namespace.task_scratch(OsStr::new(&leaf), &logon)?;
+                (token, scratch)
+            };
+            let result = (|| {
+                let desktop = Desktop::create(&logon, words)?;
+                let system =
+                    std::env::var_os("SystemRoot").ok_or_else(|| refused("missing SystemRoot"))?;
+                let mut environment =
+                    legacy_launch::private_environment(Path::new(&system), scratch.path())?;
+                if let Some(git_root) = receipt.git_root() {
+                    legacy_launch::add_registered_git_environment(
+                        &mut environment,
+                        Path::new(&system),
+                        git_root,
+                        receipt.program(),
+                        receipt.workspace(),
+                    )?;
+                }
+                let limits = TrialLimits::from_restrictions(
+                    binding.timeout_ms.map(Duration::from_millis),
+                    binding.max_output_bytes,
+                );
+                reaped = false;
+                crate::legacy_run_guard::capture_job(
+                    &job,
+                    token.as_handle(),
+                    receipt.launch(&environment, OsStr::new(&desktop.selector)),
+                    input,
+                    CaptureLimits {
+                        wall: limits.wall,
+                        stdout: limits.output.min(STREAM),
+                        stderr: limits.output.min(STREAM),
+                        combined: limits.output,
+                    },
+                    |pid| connection.trial_started(pid),
+                    || stopped() || !connection.idle_client_alive(),
+                    &mut reaped,
+                )
+            })();
+            if reaped {
+                scratch.finish()?;
+            }
+            result
+        })();
+        drop(job);
+        let pending_shared_cleanup = self.leave(reaped)?;
+        result.map(|captured| (captured, pending_shared_cleanup, queue_duration))
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+
+static DESKTOP_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Desktop {
     selector: String,
@@ -630,17 +872,19 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn create(account: &str, cap: [u32; 4]) -> io::Result<Self> {
-        crate::legacy_identity::pinned_sid(account)?;
+    fn create(logon: &str, cap: [u32; 4]) -> io::Result<Self> {
+        let _station_change = DESKTOP_CREATION
+            .lock()
+            .map_err(|_| io::Error::other("Legacy desktop lock poisoned"))?;
         let [a, b, c, d] = cap;
         let capability = format!("S-1-9-{a}-{b}-{c}-{d}");
         let label = format!("HyperShellTrial-{a}-{b}-{c}-{d}");
         let selector = format!(r"{label}\Task");
         let sddl = wide(&format!(
-            "O:SYD:P(A;;GA;;;SY)(A;;GA;;;{account})(A;;GA;;;{capability})"
+            "O:SYD:P(A;;GA;;;SY)(A;;GA;;;{logon})(A;;GA;;;{capability})"
         ));
         // SAFETY: fixed station/desktop, copied local descriptors, noninheritable
-        // handles. This service's single launch thread is the only USER32 caller.
+        // handles. Desktop creation holds the process window station lock.
         unsafe {
             let mut sd = null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -705,6 +949,9 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        let _station_change = DESKTOP_CREATION
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         unsafe {
             CloseDesktop(self.desktop);
             CloseWindowStation(self.station);

@@ -685,8 +685,8 @@ fn linux_policy_rejects_unsupported_operations_before_backend_prepares() {
 fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
     let fixture = Fixture::new();
     let context = fixture.context();
-    let git = context.workspace.join(".git");
-    fs::create_dir(&git).unwrap();
+    let protected = context.workspace.join(".agents");
+    fs::create_dir(&protected).unwrap();
     let declaration = PolicyDeclaration::parse(include_str!(
         "../../../profiles/windows/tool-execution.toml"
     ))
@@ -703,6 +703,24 @@ fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
     let snapshot = PolicyCompiler::new(None)
         .prepare("windows-review", &declaration, &context, 0, &job)
         .unwrap();
-    assert!(snapshot.fs().readonly().contains(&git));
+    assert!(snapshot.fs().readonly().contains(&protected));
     assert!(snapshot.fs().writable().contains(&context.workspace));
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_grants_cannot_resolve_to_the_host_root_through_a_symlink() {
+    let fixture = Fixture::new();
+    let alias = fixture.0.join("root-alias");
+    std::os::unix::fs::symlink("/", &alias).unwrap();
+    let compiler = PolicyCompiler::new(None);
+    let job = JobRestrictions {
+        filesystem: Some(JobFilesystemRestrictions {
+            add_read_write: vec![alias.to_str().unwrap().to_owned()],
+            ..JobFilesystemRestrictions::default()
+        }),
+        ..JobRestrictions::default()
+    };
+    let result = compiler.prepare("test", &Fixture::declaration(), &fixture.context(), 0, &job);
+    assert!(matches!(result, Err(PolicyError::Invalid(message)) if message.contains("host root")));
 }

@@ -8,7 +8,7 @@ use std::{
     io,
     mem::{size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, Prefix},
@@ -17,24 +17,24 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, GetHandleInformation,
+        DuplicateHandle, GetHandleInformation, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER,
         HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
-    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
     System::{
         JobObjects::{
-            IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
         Pipes::CreatePipe,
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-            UpdateProcThreadAttribute, WaitForSingleObject,
+            CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
 };
@@ -57,10 +57,9 @@ pub(crate) fn private_environment(
     system_root: &Path,
     private_root: &Path,
 ) -> io::Result<Vec<(OsString, OsString)>> {
-    local_path(system_root)?;
-    local_path(private_root)?;
-    let private = private_root.as_os_str();
-    let mut values = vec![("SystemRoot".into(), system_root.as_os_str().to_owned())];
+    let system = environment_path(system_root)?;
+    let private = environment_path(private_root)?;
+    let mut values = vec![("SystemRoot".into(), system)];
     for key in [
         "APPDATA",
         "HOME",
@@ -72,6 +71,73 @@ pub(crate) fn private_environment(
         values.push((key.into(), private.to_owned()));
     }
     Ok(values)
+}
+
+/// Extend a private launch environment using the pinned Git installation and
+/// the exact pinned caller workspace from the trusted registration receipt.
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn add_registered_git_environment(
+    values: &mut Vec<(OsString, OsString)>,
+    system_root: &Path,
+    git_root: &Path,
+    program: &Path,
+    workspace: &Path,
+) -> io::Result<()> {
+    let mut paths = vec![environment_path(&git_root.join("cmd"))?];
+    if crate::legacy_file_plan::same_local_path(program, &git_root.join(r"usr\bin\bash.exe"))? {
+        paths.push(environment_path(&git_root.join(r"usr\bin"))?);
+    }
+    paths.push(environment_path(&system_root.join("System32"))?);
+    paths.push(environment_path(system_root)?);
+    let path = std::env::join_paths(paths).map_err(io::Error::other)?;
+
+    let workspace = git_path(workspace)?;
+    // Hook paths are resolved beneath this pinned executable, which has no
+    // children. This also works when invoking native Git directly from Windows.
+    let hooks = git_path(&git_root.join(r"cmd\git.exe"))?;
+    values.extend([
+        ("PATH".into(), path),
+        ("PATHEXT".into(), ".EXE".into()),
+        ("GIT_CONFIG_COUNT".into(), "4".into()),
+        ("GIT_CONFIG_KEY_0".into(), "safe.directory".into()),
+        // The empty entry resets any safe.directory values from lower scopes.
+        ("GIT_CONFIG_VALUE_0".into(), "".into()),
+        ("GIT_CONFIG_KEY_1".into(), "safe.directory".into()),
+        ("GIT_CONFIG_VALUE_1".into(), workspace),
+        ("GIT_CONFIG_KEY_2".into(), "core.hooksPath".into()),
+        ("GIT_CONFIG_VALUE_2".into(), hooks),
+        // The fsmonitor hook uses its own command rather than core.hooksPath.
+        ("GIT_CONFIG_KEY_3".into(), "core.fsmonitor".into()),
+        ("GIT_CONFIG_VALUE_3".into(), "false".into()),
+        // Preserve command config when MSYS launches the native Git image.
+        ("MSYS2_ENV_CONV_EXCL".into(), "GIT_CONFIG_VALUE_".into()),
+    ]);
+    Ok(())
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+fn git_path(path: &Path) -> io::Result<OsString> {
+    // Git for Windows uses drive paths with forward slashes. Keep the path
+    // as a single config value, including whitespace and Unicode.
+    let mut units = text(&environment_path(path)?)?;
+    for unit in &mut units {
+        if *unit == u16::from(b'\\') {
+            *unit = u16::from(b'/');
+        }
+    }
+    Ok(OsString::from_wide(&units))
+}
+
+fn environment_path(path: &Path) -> io::Result<OsString> {
+    let validated = local_path(path)?;
+    // Environment consumers such as the Windows PowerShell 5.1 filesystem
+    // provider require an ordinary drive path. These are trusted provisioned
+    // paths; local_path already rejects ambiguous components and UNC prefixes.
+    let start = match path.components().next() {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) => 4,
+        _ => 0,
+    };
+    Ok(OsString::from_wide(&validated[start..validated.len() - 1]))
 }
 
 pub(crate) struct StdioPipes<'a> {
@@ -641,8 +707,55 @@ mod tests {
                 if key == "SystemRoot" { root } else { home }
             );
         }
+        let canonical = Path::new(r"\\?\C:\private workspace\profile");
+        assert_eq!(
+            private_environment(root, canonical).unwrap(),
+            private_environment(root, home).unwrap()
+        );
         assert!(private_environment(root, Path::new(r"relative\profile")).is_err());
         assert!(private_environment(root, Path::new(r"\\host\share\profile")).is_err());
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    #[test]
+    fn registered_git_environment_scopes_the_exception_and_search_path() {
+        let system = Path::new(r"C:\Windows");
+        let git = Path::new(r"C:\Program Files\Git");
+        let bash = git.join(r"usr\bin\bash.exe");
+        let git_program = git.join(r"cmd\git.exe");
+        let workspace = Path::new(r"\\?\C:\Projects\工作区;second=value");
+        for program in [&bash, &git_program] {
+            let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
+            add_registered_git_environment(&mut pairs, system, git, program, workspace).unwrap();
+            let get = |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.as_os_str())
+                    .unwrap()
+            };
+            let mut expected = vec![git.join("cmd")];
+            if program == &bash {
+                expected.push(git.join(r"usr\bin"));
+            }
+            expected.extend([system.join("System32"), system.to_owned()]);
+            assert_eq!(
+                std::env::split_paths(get("PATH")).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(get("GIT_CONFIG_COUNT"), "4");
+            assert_eq!(get("GIT_CONFIG_KEY_0"), "safe.directory");
+            assert_eq!(get("GIT_CONFIG_VALUE_0"), "");
+            assert_eq!(get("GIT_CONFIG_KEY_1"), "safe.directory");
+            assert_eq!(get("GIT_CONFIG_VALUE_1"), "C:/Projects/工作区;second=value");
+            assert_eq!(get("GIT_CONFIG_KEY_2"), "core.hooksPath");
+            assert_eq!(
+                get("GIT_CONFIG_VALUE_2"),
+                "C:/Program Files/Git/cmd/git.exe"
+            );
+            assert_eq!(get("GIT_CONFIG_KEY_3"), "core.fsmonitor");
+            assert_eq!(get("GIT_CONFIG_VALUE_3"), "false");
+        }
     }
 
     #[test]

@@ -14,7 +14,9 @@ use std::{
     ptr::null,
 };
 
-const MAGIC: &[u8; 8] = b"HSLRUN1\0";
+const OLD_MAGIC: &[u8; 8] = b"HSLRUN1\0";
+const MAGIC: &[u8; 8] = b"HSLRUN2\0";
+const MAX_PATH_BYTES: usize = 8192;
 // Limit each pair of ACLs and the aggregate storage before allocating/parsing.
 const MAX_ACE_BYTES: usize = 16 * 1024;
 const MAX_RUN_BYTES: usize = 1 << 20;
@@ -84,15 +86,25 @@ impl RunRecord {
             out.extend_from_slice(&entry.file.volume_serial.to_le_bytes());
             out.extend_from_slice(&entry.file.file_index.to_le_bytes());
             // Bits 0..2: ACL revision (verify accepts only 2 and 4);
-            // bits 3..6: DACL mode; bit 7: object kind.
+            // bits 3..5: DACL mode; bit 6: deletion allowed; bit 7: object kind.
             out.push(
                 entry.revision
                     | ((entry.mode as u8) << 3)
+                    | if entry.delete_allowed { 0x40 } else { 0 }
                     | if entry.file.directory { 0x80 } else { 0 },
             );
             field(&mut out, &entry.owner, 68)?;
             field(&mut out, &entry.original, MAX_ACE_BYTES)?;
             field(&mut out, &entry.replacement, MAX_ACE_BYTES)?;
+            field(
+                &mut out,
+                entry
+                    .original_path
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes(),
+                MAX_PATH_BYTES,
+            )?;
         }
         Ok(out)
     }
@@ -102,9 +114,11 @@ impl RunRecord {
             return Err(invalid("oversized run recovery record"));
         }
         let mut reader = Reader(bytes);
-        if reader.take(MAGIC.len())? != MAGIC {
-            return Err(invalid("invalid run recovery record format"));
-        }
+        let with_paths = match reader.take(MAGIC.len())? {
+            signature if signature == MAGIC => true,
+            signature if signature == OLD_MAGIC => false,
+            _ => return Err(invalid("invalid run recovery record format")),
+        };
         let fence = FenceRecord::decode(&reader.bytes(MAX_RECORD_BYTES as usize)?, lease)?;
         let count = usize::from(reader.num::<1>()?[0]);
         if count == 0 || count > MAX_TARGETS {
@@ -123,14 +137,21 @@ impl RunRecord {
             if files.iter().any(|entry| entry.file == file) {
                 return Err(invalid("duplicate recovery file"));
             }
-            let entry = AclUndoEntry {
+            let mut entry = AclUndoEntry {
                 file,
                 revision: wire_revision & 0x07,
-                mode: AclMode::from_wire((wire_revision >> 3) & 0x0f)?,
+                mode: AclMode::from_wire((wire_revision >> 3) & 0x07)?,
+                delete_allowed: wire_revision & 0x40 != 0,
+                original_path: None,
                 owner: reader.bytes(68)?,
                 original: reader.bytes(MAX_ACE_BYTES)?,
                 replacement: reader.bytes(MAX_ACE_BYTES)?,
             };
+            if with_paths {
+                let path = String::from_utf8(reader.bytes(MAX_PATH_BYTES)?)
+                    .map_err(|_| invalid("invalid recovery diagnostic path encoding"))?;
+                entry.original_path = (!path.is_empty()).then_some(path);
+            }
             entry.verify()?;
             files.push(entry);
         }
@@ -180,15 +201,30 @@ impl<'a> TrustedRunJournal<'a> {
         if &from_disk != record {
             return Err(invalid("refusing to restore files of a different run"));
         }
-        // Reopen every exact identity before any mutation. A moved path does
-        // not select a different object, and missing/multi-link objects fail closed.
+        // Reopen exact NTFS identities before any mutation. A moved name
+        // still selects the original object. A replacement with the same
+        // name is never a recovery target.
         let files = record
             .files
             .iter()
-            .map(|entry| self.reopen(entry.file))
+            .map(|entry| match self.reopen(entry.file) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if entry.delete_allowed && may_be_deleted(&error) => {
+                    match absence_confirmed(self.0, entry.file) {
+                        Ok(true) => Ok(None),
+                        Ok(false) => Err(recovery_error(entry, error)),
+                        Err(proof) => Err(recovery_error(entry, proof)),
+                    }
+                }
+                Err(error) => Err(recovery_error(entry, error)),
+            })
             .collect::<io::Result<Vec<_>>>()?;
         for (entry, file) in record.files.iter().zip(files.iter()).rev() {
-            entry.restore_confirmed(file)?;
+            if let Some(file) = file {
+                entry
+                    .restore_confirmed(file)
+                    .map_err(|error| recovery_error(entry, error))?;
+            }
         }
         Ok(())
     }
@@ -212,6 +248,152 @@ impl<'a> TrustedRunJournal<'a> {
         }
         legacy_journal_io::retire_record(file)
     }
+}
+
+fn may_be_deleted(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER};
+    matches!(
+        error.raw_os_error().map(|status| status as u32),
+        Some(ERROR_FILE_NOT_FOUND | ERROR_INVALID_PARAMETER)
+    )
+}
+
+const MFT_ORDINAL_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+fn absence_confirmed(directory: &TrustedJournalDir, identity: FileIdentity) -> io::Result<bool> {
+    use std::{
+        mem::{offset_of, size_of},
+        os::windows::fs::OpenOptionsExt,
+    };
+    use windows_sys::Win32::{
+        Foundation::GENERIC_READ,
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA, NTFS_EXTENDED_VOLUME_DATA,
+                NTFS_FILE_RECORD_OUTPUT_BUFFER, NTFS_VOLUME_DATA_BUFFER,
+            },
+        },
+    };
+
+    if identity.volume_serial != directory.volume_serial() || identity.file_index == 0 {
+        return Err(invalid(
+            "Legacy deletion proof requires the pinned recovery volume",
+        ));
+    }
+    // The directory provides a canonical volume GUID from its still-live
+    // handle. Opening the volume this way avoids resolving a drive letter or
+    // any path editable by the workload.
+    let volume = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(format!(r"\\?\Volume{{{}}}", directory.volume_guid()))?;
+
+    let ioctl = |code, input: &[u8], output: &mut [u8]| -> io::Result<usize> {
+        let mut bytes = 0;
+        // SAFETY: the volume and both bounded buffers remain live throughout
+        // the synchronous call. Null input is used for no-input queries.
+        if unsafe {
+            DeviceIoControl(
+                volume.as_raw_handle(),
+                code,
+                if input.is_empty() {
+                    null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                input.len() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = bytes as usize;
+        if bytes > output.len() {
+            return Err(invalid("Legacy NTFS response exceeded its buffer"));
+        }
+        Ok(bytes)
+    };
+
+    let mut geometry =
+        [0; size_of::<NTFS_VOLUME_DATA_BUFFER>() + size_of::<NTFS_EXTENDED_VOLUME_DATA>()];
+    let bytes = ioctl(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut geometry)?;
+    let ext = size_of::<NTFS_VOLUME_DATA_BUFFER>();
+    // The MFT segment reference and record header examined below are defined
+    // for NTFS 3.0 and 3.1 only.
+    if bytes < ext + 8
+        || u32::from_le_bytes(geometry[ext..ext + 4].try_into().unwrap()) < 8
+        || u16::from_le_bytes(geometry[ext + 4..ext + 6].try_into().unwrap()) != 3
+        || u16::from_le_bytes(geometry[ext + 6..ext + 8].try_into().unwrap()) > 1
+    {
+        return Err(invalid("Legacy deletion proof requires NTFS 3.0 or 3.1"));
+    }
+    let offset = offset_of!(NTFS_VOLUME_DATA_BUFFER, BytesPerFileRecordSegment);
+    let size = u32::from_le_bytes(geometry[offset..offset + 4].try_into().unwrap()) as usize;
+    if !(512..=65_536).contains(&size) || !size.is_power_of_two() {
+        return Err(invalid("Unexpected NTFS file record size"));
+    }
+
+    // This query walks down to the first in-use MFT record at or below
+    // the requested ordinal. A smaller returned ordinal proves the
+    // requested record is free. If NTFS reused the same ordinal, the
+    // sequence in the actual segment header identifies that newer file.
+    let requested = identity.file_index & MFT_ORDINAL_MASK;
+    let mut output = vec![0; size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>() + size - 1];
+    let bytes = ioctl(
+        FSCTL_GET_NTFS_FILE_RECORD,
+        &requested.to_le_bytes(),
+        &mut output,
+    )?;
+    inspect_mft_record(identity.file_index, size, &output[..bytes])
+}
+
+fn inspect_mft_record(identity: u64, record_size: usize, output: &[u8]) -> io::Result<bool> {
+    use std::mem::offset_of;
+    use windows_sys::Win32::System::Ioctl::NTFS_FILE_RECORD_OUTPUT_BUFFER;
+
+    let start = offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if output.len() < start || record_size < 24 || output.len() - start < record_size {
+        return Err(invalid("Truncated NTFS file record"));
+    }
+    let ordinal = u64::from_le_bytes(output[..8].try_into().unwrap()) & MFT_ORDINAL_MASK;
+    let size = u32::from_le_bytes(output[8..12].try_into().unwrap()) as usize;
+    let requested = identity & MFT_ORDINAL_MASK;
+    let record = &output[start..start + record_size];
+    let sequence = u16::from_le_bytes(record[16..18].try_into().unwrap());
+    let flags = u16::from_le_bytes(record[22..24].try_into().unwrap());
+    if size != record_size || ordinal > requested || &record[..4] != b"FILE" || flags & 1 == 0 {
+        return Err(invalid("Unexpected NTFS in-use file record"));
+    }
+
+    let expected_sequence = (identity >> 48) as u16;
+    if expected_sequence == 0 {
+        return Err(invalid(
+            "Legacy deletion proof requires an exact NTFS sequence",
+        ));
+    }
+    Ok(ordinal < requested || sequence != expected_sequence)
+}
+
+fn recovery_error(entry: &AclUndoEntry, error: io::Error) -> io::Error {
+    let object = match &entry.original_path {
+        Some(path) => format!("{path:?} (original path)"),
+        None => format!(
+            "volume {:08x}, object {:016x}",
+            entry.file.volume_serial, entry.file.file_index
+        ),
+    };
+    io::Error::new(
+        error.kind(),
+        format!(
+            "Legacy ACL recovery failed for {object}: {error}. Workspace is blocked. Restart Windows to retry recovery."
+        ),
+    )
 }
 
 pub(crate) fn open_by_id(
@@ -279,6 +461,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn records_deletion_permission_only_for_scoped_objects() {
+        let mut record = example();
+        record.files[0].delete_allowed = true;
+        assert!(record.encode().is_err());
+        record.files[0].mode = AclMode::Inherited;
+        record.files[0].original_path = Some(r"C:\test\old".into());
+        assert_eq!(
+            RunRecord::decode(&record.encode().unwrap(), 1).unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn old_record_preserves_optional_deletion_authority_without_diagnostic_path() {
+        let mut record = example();
+        record.files[0].mode = AclMode::Inherited;
+        record.files[0].delete_allowed = true;
+        let mut old = record.encode().unwrap();
+        old[..MAGIC.len()].copy_from_slice(OLD_MAGIC);
+        old.truncate(old.len() - 2); // Remove the new empty path field.
+        assert_eq!(RunRecord::decode(&old, 1).unwrap(), record);
+    }
+
+    #[test]
+    fn mft_proof_requires_absent_ordinal_or_reused_sequence() {
+        use std::mem::offset_of;
+        use windows_sys::Win32::System::Ioctl::NTFS_FILE_RECORD_OUTPUT_BUFFER;
+
+        let start = offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+        let size = 1024usize;
+        let mut output = vec![0; start + size];
+        output[..8].copy_from_slice(&5u64.to_le_bytes());
+        output[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        output[start..start + 4].copy_from_slice(b"FILE");
+        output[start + 16..start + 18].copy_from_slice(&2u16.to_le_bytes());
+        output[start + 22..start + 24].copy_from_slice(&1u16.to_le_bytes());
+        assert!(!inspect_mft_record(2 << 48 | 5, size, &output).unwrap());
+        assert!(inspect_mft_record(1 << 48 | 5, size, &output).unwrap());
+        assert!(inspect_mft_record(2 << 48 | 6, size, &output).unwrap());
+        assert!(inspect_mft_record(2 << 48 | 4, size, &output).is_err());
+        assert!(inspect_mft_record(5, size, &output).is_err());
+        output[start + 22] = 0;
+        assert!(inspect_mft_record(2 << 48 | 6, size, &output).is_err());
+    }
+
     fn example() -> RunRecord {
         // One ordinary allow ACE with SYSTEM SID, and a distinct baseline.
         let ace = vec![0, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
@@ -298,6 +526,8 @@ mod tests {
                 owner: vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
                 revision: 2,
                 mode: AclMode::Exact,
+                delete_allowed: false,
+                original_path: None,
                 original: vec![],
                 replacement: ace,
             }],
