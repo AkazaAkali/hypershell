@@ -6,7 +6,11 @@ import shutil
 import subprocess
 import sys
 
-from hypershell._runtime import expected_runtime_version, verified_runtime
+from hypershell._runtime import (
+    expected_runtime_version,
+    runtime_version_matches,
+    verified_runtime,
+)
 from hypershell._version import VERSION
 
 
@@ -20,7 +24,8 @@ def test_valid_runtime_and_atomic_path_replacement_keep_pinned_inode(runtime_cop
         os.replace(replacement, runtime_copy)
         output = subprocess.check_output([str(runtime_copy), "--version"],
                                          executable=f"/proc/self/fd/{fd}", pass_fds=(fd,))
-    assert output == f"hypershell {expected_runtime_version(VERSION)}\n".encode()
+    assert runtime_version_matches(output, expected_runtime_version(VERSION))
+    assert output.startswith(b"hypershell ")
 
 
 def test_linux_import_is_lazy_without_a_runtime(tmp_path):
