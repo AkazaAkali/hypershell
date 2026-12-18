@@ -1,8 +1,8 @@
 //! Exact, disposable-object ACL transactions; not a workspace provisioner.
 //! The trusted caller must supply independently verified, controller-owned
-//! objects in a private namespace, hold delete-excluding handles, and
-//! serialize access to their ACLs. Directory grants are explicit, non-inheriting create rights; this
-//! does not revoke existing handles or manage arbitrary inherited ACLs.
+//! objects in a private namespace and serialize access to their ACLs. Protected
+//! objects stay pinned. Deletable objects are unpinned once their recovery record
+//! is durable and their ACLs are applied.
 //! Scoped caller-owned objects additionally admit usual allow/deny inheritance.
 
 use std::{
@@ -11,6 +11,7 @@ use std::{
     io,
     mem::size_of,
     os::windows::io::AsRawHandle,
+    path::Path,
     ptr::{null, null_mut},
     slice,
 };
@@ -37,7 +38,8 @@ use windows_sys::Win32::{
 };
 
 pub(crate) const MAX_TARGETS: usize = 64;
-const DENY_ADMIN: u32 = DELETE | WRITE_DAC | WRITE_OWNER;
+const DENY_SECURITY_CHANGE: u32 = WRITE_DAC | WRITE_OWNER;
+const DENY_ADMIN: u32 = DELETE | DENY_SECURITY_CHANGE;
 const DENY_MUTATION: u32 =
     DENY_ADMIN | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA | FILE_WRITE_EA;
 
@@ -84,10 +86,22 @@ impl FileIdentity {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ExactAccess {
     ReadWrite,
+    ReadWriteDelete,
     ReadOnly,
     Deny,
     DirectoryCreate,
+    DirectoryCreateDelete,
     DirectoryReadOnly,
+}
+
+impl ExactAccess {
+    fn allows_delete(self) -> bool {
+        matches!(self, Self::ReadWriteDelete | Self::DirectoryCreateDelete)
+    }
+
+    fn allows_create(self) -> bool {
+        matches!(self, Self::DirectoryCreate | Self::DirectoryCreateDelete)
+    }
 }
 
 pub(crate) struct ExactTarget {
@@ -392,12 +406,28 @@ impl NewAcl {
         let existing = prior.entries(mode)?;
         let (deny, grant) = match access {
             ExactAccess::ReadWrite => (DENY_ADMIN, FILE_GENERIC_READ | FILE_GENERIC_WRITE),
+            ExactAccess::ReadWriteDelete => (
+                DENY_SECURITY_CHANGE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            ),
             ExactAccess::ReadOnly => (DENY_MUTATION, FILE_GENERIC_READ),
             ExactAccess::Deny => (FILE_ALL_ACCESS, 0),
-            ExactAccess::DirectoryCreate => (
-                DENY_ADMIN | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA,
-                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
-            ),
+            ExactAccess::DirectoryCreate | ExactAccess::DirectoryCreateDelete => {
+                let delete = if access.allows_delete() {
+                    DELETE | FILE_WRITE_ATTRIBUTES
+                } else {
+                    0
+                };
+                (
+                    (DENY_ADMIN | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA)
+                        & !delete,
+                    FILE_GENERIC_READ
+                        | FILE_GENERIC_EXECUTE
+                        | FILE_ADD_FILE
+                        | FILE_ADD_SUBDIRECTORY
+                        | delete,
+                )
+            }
             ExactAccess::DirectoryReadOnly => (
                 DENY_MUTATION | FILE_DELETE_CHILD,
                 FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
@@ -407,7 +437,7 @@ impl NewAcl {
         let bytes = size_of::<ACL>()
             + existing.len()
             + 2 * (16 + account.len + task.len)
-            + if mode.scoped() && matches!(access, ExactAccess::DirectoryCreate) {
+            + if mode.scoped() && access.allows_create() {
                 20 + 8 + owner.len
             } else {
                 0
@@ -444,7 +474,7 @@ impl NewAcl {
             for sid in [account, task].into_iter().filter(|_| grant != 0) {
                 require(AddAccessAllowedAceEx(acl, revision, 0, grant, sid.ptr()))?;
             }
-            if mode.scoped() && matches!(access, ExactAccess::DirectoryCreate) {
+            if mode.scoped() && access.allows_create() {
                 // The Windows default token DACL is not used if an object
                 // inherits an ACL. Let only the actual creator use new output
                 // directories and files. CREATOR OWNER substitutes the true
@@ -457,7 +487,7 @@ impl NewAcl {
                     acl,
                     revision,
                     OBJECT_AND_CONTAINER_INHERIT_ONLY,
-                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
                     creator_owner.ptr(),
                 ))?;
                 // The broker runs under a distinct account. New outputs must
@@ -547,6 +577,7 @@ struct Change {
     original_entries: Vec<u8>,
     replacement: NewAcl,
     replacement_entries: Vec<u8>,
+    original_path: Option<String>,
 }
 
 pub(crate) struct AppliedAcl {
@@ -554,6 +585,14 @@ pub(crate) struct AppliedAcl {
 }
 
 impl AppliedAcl {
+    /// Retain object pins after a durable journal takes ownership of rollback.
+    pub(crate) fn into_journal_pins(mut self) -> Vec<ExactTarget> {
+        std::mem::take(&mut self.changes)
+            .into_iter()
+            .map(|change| change.target)
+            .collect()
+    }
+
     /// Release delete-excluding handles without changing ACL state. Only call
     /// after the run journal contains all entries and remains live for recovery.
     pub(crate) fn release_for_journal_recovery(mut self) {
@@ -645,13 +684,19 @@ pub(crate) struct AclUndoEntry {
     pub(crate) owner: Vec<u8>,
     pub(crate) revision: u8,
     pub(crate) mode: AclMode,
+    pub(crate) delete_allowed: bool,
+    /// For diagnostics only. Recovery never reopens this path.
+    pub(crate) original_path: Option<String>,
     pub(crate) original: Vec<u8>,
     pub(crate) replacement: Vec<u8>,
 }
 
 impl AclUndoEntry {
     pub(crate) fn verify(&self) -> io::Result<()> {
-        if self.file.file_index == 0 || self.original == self.replacement {
+        if self.file.file_index == 0
+            || self.original == self.replacement
+            || (self.delete_allowed && !self.mode.scoped())
+        {
             return Err(unsupported("invalid file recovery entry"));
         }
         Sid::new(&self.owner)?;
@@ -774,6 +819,16 @@ impl PlannedAcl {
         Ok(())
     }
 
+    pub(crate) fn label_target(&mut self, identity: FileIdentity, path: &Path) {
+        if let Some(change) = self
+            .changes
+            .iter_mut()
+            .find(|change| change.target.expected == identity)
+        {
+            change.original_path = Some(path.to_string_lossy().into_owned());
+        }
+    }
+
     pub(crate) fn recovery_entries(&self) -> Vec<AclUndoEntry> {
         self.changes
             .iter()
@@ -783,6 +838,8 @@ impl PlannedAcl {
                 // SAFETY: Change owns a live checked original security descriptor.
                 revision: unsafe { (*change.original.dacl).AclRevision },
                 mode: change.mode,
+                delete_allowed: change.target.access.allows_delete(),
+                original_path: change.original_path.clone(),
                 original: change.original_entries.clone(),
                 replacement: change.replacement_entries.clone(),
             })
@@ -795,7 +852,15 @@ impl PlannedAcl {
     ) -> io::Result<AppliedAcl> {
         // No file ACLs are changed if the caller cannot durably record the plan.
         persist(&self.recovery_entries())?;
-        commit(self.changes, |_| Ok(()))
+        let mut applied = commit(self.changes, |_| Ok(()))?;
+        // Once a workload can start, held descendant handles would prevent
+        // recursive deletion or make NTFS defer removing a name. Keep only
+        // pins for ACLs that the workload cannot delete. Deletable ACLs are
+        // recovered by their exact file ID from the durable record.
+        applied
+            .changes
+            .retain(|change| !change.target.access.allows_delete());
+        Ok(applied)
     }
 }
 
@@ -885,7 +950,10 @@ fn preflight(
     targets.sort_by_key(|target| {
         let writable = matches!(
             target.access,
-            ExactAccess::ReadWrite | ExactAccess::DirectoryCreate
+            ExactAccess::ReadWrite
+                | ExactAccess::ReadWriteDelete
+                | ExactAccess::DirectoryCreate
+                | ExactAccess::DirectoryCreateDelete
         );
         // NTFS may report inherited children as protected while their
         // parent's inheritable rules are temporarily different, even when
@@ -907,7 +975,9 @@ fn preflight(
         }
         let directory = matches!(
             target.access,
-            ExactAccess::DirectoryCreate | ExactAccess::DirectoryReadOnly
+            ExactAccess::DirectoryCreate
+                | ExactAccess::DirectoryCreateDelete
+                | ExactAccess::DirectoryReadOnly
         );
         if !matches!(target.access, ExactAccess::Deny) && target.expected.directory != directory {
             return Err(unsupported(
@@ -950,6 +1020,7 @@ fn preflight(
             original_entries,
             replacement,
             replacement_entries,
+            original_path: None,
         });
     }
     Ok(changes)
@@ -1060,6 +1131,54 @@ mod tests {
         }
         install(&file, acl, AclMode::Exact).unwrap();
         (path, file)
+    }
+
+    #[test]
+    fn force_delete_only_grants_attributes_on_deletable_objects() {
+        let root = Temp::create();
+        let (_, file) = fixture(&root.0, "baseline.txt");
+        let original = Snapshot::of(&file, true).unwrap();
+        let account = Sid::new(&ACCOUNT).unwrap();
+        let owner = Sid::new(&original.owner).unwrap();
+        let mut cap = vec![1, 4, 0, 0, 0, 0, 0, 9];
+        cap.extend([1u32, 2, 3, 4].into_iter().flat_map(u32::to_le_bytes));
+        let cap = Sid::new(&cap).unwrap();
+        for (access, deletable, directory) in [
+            (ExactAccess::ReadOnly, false, false),
+            (ExactAccess::DirectoryCreateDelete, true, true),
+            (ExactAccess::DirectoryCreate, false, true),
+            (ExactAccess::DirectoryReadOnly, false, true),
+        ] {
+            let plan = NewAcl::for_file(&original, AclMode::Exact, access, &account, &cap, &owner)
+                .unwrap();
+            let entries = unsafe { acl_entries(plan.ptr(), AclMode::Exact).unwrap() };
+            let mut remaining = entries.as_slice();
+            let mut grant = 0;
+            let mut deny = 0;
+            while !remaining.is_empty() {
+                let len = u16::from_le_bytes(remaining[2..4].try_into().unwrap()) as usize;
+                let (ace, rest) = remaining.split_at(len);
+                if ace[8..] == ACCOUNT {
+                    let mask = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+                    if ace[0] == 0 {
+                        grant |= mask;
+                    } else {
+                        deny |= mask;
+                    }
+                }
+                remaining = rest;
+            }
+            let deletion = DELETE | FILE_WRITE_ATTRIBUTES;
+            assert_eq!(grant & deletion, if deletable { deletion } else { 0 });
+            assert_eq!(deny & deletion, if deletable { 0 } else { deletion });
+            assert_eq!(
+                grant & (WRITE_DAC | WRITE_OWNER | FILE_WRITE_EA | FILE_DELETE_CHILD),
+                0
+            );
+            if !directory {
+                assert_eq!(grant & (FILE_WRITE_DATA | FILE_APPEND_DATA), 0);
+            }
+        }
     }
 
     #[test]

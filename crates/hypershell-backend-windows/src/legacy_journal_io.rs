@@ -10,20 +10,21 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
         Foundation::{
-            OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+            RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
-            FILE_TRAVERSE, FILE_TYPE_DISK, FileDispositionInfo, GetFileInformationByHandle,
-            GetFileType, SYNCHRONIZE, SetFileInformationByHandle,
+            FileDispositionInfo, GetFileInformationByHandle, GetFileType,
+            SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+            READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -50,21 +51,21 @@ pub(crate) fn open_run_record(
             "zero Legacy journal lease ID",
         ));
     }
-    open_fixed_leaf(directory, &format!("{lease_id:032x}.run"), use_for)
+    open_fixed_leaf(directory, &format!("{lease_id:032x}.run"), use_for, 0)
 }
 
 pub(crate) fn open_installation_record(
     directory: BorrowedHandle<'_>,
     use_for: JournalOpen,
 ) -> io::Result<File> {
-    open_fixed_leaf(directory, "installation-v1", use_for)
+    open_fixed_leaf(directory, "installation-v1", use_for, 0)
 }
 
 pub(crate) fn open_registration_record(
     directory: BorrowedHandle<'_>,
     use_for: JournalOpen,
 ) -> io::Result<File> {
-    open_fixed_leaf(directory, "registration-v1", use_for)
+    open_shared_metadata(directory, "registration-v1", use_for)
 }
 
 /// Open exactly one validated component under a live parent. Neither
@@ -74,8 +75,15 @@ pub(crate) fn pin_component(
     directory: BorrowedHandle<'_>,
     component: &[u16],
     child_directory: bool,
+    inspect_security: bool,
 ) -> io::Result<File> {
-    open_component(directory, component, child_directory, None)
+    open_component_inner(
+        directory,
+        component,
+        child_directory,
+        None,
+        inspect_security,
+    )
 }
 
 pub(crate) fn open_component(
@@ -83,6 +91,16 @@ pub(crate) fn open_component(
     component: &[u16],
     child_directory: bool,
     acl_rights: Option<u32>,
+) -> io::Result<File> {
+    open_component_inner(directory, component, child_directory, acl_rights, false)
+}
+
+fn open_component_inner(
+    directory: BorrowedHandle<'_>,
+    component: &[u16],
+    child_directory: bool,
+    acl_rights: Option<u32>,
+    inspect_security: bool,
 ) -> io::Result<File> {
     if component.is_empty()
         || component.len() > 255
@@ -97,7 +115,41 @@ pub(crate) fn open_component(
             "expected one Legacy path component",
         ));
     }
-    let mut name = component.to_vec();
+    let (access, kind) = if child_directory {
+        (FILE_TRAVERSE, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE)
+    };
+    let access = acl_rights.unwrap_or(access)
+        | FILE_READ_ATTRIBUTES
+        | SYNCHRONIZE
+        | if inspect_security { READ_CONTROL } else { 0 };
+    let sharing = FILE_SHARE_READ
+        | if acl_rights.is_some() {
+            FILE_SHARE_WRITE
+        } else {
+            0
+        };
+    open_relative(
+        directory,
+        component.to_vec(),
+        access,
+        sharing,
+        FILE_OPEN,
+        kind,
+        0,
+    )
+}
+
+fn open_relative(
+    directory: BorrowedHandle<'_>,
+    mut name: Vec<u16>,
+    access: u32,
+    sharing: u32,
+    disposition: u32,
+    kind: u32,
+    attributes: u32,
+) -> io::Result<File> {
     let len = (name.len() * size_of::<u16>()) as u16;
     let name = UNICODE_STRING {
         Length: len,
@@ -113,27 +165,17 @@ pub(crate) fn open_component(
     };
     let mut raw = null_mut();
     let mut iosb = IO_STATUS_BLOCK::default();
-    let (access, kind) = if child_directory {
-        (FILE_TRAVERSE, FILE_DIRECTORY_FILE)
-    } else {
-        (FILE_READ_DATA, FILE_NON_DIRECTORY_FILE)
-    };
-    // SAFETY: all native structures are live and the parent handle is held.
+    // SAFETY: the parent handle, UTF-16 buffer and output structures remain live.
     let code = unsafe {
         NtCreateFile(
             &mut raw,
-            acl_rights.unwrap_or(access) | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            access,
             &attrs,
             &mut iosb,
             null(),
-            0,
-            FILE_SHARE_READ
-                | if acl_rights.is_some() {
-                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
-                } else {
-                    0
-                },
-            FILE_OPEN,
+            attributes,
+            sharing,
+            disposition,
             kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
             0,
@@ -145,8 +187,9 @@ pub(crate) fn open_component(
         ));
     }
     if raw.is_null() {
-        return Err(io::Error::other("Legacy path pin returned no handle"));
+        return Err(io::Error::other("Legacy relative open returned no handle"));
     }
+    // SAFETY: success returned an independently owned handle.
     Ok(unsafe { File::from_raw_handle(raw) })
 }
 
@@ -154,7 +197,7 @@ pub(crate) fn open_worker_secret(
     directory: BorrowedHandle<'_>,
     use_for: JournalOpen,
 ) -> io::Result<File> {
-    open_fixed_leaf(directory, "worker-dpapi-v1", use_for)
+    open_shared_metadata(directory, "worker-dpapi-v1", use_for)
 }
 
 #[cfg(feature = "legacy-dev-trial")]
@@ -162,64 +205,44 @@ pub(crate) fn open_namespace_record(
     directory: BorrowedHandle<'_>,
     mode: JournalOpen,
 ) -> io::Result<File> {
-    open_fixed_leaf(directory, "namespace-v1", mode)
+    open_fixed_leaf(directory, "namespace-v1", mode, 0)
+}
+
+// Concurrent broker requests may pin the same immutable metadata. READ
+// sharing is sufficient for other readers and still excludes writes/deletes.
+fn open_shared_metadata(
+    directory: BorrowedHandle<'_>,
+    leaf: &str,
+    use_for: JournalOpen,
+) -> io::Result<File> {
+    let sharing = if matches!(use_for, JournalOpen::Read) {
+        FILE_SHARE_READ
+    } else {
+        0
+    };
+    open_fixed_leaf(directory, leaf, use_for, sharing)
 }
 
 fn open_fixed_leaf(
     directory: BorrowedHandle<'_>,
     leaf: &str,
     use_for: JournalOpen,
+    sharing: u32,
 ) -> io::Result<File> {
-    let mut name: Vec<u16> = leaf.encode_utf16().collect();
-    let len = (name.len() * size_of::<u16>()) as u16;
-    let name = UNICODE_STRING {
-        Length: len,
-        MaximumLength: len,
-        Buffer: name.as_mut_ptr(),
-    };
-    let attrs = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: directory.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        ..Default::default()
-    };
     let (access, disposition) = match use_for {
         JournalOpen::CreateNew => (FILE_GENERIC_WRITE | FILE_GENERIC_READ, FILE_CREATE),
         JournalOpen::Read => (FILE_GENERIC_READ, FILE_OPEN),
         JournalOpen::Retire => (FILE_GENERIC_READ | DELETE, FILE_OPEN),
     };
-    let mut raw = null_mut();
-    let mut iosb = IO_STATUS_BLOCK::default();
-    // SAFETY: valid directory handle, live filename buffer and writable outputs.
-    let code = unsafe {
-        NtCreateFile(
-            &mut raw,
-            access,
-            &attrs,
-            &mut iosb,
-            null(),
-            FILE_ATTRIBUTE_NORMAL,
-            0,
-            disposition,
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            null(),
-            0,
-        )
-    };
-    if code < 0 {
-        // SAFETY: conversion accepts any NTSTATUS.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(code) } as i32,
-        ));
-    }
-    if raw.is_null() {
-        return Err(io::Error::other(
-            "no file handle for Legacy recovery record",
-        ));
-    }
-    // SAFETY: success returned an independently owned handle.
-    let file = unsafe { File::from_raw_handle(raw) };
+    let file = open_relative(
+        directory,
+        leaf.encode_utf16().collect(),
+        access,
+        sharing,
+        disposition,
+        FILE_NON_DIRECTORY_FILE,
+        FILE_ATTRIBUTE_NORMAL,
+    )?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle and output buffer are live.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {

@@ -10,26 +10,26 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-        ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+        ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{
         Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_FILE_OBJECT,
         },
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        WinLocalSystemSid,
+        IsWellKnownSid, RevertToSelf, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     },
     System::{
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-            ImpersonateNamedPipeClient, PIPE_NOWAIT, PIPE_READMODE_MESSAGE,
-            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PeekNamedPipe,
+            ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_NOWAIT, PIPE_READMODE_MESSAGE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
         },
         Threading::{GetCurrentThread, OpenThreadToken},
     },
@@ -52,6 +52,10 @@ const CHUNK: usize = 3072;
 const PIPE_QUOTA: u32 = 64 * 1024;
 #[cfg(not(feature = "legacy-dev-trial"))]
 const PIPE_QUOTA: u32 = 4096;
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) const SERVICE_INSTANCES: u32 = 8;
+#[cfg(not(feature = "legacy-dev-trial"))]
+const SERVICE_INSTANCES: u32 = 1;
 pub(crate) const HELLO: &[u8; 8] = b"HSLHEL1\0";
 
 pub(crate) struct LocalPipe(OwnedHandle);
@@ -84,10 +88,21 @@ impl AuthenticatedPeer {
 
 impl LocalPipe {
     pub(crate) fn listen(caller: &str) -> io::Result<Self> {
-        Self::open(PIPE, caller, "O:SY")
+        Self::open(PIPE, caller, "O:SY", true, SERVICE_INSTANCES)
     }
 
-    fn open(name: &str, caller: &str, owner: &str) -> io::Result<Self> {
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn listen_worker(caller: &str) -> io::Result<Self> {
+        Self::open(PIPE, caller, "O:SY", false, SERVICE_INSTANCES)
+    }
+
+    fn open(
+        name: &str,
+        caller: &str,
+        owner: &str,
+        first: bool,
+        instances: u32,
+    ) -> io::Result<Self> {
         legacy_identity::pinned_sid(caller)?;
         // Specific READ/WRITE_DATA, READ_ATTRIBUTES, READ_CONTROL, and SYNCHRONIZE.
         // Generic write would grant FILE_CREATE_PIPE_INSTANCE; no owner or ACL
@@ -120,12 +135,17 @@ impl LocalPipe {
         let (pipe, error) = unsafe {
             let pipe = CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX
+                    | if first {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    },
                 PIPE_TYPE_MESSAGE
                     | PIPE_READMODE_MESSAGE
                     | PIPE_REJECT_REMOTE_CLIENTS
                     | PIPE_NOWAIT,
-                1,
+                instances,
                 PIPE_QUOTA,
                 PIPE_QUOTA,
                 0,
@@ -364,9 +384,7 @@ impl LocalPipe {
         let mut available = 0;
         let raw = self.0.as_raw_handle();
         // Any further write after the request is cancellation, never commands.
-        if unsafe {
-            PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut())
-        } == 0
+        if unsafe { PeekNamedPipe(raw, null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0
         {
             return false;
         }
@@ -420,7 +438,7 @@ impl LocalPipe {
 
     #[cfg(test)]
     pub(crate) fn listen_for_test(caller: &str) -> io::Result<Self> {
-        Self::open(&test_name(), caller, "O:SY")
+        Self::open(&test_name(), caller, "O:SY", true, 1)
     }
 }
 
@@ -466,7 +484,7 @@ fn verify_system_owner(raw: HANDLE) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn listen_as_fixture_owner(caller: &str) -> io::Result<LocalPipe> {
-    LocalPipe::open(&test_name(), caller, "")
+    LocalPipe::open(&test_name(), caller, "", true, 1)
 }
 
 /// Verify the kernel's server PID against SCM before sending even the fixed

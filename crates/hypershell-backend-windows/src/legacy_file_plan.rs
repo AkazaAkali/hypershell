@@ -32,7 +32,8 @@ use windows_sys::Win32::{
 const MAX_OBJECTS: usize = 16_384;
 const MAX_PATH_COMPONENTS: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FileIdentity {
     pub(crate) volume_serial: u32,
     pub(crate) file_index: u64,
@@ -220,7 +221,7 @@ fn is_system_powershell(key: &LocalPath) -> bool {
         .is_some_and(|system_shell| key.same(&system_shell))
 }
 
-fn inspect(path: &Path, allow_system_image_links: bool) -> Result<VerifiedObject, ExecutionError> {
+fn inspect(path: &Path, allow_image_links: bool) -> Result<VerifiedObject, ExecutionError> {
     // Open for attributes, not data or write access. Do not follow a final
     // reparse point. The planner also checks every existing ancestor.
     let handle = OpenOptions::new()
@@ -228,7 +229,7 @@ fn inspect(path: &Path, allow_system_image_links: bool) -> Result<VerifiedObject
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map_err(|error| inspect_failed(path, error))?;
-    inspect_handle_with_links(&handle, path, allow_system_image_links)
+    inspect_handle_with_links(&handle, path, allow_image_links)
 }
 
 fn inspect_handle(handle: &File, path: &Path) -> Result<VerifiedObject, ExecutionError> {
@@ -238,7 +239,7 @@ fn inspect_handle(handle: &File, path: &Path) -> Result<VerifiedObject, Executio
 fn inspect_handle_with_links(
     handle: &File,
     path: &Path,
-    allow_system_image_links: bool,
+    allow_image_links: bool,
 ) -> Result<VerifiedObject, ExecutionError> {
     let raw = handle.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -277,7 +278,7 @@ fn inspect_handle_with_links(
     }
 
     if !directory
-        && (info.nNumberOfLinks == 0 || (info.nNumberOfLinks > 1 && !allow_system_image_links))
+        && (info.nNumberOfLinks == 0 || (info.nNumberOfLinks > 1 && !allow_image_links))
     {
         return Err(refused("file has multiple or unknown hard links", path));
     }
@@ -298,14 +299,14 @@ fn inspect_handle_with_links(
 fn checked_existing(
     path: &Path,
     key: &LocalPath,
-    allow_system_image_links: bool,
+    allow_image_links: bool,
 ) -> Result<VerifiedObject, ExecutionError> {
     // Outside-to-inside ordering ensures an already present reparse ancestor
     // is observed without first inspecting the object it points to.
     let ancestors = path.ancestors().collect::<Vec<_>>();
     let mut object = None;
     for ancestor in ancestors.into_iter().rev().filter(|p| p.has_root()) {
-        let inspected = inspect(ancestor, ancestor == path && allow_system_image_links)?;
+        let inspected = inspect(ancestor, ancestor == path && allow_image_links)?;
         if ancestor != path && !inspected.directory {
             return Err(refused("non-directory ancestor", ancestor));
         }
@@ -362,13 +363,19 @@ pub(crate) fn pin_registration_object(
     path: &Path,
     is_directory: bool,
 ) -> Result<PinnedRegistrationObject, ExecutionError> {
-    pin_with_final_access(path, is_directory, None)
+    pin_with_final_access(path, is_directory, None, None, false)
+}
+
+pub(crate) fn pin_trusted_image(path: &Path) -> io::Result<PinnedRegistrationObject> {
+    pin_with_final_access(path, false, None, None, true).map_err(io::Error::other)
 }
 
 fn pin_with_final_access(
     path: &Path,
     is_directory: bool,
     acl_rights: Option<u32>,
+    workspace_root_depth: Option<usize>,
+    trusted_install: bool,
 ) -> Result<PinnedRegistrationObject, ExecutionError> {
     let key = local(path)?;
     if key.parts.is_empty() {
@@ -376,8 +383,13 @@ fn pin_with_final_access(
     }
     require_ntfs(path, &key)?;
     let mut prefix = PathBuf::from(format!("{}:\\", key.drive as char));
+    let inspect_security = if trusted_install {
+        windows_sys::Win32::Storage::FileSystem::READ_CONTROL
+    } else {
+        0
+    };
     let drive = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | inspect_security)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(&prefix)
@@ -386,12 +398,22 @@ fn pin_with_final_access(
     if !root.directory {
         return Err(refused("invalid volume root handle", &prefix));
     }
+    if trusted_install {
+        crate::legacy_journal_dir::verify_trusted_install_security(&drive, true)?;
+    }
     let mut chain = vec![drive];
     let mut object = root.clone();
     for (index, component) in key.parts.iter().enumerate() {
         prefix.push(std::ffi::OsString::from_wide(component));
         let expect_dir = is_directory || index + 1 < key.parts.len();
-        let handle = if let Some(rights) = acl_rights.filter(|_| index + 1 == key.parts.len()) {
+        // A cross-directory rename opens its destination directory for
+        // FILE_ADD_FILE. Share writes at the admitted workspace root so its
+        // own DACL can decide that access. The native open still excludes
+        // delete sharing and keeps the root identity pinned.
+        let rights = acl_rights
+            .filter(|_| index + 1 == key.parts.len())
+            .or_else(|| (workspace_root_depth == Some(index + 1)).then_some(FILE_TRAVERSE));
+        let handle = if let Some(rights) = rights {
             crate::legacy_journal_io::open_component(
                 chain.last().expect("pinned drive").as_handle(),
                 component,
@@ -403,11 +425,16 @@ fn pin_with_final_access(
                 chain.last().expect("pinned drive").as_handle(),
                 component,
                 expect_dir,
+                trusted_install,
             )
         }
         .map_err(|e| inspect_failed(&prefix, e))?;
-        let system_image = !expect_dir && acl_rights.is_none() && is_system_powershell(&key);
-        object = inspect_handle_with_links(&handle, &prefix, system_image)?;
+        // Git for Windows may hardlink machine-wide executables. Every
+        // link shares the verified NTFS file owner and DACL. Workspace files
+        // remain restricted to one link.
+        let allow_image_links = !expect_dir
+            && (trusted_install || (acl_rights.is_none() && is_system_powershell(&key)));
+        object = inspect_handle_with_links(&handle, &prefix, allow_image_links)?;
         if object.directory != expect_dir
             || object.identity.volume_serial != root.identity.volume_serial
         {
@@ -415,6 +442,9 @@ fn pin_with_final_access(
                 "registered path escaped its expected object type or volume",
                 &prefix,
             ));
+        }
+        if trusted_install {
+            crate::legacy_journal_dir::verify_trusted_install_security(&handle, false)?;
         }
         chain.push(handle);
     }
@@ -453,13 +483,15 @@ pub(crate) fn pin_caller_workspace(
     {
         return Err(deny());
     }
-    let pin = pin_registration_object(path, true).map_err(io::Error::other)?;
+    let pin = pin_with_final_access(path, true, None, Some(child_key.parts.len()), false)
+        .map_err(io::Error::other)?;
     let ancestor = &pin._chain[parent_key.parts.len()];
     let parent_on_chain = inspect_handle(ancestor, parent).map_err(io::Error::other)?;
     if parent_on_chain.identity != parent_id || !parent_on_chain.directory {
         return Err(deny());
     }
-    // All ancestors and the object are now pinned without write/delete share.
+    // Ancestors are pinned without write/delete share. The workspace root
+    // permits writable directory opens under its own ACL and excludes delete.
     let control = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -492,8 +524,14 @@ pub(crate) fn open_scoped_acl_target(
             "Legacy ACL target is outside the admitted root",
         ));
     }
-    let mut pinned =
-        pin_with_final_access(path, directory, Some(rights)).map_err(io::Error::other)?;
+    let mut pinned = pin_with_final_access(
+        path,
+        directory,
+        Some(rights),
+        Some(root_key.parts.len()),
+        false,
+    )
+    .map_err(io::Error::other)?;
     let anchor =
         inspect_handle(&pinned._chain[root_key.parts.len()], root).map_err(io::Error::other)?;
     if anchor.identity != root_id || !anchor.directory {
@@ -555,8 +593,15 @@ fn plan_paths(
     readonly: &[PathBuf],
     optional_absent: &[PathBuf],
 ) -> Result<LegacyFilePlan, ExecutionError> {
-    if readonly.len() + optional_absent.len() != 3 || writable.len() != 2 {
-        return Err(refused("unsupported installed Legacy workspace shape", workspace));
+    let protected = [workspace.join(".agents"), workspace.join(".codex")];
+    if writable.len() != 2
+        || readonly.len() + optional_absent.len() != protected.len()
+        || !protected.iter().all(|p| readonly.contains(p) || optional_absent.contains(p))
+    {
+        return Err(refused(
+            "unsupported installed Legacy workspace shape",
+            workspace,
+        ));
     }
     let work_key = local(workspace)?;
     let scratch_key = local(scratch)?;
@@ -593,7 +638,10 @@ fn plan_paths(
         saw_scratch |= key.same(&scratch_key);
     }
     if !saw_workspace || !saw_scratch {
-        return Err(refused("expected only workspace and scratch write grants", workspace));
+        return Err(refused(
+            "expected only workspace and scratch write grants",
+            workspace,
+        ));
     }
 
     let inside_work = |path: &Path| {
@@ -616,14 +664,10 @@ fn plan_paths(
     let sorted = |paths: &[PathBuf]| {
         let mut paths = paths.to_vec();
         paths.sort_unstable();
-        paths.dedup();
         paths
     };
     let read_only = sorted(readonly);
     let absent_optional = sorted(optional_absent);
-    if read_only.len() + absent_optional.len() != 3 {
-        return Err(refused("duplicate protected workspace paths", workspace));
-    }
     Ok(LegacyFilePlan {
         create_scratch: scratch.to_path_buf(),
         workspace: workspace.to_path_buf(),
@@ -663,8 +707,8 @@ mod tests {
 
     fn job(root: &Path, extra_deny: Option<&str>) -> JobSpec {
         let workspace = root.join("workspace");
-        fs::create_dir_all(workspace.join(".git")).unwrap();
-        fs::write(workspace.join(".git").join("protected"), "fixture").unwrap();
+        fs::create_dir_all(workspace.join(".agents")).unwrap();
+        fs::write(workspace.join(".agents").join("protected"), "fixture").unwrap();
         let context = CompileContext {
             workspace,
             job_scratch: root.to_path_buf(),
@@ -686,23 +730,47 @@ mod tests {
     }
 
     #[test]
+    fn admitted_root_shares_destination_write_but_stays_pinned() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ADD_FILE, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+        };
+
+        let temp = TestDir::new();
+        let workspace = temp.0.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let moved = temp.0.join("moved");
+        let depth = local(&workspace).unwrap().parts.len();
+        let pin = pin_with_final_access(&workspace, true, None, Some(depth), false).unwrap();
+        let writer = OpenOptions::new()
+            .access_mode(FILE_ADD_FILE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&workspace)
+            .unwrap();
+        drop(writer);
+        assert!(fs::rename(&workspace, &moved).is_err());
+        drop(pin);
+        fs::rename(&workspace, &moved).unwrap();
+    }
+
+    #[test]
     fn explicit_job_preserves_readonly_and_never_creates_scratch() {
         let root = TestDir::new();
         let job = job(&root.0, None);
         let plan = plan(&job).unwrap();
         let workspace = job.snapshot.workspace_root();
         assert_eq!(plan.workspace, workspace);
-        assert_eq!(plan.read_only, [workspace.join(".git")]);
+        assert_eq!(plan.read_only, [workspace.join(".agents")]);
         assert_eq!(
             plan.absent_optional,
-            [workspace.join(".agents"), workspace.join(".codex")]
+            [workspace.join(".codex")]
         );
         assert_eq!(plan.create_scratch, job.snapshot.job_scratch_root());
         assert!(!plan.create_scratch.exists());
         assert!(
             plan.workspace_objects
                 .iter()
-                .any(|object| object.path == workspace.join(".git").join("protected"))
+                .any(|object| object.path == workspace.join(".agents").join("protected"))
         );
     }
 
@@ -711,8 +779,12 @@ mod tests {
         let root = TestDir::new();
         fs::create_dir_all(root.0.join("workspace").join("deny")).unwrap();
         for rule in ["${WORKSPACE}/deny", "${WORKSPACE}/absent"] {
-            assert!(plan(&job(&root.0, Some(rule)))
-                .unwrap_err().to_string().contains("does not support explicit deny rules"));
+            assert!(
+                plan(&job(&root.0, Some(rule)))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not support explicit deny rules")
+            );
         }
     }
 

@@ -2,9 +2,9 @@
 use crate::{
     legacy_acl::PlannedAcl,
     legacy_identity,
-    legacy_journal_dir::{JournalDirId, TrustedJournalDir, verify_record_security},
-    legacy_journal_io::{JournalOpen, open_installation_record},
-    legacy_run_guard::{LegacyRunGuard, RegisteredLegacyRun},
+    legacy_journal_dir::{verify_record_security, JournalDirId, TrustedJournalDir},
+    legacy_journal_io::{open_installation_record, JournalOpen},
+    legacy_run_guard::LegacyRunLease,
     legacy_token,
 };
 use std::{
@@ -16,11 +16,16 @@ use std::{
         io::{AsHandle, BorrowedHandle},
     },
     path::{Path, PathBuf},
-    ptr::{NonNull, null_mut},
+    ptr::{null_mut, NonNull},
 };
-use windows_sys::Win32::{
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT_PATH, SHGetKnownFolderPath},
+use windows_sys::{
+    core::GUID,
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT_PATH,
+        },
+    },
 };
 
 const MAGIC: &str = "hypershell-legacy-installation-v1";
@@ -146,9 +151,9 @@ impl InstalledController {
 
     /// The service must provide the actual authenticated local peer token.
     /// Single-run admission intentionally refuses any uncleared record.
-    /// The owning service must be exclusive; borrowing prevents re-entry in it.
+    /// The coordinator holds exclusive admission while constructing a lease.
     fn authorize_local_peer(
-        &mut self,
+        &self,
         peer: BorrowedHandle<'_>,
     ) -> io::Result<(&TrustedJournalDir, &str, &str)> {
         legacy_token::verify_installed_caller(peer, &self.caller)?;
@@ -177,6 +182,11 @@ impl InstalledController {
         crate::legacy_local_pipe::LocalPipe::listen(&self.caller_text)
     }
 
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn local_worker_endpoint(&self) -> io::Result<crate::legacy_local_pipe::LocalPipe> {
+        crate::legacy_local_pipe::LocalPipe::listen_worker(&self.caller_text)
+    }
+
     /// A decoded request is not authority. First verify the authenticated
     /// caller and installed worker, then consult only the protected registration.
     /// Result is a preflight receipt, not a runnable command.
@@ -194,27 +204,6 @@ impl InstalledController {
             policy_hash,
             &self.caller,
         )
-    }
-
-    /// Compile the broker-owned built-in with the exact pinned workspace.
-    /// The sender cannot nominate a policy document, path, scratch or limits.
-    /// This is still preflight; filesystem grants must be realized separately.
-    pub(crate) fn preflight_registered_run(
-        &self,
-        peer: &crate::legacy_local_pipe::AuthenticatedPeer,
-        intent: &crate::legacy_run_request::RunIntent,
-    ) -> io::Result<(
-        crate::legacy_registration::RegisteredIntent,
-        crate::legacy_file_plan::LegacyFilePlan,
-    )> {
-        let profile = crate::legacy_registration::legacy_profile()?;
-        let receipt = self.prepare_registered_intent(peer, intent, profile.document_hash())?;
-        let scratch = self
-            .record_path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing Legacy install root"))?;
-        let file_plan = receipt.plan_profile(&profile, scratch)?;
-        Ok((receipt, file_plan))
     }
 
     #[cfg(feature = "legacy-dev-trial")]
@@ -264,6 +253,17 @@ impl InstalledController {
         peer: &crate::legacy_local_pipe::AuthenticatedPeer,
     ) -> io::Result<()> {
         self.verify_status_peer(peer)?;
+        self.recover_registered()
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn recover_offline(&self) -> io::Result<()> {
+        crate::legacy_account_secret::require_system()?;
+        self.recover_registered()
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    fn recover_registered(&self) -> io::Result<()> {
         if self.cleanup_clear()? {
             return Ok(());
         }
@@ -275,8 +275,11 @@ impl InstalledController {
         }
         crate::legacy_registration::Registration::validate_scoped_installation(&self._root)?;
         legacy_identity::verify_local_account(&self.worker, &self.worker_sid)?;
-        // The installed controller holds the exclusive configuration handle.
-        // Only one authenticated request can enter recovery or admission.
+        // The exclusive configuration handle rules out another controller.
+        // Pin the authenticated registered workspace identity before restoring
+        // any file from the durable journal.
+        let _workspace =
+            crate::legacy_namespace::pin_recovery_workspace(&self._root, &self.caller, boot)?;
         let mut records = std::fs::read_dir(&self.record_path)?;
         if let Some(entry) = records.next().transpose()? {
             crate::legacy_namespace::require_completed_creation(&self._root)?;
@@ -333,10 +336,15 @@ impl InstalledController {
         crate::legacy_account_secret::logon_worker(&self._root, &self.worker, &self.worker_sid)
     }
 
-    /// Internal only while the installed execution profile and transport
-    /// are being qualified. No sender-provided paths, handles or token.
+    pub(crate) fn scratch_parent(&self) -> io::Result<&Path> {
+        self.record_path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing Legacy install root"))
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_registered<'a>(
-        &'a mut self,
+        &'a self,
         peer: &crate::legacy_local_pipe::AuthenticatedPeer,
         intent: &crate::legacy_run_request::RunIntent,
         trusted_policy_hash: &str,
@@ -346,52 +354,58 @@ impl InstalledController {
             &[u8; 28],
             [u32; 4],
         ) -> io::Result<PlannedAcl>,
-    ) -> io::Result<RegisteredLegacyRun<'a>> {
+    ) -> io::Result<crate::legacy_run_guard::RegisteredLegacyRun<'a>> {
         let registration = self.prepare_registered_intent(peer, intent, trusted_policy_hash)?;
-        let guard = self.arm_for_peer(peer.token(), capability, |sid, key| {
+        let guard = self.arm_test_peer(peer.token(), capability, |sid, key| {
             plan(&registration, sid, key)
         })?;
-        Ok(RegisteredLegacyRun::new(guard, registration))
+        Ok(crate::legacy_run_guard::RegisteredLegacyRun {
+            guard,
+            registration,
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn arm_test_peer(
-        &mut self,
+        &self,
         peer: BorrowedHandle<'_>,
         capability: [u32; 4],
         plan: impl FnOnce(&[u8; 28], [u32; 4]) -> io::Result<PlannedAcl>,
-    ) -> io::Result<LegacyRunGuard<'_>> {
-        self.arm_for_peer(peer, capability, plan)
+    ) -> io::Result<crate::legacy_run_guard::LegacyRunGuard<'_>> {
+        let (journal, name, sid) = self.authorize_local_peer(peer)?;
+        crate::legacy_run_guard::LegacyRunGuard::arm(journal, name, sid, capability, plan)
     }
 
-    fn arm_for_peer(
-        &mut self,
-        peer: BorrowedHandle<'_>,
-        fresh_capability: [u32; 4],
+    pub(crate) fn arm_lease(
+        &self,
+        peer: &crate::legacy_local_pipe::AuthenticatedPeer,
+        capability: [u32; 4],
         plan: impl FnOnce(&[u8; 28], [u32; 4]) -> io::Result<PlannedAcl>,
-    ) -> io::Result<LegacyRunGuard<'_>> {
-        let (journal, name, sid) = self.authorize_local_peer(peer)?;
-        LegacyRunGuard::arm(journal, name, sid, fresh_capability, plan)
+    ) -> io::Result<LegacyRunLease<'_>> {
+        let (journal, name, sid) = self.authorize_local_peer(peer.token())?;
+        LegacyRunLease::arm(journal, name, sid, capability, plan)
     }
 }
 
 pub(crate) fn program_data() -> io::Result<PathBuf> {
+    default_known_folder(&FOLDERID_ProgramData)
+}
+
+pub(crate) fn program_files() -> io::Result<PathBuf> {
+    default_known_folder(&FOLDERID_ProgramFiles)
+}
+
+fn default_known_folder(folder: &GUID) -> io::Result<PathBuf> {
     let mut p = null_mut();
     // SAFETY: OS-known default directory, no environment or project parameter.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_ProgramData,
-            KF_FLAG_DEFAULT_PATH as u32,
-            null_mut(),
-            &mut p,
-        )
-    };
+    let hr =
+        unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT_PATH as u32, null_mut(), &mut p) };
     if hr < 0 {
         return Err(io::Error::other(format!(
-            "cannot resolve ProgramData: {hr:#x}"
+            "cannot resolve default Windows known folder: {hr:#x}"
         )));
     }
-    let p = NonNull::new(p).ok_or_else(|| invalid("OS returned no ProgramData path"))?;
+    let p = NonNull::new(p).ok_or_else(|| invalid("OS returned no Windows known folder path"))?;
     let mut len = 0;
     // SAFETY: successfully allocated, NUL-terminated Windows COM string.
     let result = unsafe {

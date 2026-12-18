@@ -9,6 +9,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$ProjectParent,
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PowerShell,
     [Parameter(ParameterSetName = 'Install')][string]$Python,
+    [Parameter(ParameterSetName = 'Install')][switch]$Git,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -173,6 +174,7 @@ try {
     $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value,
              $approved.Value, $workspace.TrimEnd('\'), $shell)
     if ($pythonImage) { $arg += $pythonImage }
+    if ($Git) { $arg += '--git' }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
     $start.Arguments = ($arg | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -203,6 +205,7 @@ try {
     $serviceCreated = $true
     Start-Service -Name $name
     Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
+    Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_
     if ($serviceCreated) {

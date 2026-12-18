@@ -163,6 +163,7 @@ fn sid_is_trusted(sid: &[u8]) -> bool {
 enum AclScope {
     Directory,
     Record,
+    TrustedInstall { volume_root: bool },
 }
 
 fn inspect_ace(ace: &[u8], scope: AclScope) -> io::Result<bool> {
@@ -173,6 +174,10 @@ fn inspect_ace(ace: &[u8], scope: AclScope) -> io::Result<bool> {
     let allowed_flags = match scope {
         AclScope::Directory => INHERIT,
         AclScope::Record => INHERITED_ACE as u8,
+        AclScope::TrustedInstall { volume_root } => {
+            check_install_ace(*kind, *flags, mask, sid, volume_root)?;
+            return Ok(false);
+        }
     };
     if *kind != ACCESS_ALLOWED_ACE_TYPE
         || (*flags != 0 && *flags != allowed_flags)
@@ -187,6 +192,57 @@ fn inspect_ace(ace: &[u8], scope: AclScope) -> io::Result<bool> {
     Ok(mask == FILE_ALL_ACCESS
         && (matches!(scope, AclScope::Record) || *flags == INHERIT)
         && sid == SYSTEM_SID)
+}
+
+fn install_sid_is_trusted(sid: &[u8]) -> bool {
+    // NT SERVICE\TrustedInstaller, in binary SID form.
+    const TRUSTED_INSTALLER: &[u8] = &[
+        1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35,
+        109, 87, 0, 119, 110, 192, 2, 100, 135,
+    ];
+    sid_is_trusted(sid) || sid == TRUSTED_INSTALLER
+}
+
+fn check_install_ace(
+    kind: u8,
+    flags: u8,
+    mask: u32,
+    sid: &[u8],
+    volume_root: bool,
+) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_ALL, GENERIC_WRITE},
+        Security::INHERIT_ONLY_ACE,
+        Storage::FileSystem::{
+            DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+            FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+        },
+    };
+
+    // Inherit-only and access-denied entries grant no rights on this object.
+    if flags & INHERIT_ONLY_ACE as u8 != 0 || kind == 1 {
+        return Ok(());
+    }
+    let mut modifying = DELETE
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_WRITE_EA
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_ALL
+        | GENERIC_WRITE;
+    // Windows can allow standard users to create siblings at a volume root.
+    // Write and delete rights on the existing Program Files entry are checked
+    // at that entry, with delete-child rights separately checked at the root.
+    if !volume_root {
+        modifying |= FILE_WRITE_DATA | FILE_APPEND_DATA;
+    }
+    if kind != ACCESS_ALLOWED_ACE_TYPE || (mask & modifying != 0 && !install_sid_is_trusted(sid)) {
+        return Err(denied(
+            "Legacy Git installation path allows untrusted modification",
+        ));
+    }
+    Ok(())
 }
 
 struct SecurityDescriptor(*mut c_void);
@@ -204,6 +260,10 @@ impl Drop for SecurityDescriptor {
 /// checks record type, link count and reparse attributes on the same handle.
 pub(crate) fn verify_record_security(file: &File) -> io::Result<()> {
     inspect_security(file, AclScope::Record)
+}
+
+pub(crate) fn verify_trusted_install_security(file: &File, volume_root: bool) -> io::Result<()> {
+    inspect_security(file, AclScope::TrustedInstall { volume_root })
 }
 
 fn inspect_security(file: &File, scope: AclScope) -> io::Result<()> {
@@ -251,11 +311,18 @@ unsafe fn inspect_descriptor(
             "Legacy journal requires a valid non-null DACL (protected on directories)",
         ));
     }
-    // SAFETY: the owner pointer supplied by Windows is a valid SID.
-    let count = unsafe { *owner.cast::<u8>().add(1) };
-    if !matches!(count, 1 | 2)
-        || !sid_is_trusted(unsafe { slice::from_raw_parts(owner.cast(), 8 + 4 * count as usize) })
-    {
+    use windows_sys::Win32::Security::{GetLengthSid, IsValidSid};
+    // SAFETY: the owner is in the live descriptor. Validate before reading its length.
+    if unsafe { IsValidSid(owner) } == 0 {
+        return Err(denied("invalid Legacy owner SID"));
+    }
+    let owner = unsafe { slice::from_raw_parts(owner.cast(), GetLengthSid(owner) as usize) };
+    let install = matches!(scope, AclScope::TrustedInstall { .. });
+    if install {
+        if !install_sid_is_trusted(owner) {
+            return Err(denied("untrusted owner on a Legacy Git installation path"));
+        }
+    } else if !sid_is_trusted(owner) {
         return Err(denied(
             "Legacy journal owner must be SYSTEM or Builtin Administrators",
         ));
@@ -273,7 +340,7 @@ unsafe fn inspect_descriptor(
             scope,
         )?;
     }
-    if !has_system_access {
+    if !install && !has_system_access {
         return Err(denied(
             "Legacy journal requires a SYSTEM full-control ACE (inheritable on directories)",
         ));
@@ -373,6 +440,10 @@ impl TrustedJournalDir {
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn identity(&self) -> JournalDirId {
         self.identity
+    }
+
+    pub(crate) fn volume_guid(&self) -> &str {
+        &self.volume_anchor
     }
 
     pub(crate) fn on_same_volume(&self, file: &File) -> io::Result<bool> {
@@ -519,6 +590,24 @@ mod tests {
                 check_sddl(description, AclScope::Directory).is_err(),
                 "{description}"
             );
+        }
+    }
+
+    #[test]
+    fn trusted_install_acl_allows_read_and_only_volume_root_sibling_creation() {
+        let install = AclScope::TrustedInstall { volume_root: false };
+        let volume = AclScope::TrustedInstall { volume_root: true };
+        assert!(check_sddl("O:BAD:(A;;FA;;;SY)(A;;FRFX;;;BU)", install).is_ok());
+        let add_subdirectory = "O:BAD:(A;;FA;;;SY)(A;;0x4;;;BU)";
+        assert!(check_sddl(add_subdirectory, volume).is_ok());
+        assert!(check_sddl(add_subdirectory, install).is_err());
+        for spelling in [
+            "O:BAD:(A;;FA;;;SY)(A;;0x40;;;BU)", // FILE_DELETE_CHILD
+            "O:BAD:(A;;FA;;;SY)(A;;WD;;;BU)",   // WRITE_DAC
+            "O:WDD:(A;;FA;;;SY)",              // untrusted owner
+        ] {
+            assert!(check_sddl(spelling, volume).is_err(), "{spelling}");
+            assert!(check_sddl(spelling, install).is_err(), "{spelling}");
         }
     }
 

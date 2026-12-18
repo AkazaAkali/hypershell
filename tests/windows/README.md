@@ -80,6 +80,42 @@ build, selected backend, and both executable hashes before running smoke.
 Legacy checks direct network blocking and inherits system DNS; do not
 interpret the result as full offline isolation.
 
+### Legacy workspace metadata acceptance
+
+Run with the registered Legacy service and its approved project parent. The
+script uses disposable workspaces. It verifies file and directory deletion,
+file creation and moves under `.git`, and preservation of `.agents` and
+`.codex`. It also checks restored ACLs and whether a follow-up task can start.
+
+```powershell
+py tests/windows/legacy_deletion.py --runtime $runtime --workspace-parent C:\Test\projects
+```
+
+Use `--concurrency-only` to check that both writers see each other's markers,
+ACLs remain active until the last writer exits, and different workspaces queue.
+Use `--concurrency` to run those checks alongside the deletion suite.
+
+### Legacy Git for Windows acceptance
+
+Use the registered Legacy service, its approved project parent, and the
+registered Git for Windows installation outside the project tree. Run from
+the approved ordinary caller account.
+
+```powershell
+py tests/windows/legacy_git.py --runtime $runtime --workspace-parent C:\Test\projects --git-root 'C:\Program Files\Git'
+```
+
+The runner creates small disposable Git repositories and checks `git status`
+directly through `cmd/git.exe`, through `usr/bin/bash.exe`, and through Windows
+PowerShell. It verifies that Git trusts only the current workspace, checks the
+direct and Bash command-rule denials for D-45–D-48, and confirms each denied
+operation preserves the repository before testing the same operation as the
+host caller. D-54 attempts a push to a caller-only bare repository outside
+the workspace, checks preservation of the remote, and requires a successful
+host push to the same target. A separate control checks that the worker
+cannot read or overwrite a caller-only file. Results are emitted as JSON
+lines. The runner retains failed fixtures for inspection.
+
 ### Product guard qualification (disposable Windows VM)
 
 The Windows account-native test binary includes the ignored test

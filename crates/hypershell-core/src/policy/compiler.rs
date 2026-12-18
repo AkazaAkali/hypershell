@@ -312,6 +312,33 @@ fn compile_filesystem(
         &fields.read_only_if_exists,
     )?;
     let mut writable = expand("filesystem.read_write", &fields.read_write)?;
+    let mut optional_writable = BTreeSet::new();
+    for path in expand(
+        "filesystem.read_write_files_if_exists",
+        &fields.read_write_files_if_exists,
+    )? {
+        if !path.starts_with(bindings.binding("WORKSPACE")?) {
+            return Err(invalid(
+                "filesystem.read_write_files_if_exists requires a workspace file",
+            ));
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                if !writable.contains(&path) {
+                    optional_writable.insert(path.clone());
+                    writable.insert(path);
+                }
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(source) => return Err(PolicyError::Io { path, source }),
+        }
+    }
+
     let mut added = BTreeSet::new();
     // Read-only carve-outs for added writable grants: (grants, protected paths).
     let mut addition_carveouts = None;
@@ -387,7 +414,7 @@ fn compile_filesystem(
                 for protected in &profile_readonly {
                     let protected = physical_location(protected)?;
                     if source.starts_with(&protected) && source != protected {
-                        // Windows backends cannot nest a writable grant beneath a read-only one.
+                        // Windows Job expansion must preserve the trusted profile’s read-only boundaries.
                         return Err(invalid(format!(
                             "job.filesystem.add_read_write: {} lies under profile read-only path {}",
                             path.display(),
@@ -531,9 +558,26 @@ fn compile_filesystem(
         .into_iter()
         .filter(|entry| !denied(&entry.path))
         .collect();
+    let writable = verify(writable)?;
+    // Use the launcher identity, never HOME supplied by the job. Check the
+    // final grants so profile paths and per-job additions have the same bound.
+    let home = account_home()?
+        .filter(|path| path.is_absolute())
+        .map(|path| physical_location(&path))
+        .transpose()?;
+    for grant in &writable {
+        let resolved = physical_location(grant)?;
+        check_write_scope(&resolved, home.as_deref())?;
+    }
+    let optional_writable_files = writable
+        .iter()
+        .filter(|path| optional_writable.contains(*path))
+        .cloned()
+        .collect();
     Ok(FsPolicy {
         readonly,
-        writable: verify(writable)?,
+        writable,
+        optional_writable_files,
         deny,
         deny_globs: deny_globs.into_iter().collect(),
         devices_default,
@@ -854,6 +898,7 @@ fn binding_names(document: &PolicyDocumentV1) -> BTreeSet<&str> {
         .iter()
         .chain(&document.filesystem.read_only_if_exists)
         .chain(&document.filesystem.read_write)
+        .chain(&document.filesystem.read_write_files_if_exists)
         .chain(&document.filesystem.deny);
     let mut bindings: BTreeSet<&str> = paths
         .filter_map(|text| variable_path(text).map(|(name, _)| name))
@@ -946,6 +991,100 @@ fn physical_location(path: &Path) -> Result<PathBuf, PolicyError> {
     }
 }
 
+// A launcher can override HOME for config discovery. Protect the actual
+// account directory even when the job uses a separate configuration tree.
+#[cfg(unix)]
+fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+    use std::{ffi::CStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, ptr};
+    let mut entry = MaybeUninit::<libc::passwd>::uninit();
+    let mut result = ptr::null_mut();
+    let mut buf = vec![0u8; 16384];
+    loop {
+        // SAFETY: getpwuid_r fills the caller-owned entry and buffer. The
+        // returned strings are copied before either storage location expires.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::geteuid(),
+                entry.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err(invalid(format!(
+                "cannot resolve account home: {}",
+                io::Error::from_raw_os_error(rc)
+            )));
+        }
+        if result.is_null() {
+            return Ok(std::env::home_dir());
+        }
+        // SAFETY: result is a successful lookup in entry backed by buf.
+        let dir = unsafe { (*result).pw_dir };
+        if dir.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: pw_dir is a NUL-terminated string in the live buffer.
+        let bytes = unsafe { CStr::from_ptr(dir) }.to_bytes();
+        return Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes))));
+    }
+}
+
+#[cfg(windows)]
+fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+    use std::{os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath},
+    };
+    let mut raw = null_mut();
+    // SAFETY: the OS writes an allocated, NUL-terminated profile path for
+    // the current account. No job environment is involved.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Profile, 0, null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw.cast()) };
+        }
+        return Err(invalid(format!(
+            "cannot resolve Windows account profile: {hr:#x}"
+        )));
+    }
+    let path = unsafe {
+        let mut len = 0;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw.cast());
+        PathBuf::from(path)
+    };
+    Ok(Some(path))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn account_home() -> Result<Option<PathBuf>, PolicyError> {
+    Ok(std::env::home_dir())
+}
+
+fn check_write_scope(grant: &Path, home: Option<&Path>) -> Result<(), PolicyError> {
+    if grant.parent().is_none() {
+        return Err(invalid(
+            "filesystem.read_write must not grant the host root",
+        ));
+    }
+    if home.is_some_and(|path| path.starts_with(grant)) {
+        return Err(invalid(
+            "filesystem.read_write must not grant the user home directory or its ancestors",
+        ));
+    }
+    Ok(())
+}
+
 fn unsupported(message: impl Into<String>) -> PolicyError {
     PolicyError::Unsupported(message.into())
 }
@@ -955,6 +1094,18 @@ mod tests {
     use super::*;
 
     const MXC: &str = include_str!("../../../../profiles/windows/tool-execution.toml");
+
+    #[test]
+    fn writable_scope_excludes_volume_root_home_and_ancestors() {
+        let root = std::env::temp_dir().ancestors().last().unwrap().to_owned();
+        let users = root.join("users");
+        let home = users.join("caller");
+        for path in [&root, &users, &home] {
+            assert!(check_write_scope(path, Some(&home)).is_err());
+        }
+        assert!(check_write_scope(&home.join("project"), Some(&home)).is_ok());
+        assert!(check_write_scope(&users.join("caller-data"), Some(&home)).is_ok());
+    }
 
     fn mxc_context() -> CompileContext {
         let temp = std::env::temp_dir();

@@ -11,12 +11,28 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_INSUFFICIENT_BUFFER,
     Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, LUA_TOKEN, PSID,
-        SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-        TOKEN_USER, TokenElevation, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer,
-        TokenLogonSid, TokenPrimary, TokenRestrictedSids, TokenType, TokenUser, WRITE_RESTRICTED,
+        CreateRestrictedToken, GetTokenInformation, TokenElevation, TokenGroups,
+        TokenIntegrityLevel, TokenIsAppContainer, TokenLogonSid, TokenPrimary, TokenRestrictedSids,
+        TokenType, TokenUser, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSID, SID_AND_ATTRIBUTES,
+        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_USER, WRITE_RESTRICTED,
     },
 };
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn logon_sid_text(token: BorrowedHandle<'_>) -> io::Result<String> {
+    let logon = query(token, TokenLogonSid)?;
+    let entries = logon.groups()?;
+    let [entry] = entries.as_slice() else {
+        return Err(invalid("expected exactly one Legacy logon SID"));
+    };
+    let sid = logon.sid(entry.Sid)?;
+    if sid.len() != 20 || !sid.starts_with(&[1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0]) {
+        return Err(invalid("invalid Legacy logon SID"));
+    }
+    let high = u32::from_le_bytes(sid[12..16].try_into().unwrap());
+    let low = u32::from_le_bytes(sid[16..20].try_into().unwrap());
+    Ok(format!("S-1-5-5-{high}-{low}"))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LegacyWritePolicy {

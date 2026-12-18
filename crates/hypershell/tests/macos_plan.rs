@@ -50,6 +50,33 @@ fn json(output: &Output) -> Value {
 }
 
 #[test]
+fn default_agent_profile_can_modify_workspace_git_metadata() {
+    let fixture = Fixture::new();
+    let workspace = fixture.0.join("workspace");
+    let git = workspace.join(".git");
+    fs::create_dir(&git).unwrap();
+    fs::write(git.join("HEAD"), "head").unwrap();
+    fs::write(git.join("config"), "protected").unwrap();
+
+    let output = fixture
+        .cli()
+        .args(["run", "--workspace"])
+        .arg(&workspace)
+        .args([
+            "--",
+            "/bin/bash",
+            "-c",
+            "/bin/rm .git/HEAD && /bin/rm .git/config && /usr/bin/touch .git/new",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!git.join("HEAD").exists());
+    assert!(!git.join("config").exists());
+    assert!(git.join("new").exists());
+}
+
+#[test]
 fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
     let fixture = Fixture::new();
     let workspace = fixture.0.join("workspace");

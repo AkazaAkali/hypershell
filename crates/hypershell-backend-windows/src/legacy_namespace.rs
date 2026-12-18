@@ -2,8 +2,8 @@
 //! further admissions after an interrupted transaction; never sweep by name.
 use crate::{
     legacy_acl::FileIdentity,
-    legacy_journal_dir::{TrustedJournalDir, verify_record_security},
-    legacy_journal_io::{JournalOpen, open_namespace_record, retire_record},
+    legacy_journal_dir::{verify_record_security, TrustedJournalDir},
+    legacy_journal_io::{open_namespace_record, retire_record, JournalOpen},
 };
 use std::{
     ffi::OsStr,
@@ -21,13 +21,13 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
         Foundation::{
-            LocalFree, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+            LocalFree, RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
             UNICODE_STRING,
         },
         Security::Authorization::{
@@ -149,6 +149,22 @@ impl Namespace {
         })
     }
 
+    pub(crate) fn task_scratch(&self, leaf: &OsStr, logon: &str) -> io::Result<TaskScratch> {
+        let (root, handle) = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing Legacy scratch"))?;
+        // The protected child grants access to exactly one logon session.
+        // The worker account cannot delete or replace this directory through
+        // the parent because the shared scratch ACL omits DELETE_CHILD.
+        let acl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{logon})");
+        let directory = create_protected(handle.as_handle(), leaf, &acl)?;
+        Ok(TaskScratch {
+            path: root.join(leaf),
+            directory,
+        })
+    }
+
     /// Caller may only invoke this once the same Job is confirmed empty and
     /// filesystem ACLs restored. A failed cleanup leaves the admission marker.
     pub(crate) fn finish(mut self, root: &TrustedJournalDir) -> io::Result<()> {
@@ -169,6 +185,23 @@ impl Namespace {
             })?;
         }
         retire_marker(root, self.marker, &self.marker_text)
+    }
+}
+
+pub(crate) struct TaskScratch {
+    path: PathBuf,
+    directory: File,
+}
+
+impl TaskScratch {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let mut left = MAX_OBJECTS;
+        remove_descendants(&self.directory, &self.path, 0, &mut left)?;
+        retire_record(self.directory)
     }
 }
 
@@ -260,15 +293,21 @@ pub(crate) fn require_completed_creation(root: &TrustedJournalDir) -> io::Result
     Ok(())
 }
 
-pub(crate) fn recover(
+pub(crate) fn pin_recovery_workspace(
     root: &TrustedJournalDir,
-    install_path: &Path,
     caller: &[u8; 28],
-    worker: &str,
     boot: [u8; 16],
-) -> io::Result<()> {
-    use crate::legacy_file_plan::same_local_path;
-    let (marker, bytes, header) = read_recovery_marker(root)?;
+) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
+    let (_, _, header) = read_recovery_marker(root)?;
+    checked_recovery_workspace(root, caller, boot, &header)
+}
+
+fn checked_recovery_workspace(
+    root: &TrustedJournalDir,
+    caller: &[u8; 28],
+    boot: [u8; 16],
+    header: &RecoveryHeader,
+) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
     if header.boot == boot {
         return Err(io::Error::other(
             "Legacy recovery requires a full Windows restart",
@@ -285,6 +324,19 @@ pub(crate) fn recover(
             "Legacy recovery workspace identity changed",
         ));
     }
+    Ok(workspace)
+}
+
+pub(crate) fn recover(
+    root: &TrustedJournalDir,
+    install_path: &Path,
+    caller: &[u8; 28],
+    worker: &str,
+    boot: [u8; 16],
+) -> io::Result<()> {
+    use crate::legacy_file_plan::same_local_path;
+    let (marker, bytes, header) = read_recovery_marker(root)?;
+    let workspace = checked_recovery_workspace(root, caller, boot, &header)?;
     let mut targets = std::collections::BTreeMap::new();
     for (slot, path) in header.reserved.iter().enumerate() {
         let path = Path::new(path);
