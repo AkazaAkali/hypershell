@@ -495,7 +495,14 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
                 audit_log.as_deref(),
             );
         }
-        Command::Version => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
+        Command::Version => match option_env!("HYPERSHELL_GIT_REV") {
+            // The build script only emits this when git metadata was available
+            // (repository checkout); tarball builds keep the plain line.
+            Some(rev) => {
+                writeln!(output, "hypershell {} (git {})", env!("CARGO_PKG_VERSION"), rev)?
+            }
+            None => writeln!(output, "hypershell {}", env!("CARGO_PKG_VERSION"))?,
+        },
         Command::Help => writeln!(output, "{GLOBAL_HELP}")?,
         Command::TopicHelp(topic) => writeln!(output, "{}", topic.help())?,
         Command::Probe { json, audit_log } => {

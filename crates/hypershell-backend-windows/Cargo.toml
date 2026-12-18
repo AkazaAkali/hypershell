@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+# The binary target compiles the Unix CLI's src/main.rs and must stamp the
+# same source revision into `--version`, so the build script is shared.
+build = "../hypershell/build.rs"
+
 # Keep the SDK's git dependency outside the Unix workspace resolver.
 [workspace]
 

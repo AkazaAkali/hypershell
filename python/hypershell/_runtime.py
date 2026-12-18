@@ -43,6 +43,21 @@ def expected_runtime_version(sdk_version: str) -> str:
     return base if kind is None else f"{base}-{label}.{serial}"
 
 
+# `hypershell --version` appends the source revision when the binary was built
+# with git metadata available: `hypershell 0.1.0 (git 8c4c95f6d2a1-dirty)`.
+# Only the version component is pinned; the revision suffix is diagnostic and
+# must still be exactly this well-formed shape or the line is rejected.
+_GIT_REVISION_SUFFIX = r"(?: \(git [0-9a-f]{4,40}(?:-dirty)?\))?"
+
+
+def runtime_version_matches(output: bytes, expected: str) -> bool:
+    """True when a `--version` line pins exactly `expected`, optionally
+    extended with a `(git <revision>)` build stamp."""
+    line = output.decode("ascii", "replace").strip()
+    pattern = re.escape(f"hypershell {expected}") + _GIT_REVISION_SUFFIX
+    return re.fullmatch(pattern, line) is not None
+
+
 def _trusted_mode(
     info: os.stat_result, label: str, *, directory: bool = False, require_root: bool = False,
 ) -> None:
@@ -280,7 +295,7 @@ def _version(fd: int, expected: str, path: Path) -> None:
             process = subprocess.run([str(path), "--version"], stdin=subprocess.DEVNULL,
                                      stdout=output, stderr=subprocess.DEVNULL, timeout=3)
             output.seek(0)
-            if process.returncode or output.read(257).strip() != f"hypershell {expected}".encode("ascii"):
+            if process.returncode or not runtime_version_matches(output.read(257).strip(), expected):
                 raise RuntimeValidationError(f"runtime version does not match SDK: expected {expected!r}")
         return
     # Passing the already checked fd prevents a pathname replacement between
@@ -312,7 +327,7 @@ def _version(fd: int, expected: str, path: Path) -> None:
                 if len(output) > 256:
                     raise RuntimeValidationError("runtime --version output exceeds 256 bytes")
         process.wait(timeout=max(0.001, deadline - time.monotonic()))
-        if process.returncode != 0 or bytes(output).strip() != f"hypershell {expected}".encode("ascii"):
+        if process.returncode != 0 or not runtime_version_matches(bytes(output).strip(), expected):
             raise RuntimeValidationError(f"runtime version does not match SDK: expected {expected!r}")
     finally:
         if process.poll() is None:

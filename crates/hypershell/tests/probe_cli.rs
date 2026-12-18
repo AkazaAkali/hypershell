@@ -107,10 +107,11 @@ fn version_and_help_remain_available_without_probing() {
     for flag in ["--version", "-V"] {
         let result = run(&[flag]);
         assert!(result.status.success());
-        assert_eq!(
-            String::from_utf8(result.stdout).unwrap(),
-            format!("hypershell {}\n", env!("CARGO_PKG_VERSION"))
-        );
+        let expected = match option_env!("HYPERSHELL_GIT_REV") {
+            Some(rev) => format!("hypershell {} (git {rev})\n", env!("CARGO_PKG_VERSION")),
+            None => format!("hypershell {}\n", env!("CARGO_PKG_VERSION")),
+        };
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
     }
     for flag in ["--help", "-h"] {
         let result = run(&[flag]);
