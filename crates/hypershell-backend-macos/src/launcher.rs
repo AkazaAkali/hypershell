@@ -255,28 +255,39 @@ impl Launcher {
         }
         let status = child.child.wait()?;
         child.reaped = true;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if unsafe { libc::kill(-(pid as i32), 0) } != 0 {
-                let error = io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(libc::ESRCH) => break,
-                    Some(libc::EINTR) => continue,
-                    _ => {
-                        return Err(io::Error::other(format!(
-                            "process group cleanup unconfirmed; scratch retained: {error}"
-                        ))
-                        .into());
+        // The group-number probe below runs after the leader is reaped and the
+        // freed group number is no longer pinned. It is only needed when the
+        // policy allows forks: then surviving descendants must be awaited
+        // until the whole group is gone. When the policy denies process-fork
+        // the reaped leader was the only member the group could ever have, so
+        // the group is already empty and probing would only race with the
+        // kernel handing the freed number to an unrelated process group:
+        // kill(-pgid, 0) then reports EPERM from a foreign-credential member
+        // and fails a job whose cleanup is actually confirmed.
+        if plan.descendants_possible {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if unsafe { libc::kill(-(pid as i32), 0) } != 0 {
+                    let error = io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(libc::ESRCH) => break,
+                        Some(libc::EINTR) => continue,
+                        _ => {
+                            return Err(io::Error::other(format!(
+                                "process group cleanup unconfirmed; scratch retained: {error}"
+                            ))
+                            .into());
+                        }
                     }
                 }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(
+                        "process group cleanup unconfirmed; scratch retained",
+                    )
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other(
-                    "process group cleanup unconfirmed; scratch retained",
-                )
-                .into());
-            }
-            thread::sleep(Duration::from_millis(10));
         }
         while !exceeded && pump(&mut out, &mut err, &mut exceeded)? > 0 {}
         let reason = if matches!(reason, TerminationReason::Exited { .. }) {
