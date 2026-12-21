@@ -659,8 +659,8 @@ fn run_job(
         }
     };
     forwarding.finish();
-    output.replay_after_signal = true;
-    error_output.replay_after_signal = true;
+    output.allow_signal_replay();
+    error_output.allow_signal_replay();
     audit.exited(&job.snapshot, &result)?;
     if result.enforcement_installed {
         if let Some(warnings) =
@@ -796,7 +796,7 @@ const PENDING_INPUT_CAP: usize = hypershell_core::protocol::MAX_JOB_STDIN_BYTES;
 
 struct TerminalIo {
     handle: Option<std::sync::Arc<dyn JobTerminal>>,
-    tty: Option<TtyGuard>,
+    _tty: Option<TtyGuard>,
     source: Option<StdinSource>,
     pending: Vec<u8>,
     window: (u16, u16),
@@ -806,7 +806,7 @@ impl TerminalIo {
     fn disabled() -> Self {
         Self {
             handle: None,
-            tty: None,
+            _tty: None,
             source: None,
             pending: Vec::new(),
             window: (0, 0),
@@ -815,7 +815,7 @@ impl TerminalIo {
     fn start() -> Self {
         Self {
             handle: None,
-            tty: TtyGuard::claim(libc::STDIN_FILENO),
+            _tty: TtyGuard::claim(libc::STDIN_FILENO),
             source: StdinSource::open(),
             pending: Vec::new(),
             window: (0, 0),
