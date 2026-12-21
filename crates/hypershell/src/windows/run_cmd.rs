@@ -235,7 +235,7 @@ pub fn run(
         let code = if cancellation_requested {
             130
         } else {
-            result.exit_code as u8
+            cli_exit_status(result.exit_code)
         };
         Ok(ExitCode::from(code))
     })();
@@ -254,5 +254,25 @@ mod tests {
             decode_legacy_output(b"\xc4\xbf\xc2\xbc\r\n", 936).unwrap(),
             "目录\r\n"
         );
+    }
+}
+
+// ExitCode stores only eight bits. Preserve a failure even when the Windows
+// process exit status has a zero low byte (for example, 0xffff0000).
+fn cli_exit_status(status: i32) -> u8 {
+    let code = status as u8;
+    if status != 0 && code == 0 { 1 } else { code }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::cli_exit_status;
+
+    #[test]
+    fn nonzero_windows_status_never_becomes_success() {
+        assert_eq!(cli_exit_status(0), 0);
+        assert_eq!(cli_exit_status(125), 125);
+        assert_eq!(cli_exit_status(256), 1);
+        assert_eq!(cli_exit_status(0xffff0000u32 as i32), 1);
     }
 }

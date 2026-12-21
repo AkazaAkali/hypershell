@@ -1,7 +1,7 @@
 """Run the same public Windows CLI and SDK contract against a chosen profile."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import filecmp
 import json
 import os
@@ -146,9 +146,24 @@ def start_tree(client, workspace, selector, shell):
     raise RuntimeError("workload did not start a descendant")
 
 
-def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
+@contextmanager
+def observe_descendant(pid, mode, directory):
+    if directory is not None:
+        from legacy_tree_observer import publish, receive
+
+        key = mode.replace(" ", "-")
+        publish(directory / f"{key}.request", {"pid": pid})
+        ack = receive(directory / f"{key}.ack", 8)
+        if ack.get("pid") != pid or not ack.get("alive"):
+            raise RuntimeError(f"descendant not observed alive: {ack}")
+        yield
+        publish(directory / f"{key}.action", {"pid": pid})
+        result = receive(directory / f"{key}.result", 8)
+        if result.get("pid") != pid or not result.get("exited"):
+            raise RuntimeError(f"descendant survived cleanup: {result}")
+        return
+
     from ctypes import WinDLL, WinError, get_last_error, wintypes
-    from hypershell.client import Client
 
     kernel = WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
@@ -156,14 +171,25 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
     kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not process:
+        raise WinError(get_last_error())
+    try:
+        if kernel.WaitForSingleObject(process, 0) != 0x102:
+            raise RuntimeError("descendant was not alive before cleanup")
+        yield
+        if kernel.WaitForSingleObject(process, 3000) != 0:
+            raise RuntimeError("descendant survived cleanup")
+    finally:
+        kernel.CloseHandle(process)
+
+
+def verify_tree_cleanup(runtime, workspace, selector, shell, mode, observer_directory=None):
+    from hypershell.client import Client
+
     with Client(binary=runtime) as client:
         job_id, pid = start_tree(client, workspace, selector, shell)
-        process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not process:
-            raise WinError(get_last_error())
-        try:
-            if kernel.WaitForSingleObject(process, 0) != 0x102:
-                raise RuntimeError("descendant was not alive before cleanup")
+        with observe_descendant(pid, mode, observer_directory):
             if mode == "disconnect":
                 client.close()
             else:
@@ -180,10 +206,6 @@ def verify_tree_cleanup(runtime, workspace, selector, shell, mode):
                         raise RuntimeError(f"foreground exit status changed: {result.reason}")
                     if result.stdout != b"stdout-tail" or result.stderr != b"stderr-tail":
                         raise RuntimeError(f"foreground exit lost output: {result.stdout!r}; {result.stderr!r}")
-            if kernel.WaitForSingleObject(process, 3000) != 0:
-                raise RuntimeError("descendant survived cleanup")
-        finally:
-            kernel.CloseHandle(process)
 
 
 def workspace_smoke_passed(workspace, exit_code, stdout):
@@ -702,6 +724,8 @@ def main() -> int:
     parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
     parser.add_argument("--long-wall-time", action="store_true",
                         help="run unlimited MXC beyond the bundled 120-second deadline")
+    parser.add_argument("--tree-observer-dir", type=Path,
+                        help="use a trusted SYSTEM process to observe the exact cleanup witnesses")
     parser.add_argument("--require-deny-glob", action="store_true",
                         help="require native MXC glob deny coverage for release acceptance")
     parser.add_argument("--measure-gateway", action="store_true",
@@ -712,6 +736,12 @@ def main() -> int:
     parser.add_argument("--network-denied", type=network_host, default="example.org",
                         help="second HTTPS host, permitted only by the concurrent alternate job")
     args = parser.parse_args()
+    if args.tree_observer_dir is not None:
+        if not args.sdk or args.profile != "windows-legacy":
+            parser.error("--tree-observer-dir requires --sdk --profile windows-legacy")
+        args.tree_observer_dir = args.tree_observer_dir.resolve(strict=True)
+        if not args.tree_observer_dir.is_dir() or any(args.tree_observer_dir.iterdir()):
+            parser.error("provide the same existing empty tree observer directory")
     if args.require_network and args.network_target == args.network_denied:
         parser.error("network acceptance requires two distinct hostnames")
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
@@ -909,7 +939,8 @@ def main() -> int:
             for mode in ("cancel", "disconnect", "foreground exit"):
                 for marker in ("descendant.pid", "foreground.exit"):
                     (workspace / marker).unlink(missing_ok=True)
-                verify_tree_cleanup(runtime, workspace, selector, shell, mode)
+                verify_tree_cleanup(runtime, workspace, selector, shell, mode,
+                                    args.tree_observer_dir)
             print("PASS: SDK IPv4/IPv6 direct loopback denial, binary stdio and task cleanup")
     print("PASS: workspace write and denial of a host-readable sibling file")
     if mxc_profile and not deny_paths:

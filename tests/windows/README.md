@@ -52,6 +52,26 @@ absence of PSEC are separate platform qualifications, not weaker common
 assertions. The default-MXC regression is also tested when omitting
 `--profile`.
 
+Before running any Legacy smoke or qualification command below, use the
+ordinary caller approved by the Legacy installation. Both `smoke.py` and
+`qualify_legacy.py` create their temporary workspaces with Python's
+`tempfile`. Set `TEMP` and `TMP` in this caller's PowerShell session to the
+existing, writable `ProjectParent` registered by `legacy-setup.ps1`; for
+example, if installation used `-ProjectParent C:\Test\projects`:
+
+```powershell
+$projectParent = (Resolve-Path -LiteralPath 'C:\Test\projects').Path
+$env:TEMP = $projectParent
+$env:TMP = $projectParent
+py -c "import tempfile; print(tempfile.gettempdir())"
+```
+
+Verify the printed path is the registered project parent before continuing.
+Python creates disposable caller-owned workspaces beneath that parent.
+A temporary directory outside the registered scope cannot be used for
+Legacy workloads. Keep the same temporary parent for both profiles when
+comparing MXC and Legacy.
+
 ```powershell
 py tests/windows/smoke.py --runtime $runtime --profile windows-tool-execution --powershell $pwsh --sdk
 py tests/windows/smoke.py --runtime $runtime --profile windows-legacy --powershell $pwsh --sdk
@@ -68,6 +88,21 @@ Python environment to cover the SDK path.
 
 ```powershell
 py tests/windows/qualify_legacy.py --mxc-baseline C:\Test\baseline\hypershell.exe --runtime C:\Test\candidate\hypershell.exe --sdk
+```
+
+
+When the ordinary Legacy caller cannot open a worker descendant with
+`SYNCHRONIZE` access, use an independent SYSTEM observer in the disposable VM.
+Create a fresh empty directory accessible to the ordinary caller and SYSTEM.
+The observer directory only exchanges cleanup witnesses; keep the caller's
+`TEMP` and `TMP` set to its registered `ProjectParent` as above.
+Run the first command in the trusted SYSTEM session, then run the second
+command in the approved ordinary caller session. The same process handle is
+held across each cancel, disconnect, or foreground exit operation.
+
+```powershell
+py tests/windows/legacy_tree_observer.py --directory C:\Test\observe
+py tests/windows/qualify_legacy.py --mxc-baseline C:\Test\baseline\hypershell.exe --runtime C:\Test\candidate\hypershell.exe --sdk --tree-observer-dir C:\Test\observe
 ```
 
 ### Distinguishing VM mechanism tests from native no-MXC acceptance
