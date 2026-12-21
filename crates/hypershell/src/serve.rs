@@ -144,11 +144,18 @@ fn connection(
     output: &mut impl Write,
     control: &Controller,
     report: &BackendProbe,
+    credential_requested: bool,
 ) -> io::Result<u8> {
-    crate::connection::serve(input, output, control, crate::connection::hello(report))
+    crate::connection::serve(
+        input,
+        output,
+        control,
+        crate::connection::hello(report),
+        credential_requested,
+    )
 }
 
-fn run_inner(options: &profile::Options) -> io::Result<u8> {
+fn run_inner(options: &profile::Options, endpoint: Option<&std::path::Path>) -> io::Result<u8> {
     let (compiler, context) = profile::setup(options).map_err(|error| match error {
         profile::Error::Io(error) => error,
         profile::Error::Rejected(error) => io::Error::new(io::ErrorKind::InvalidInput, error),
@@ -158,16 +165,22 @@ fn run_inner(options: &profile::Options) -> io::Result<u8> {
     let result = (|| {
         let mut input = Input::new(libc::STDIN_FILENO)?;
         let mut output = InterruptibleWriter::new(libc::STDOUT_FILENO)?;
-        connection(&mut input, &mut output, &control, &report)
+        connection(
+            &mut input,
+            &mut output,
+            &control,
+            &report,
+            endpoint.is_some(),
+        )
     })();
     // EOF, framing/output errors and signals all pass through owned-job cleanup.
     control.shutdown().map_err(io::Error::other)?;
     result
 }
 
-pub fn run(options: &profile::Options) -> io::Result<ExitCode> {
+pub fn run(options: &profile::Options, endpoint: Option<&std::path::Path>) -> io::Result<ExitCode> {
     let mut signals = SignalHandlers::install()?;
-    let result = run_inner(options);
+    let result = run_inner(options, endpoint);
     let status = match result {
         Ok(_) if run_cmd::interrupted_signal() != 0 => (128 + run_cmd::interrupted_signal()) as u8,
         Ok(code) => code,

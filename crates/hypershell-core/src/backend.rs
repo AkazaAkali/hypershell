@@ -218,6 +218,11 @@ pub trait Backend: Send + Sync {
     ) -> Result<BackendProbe, ExecutionError> {
         self.probe()
     }
+    /// Check backend restrictions before a credential is requested, without
+    /// creating a plan or relying on the grant. Backends must opt in.
+    fn preflight_credentials(&self, _job: &JobSpec) -> Result<(), ExecutionError> {
+        Err(ExecutionError::WrongBackend)
+    }
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError>;
 }
 

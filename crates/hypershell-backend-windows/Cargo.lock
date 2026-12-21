@@ -545,6 +545,7 @@ dependencies = [
  "blake3",
  "hypershell-policy",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "toml",

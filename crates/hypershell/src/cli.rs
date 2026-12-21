@@ -29,7 +29,7 @@ const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [-
                     \x20                            [--agent-root ABSOLUTE_PATH] [--json]\n\
                     \x20      hypershell policy check|explain|inspect NAME_OR_PATH [--json] [context options]\n\
                     \x20      hypershell backend capabilities --profile NAME_OR_PATH [--json] [context options]\n\
-                    \x20      hypershell serve --stdio [context options]\n\
+                    \x20      hypershell serve --stdio [--credential-endpoint ENDPOINT] [context options]\n\
                     \x20      context options: [--workspace ABSOLUTE_PATH (run/check default: current directory)]\n\
                     \x20      hypershell --version\n\
                     \x20      hypershell --help";
@@ -56,6 +56,7 @@ enum Command {
 
     Serve {
         options: profile::Options,
+        credential_endpoint: Option<std::path::PathBuf>,
     },
     Run {
         profile: Option<OsString>,
@@ -108,6 +109,40 @@ fn value(flags: &mut std::slice::Iter<'_, OsString>) -> Result<OsString, String>
         Err("option requires a nonempty value".into())
     } else {
         Ok(value.clone())
+    }
+}
+
+fn credential_endpoint(value: OsString) -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = value.as_encoded_bytes();
+        if path.starts_with(b"/")
+            && path[1..]
+                .split(|&b| b == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b".."))
+        {
+            return Ok(value.into());
+        }
+        Err("--credential-endpoint requires an absolute Unix socket path without empty, . or .. components".into())
+    }
+    #[cfg(windows)]
+    {
+        if value
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\.\pipe\adv-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Ok(value.into());
+        }
+        Err(
+            r"--credential-endpoint requires \\.\pipe\adv- followed by 32 hexadecimal digits"
+                .into(),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = value;
+        Err("--credential-endpoint is unsupported on this platform".into())
     }
 }
 
@@ -224,11 +259,19 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         }
         [command, flags @ ..] if command == "serve" => {
             let mut stdio = false;
+            let mut endpoint = None;
             let mut options = profile::Options::default();
             let mut flags = flags.iter();
             while let Some(flag) = flags.next() {
                 if flag == "--stdio" && !stdio {
                     stdio = true;
+                } else if flag == "--credential-endpoint" {
+                    if endpoint.is_some() {
+                        return Err("duplicate --credential-endpoint".into());
+                    }
+                    let address =
+                        value(&mut flags).map_err(|e| format!("--credential-endpoint: {e}"))?;
+                    endpoint = Some(credential_endpoint(address)?);
                 } else if flag == "--workspace" {
                     context_flag(flag, &mut flags, &mut options)?;
                 } else {
@@ -238,7 +281,10 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             if !stdio {
                 return Err("serve requires --stdio".into());
             }
-            Ok(Command::Serve { options })
+            Ok(Command::Serve {
+                options,
+                credential_endpoint: endpoint,
+            })
         }
         [command, flags @ ..] if command == "run" => {
             const RUN_VALUED: &[&str] = &[
@@ -479,9 +525,12 @@ fn run(command: Command, workspace_defaulted: bool) -> io::Result<ExitCode> {
             drop(output);
             return platform::learn(&draft, timeout, argv);
         }
-        Command::Serve { options } => {
+        Command::Serve {
+            options,
+            credential_endpoint,
+        } => {
             drop(output);
-            return serve::run(&options);
+            return serve::run(&options, credential_endpoint.as_deref());
         }
         Command::Run { profile, options, cwd, stdin, argv, audit_log } => {
             drop(output);
@@ -606,6 +655,46 @@ mod cli_tests {
 
     fn tokens(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn credential_endpoint_is_opt_in_and_serve_only() {
+        let Command::Serve {
+            credential_endpoint,
+            ..
+        } = parse(&tokens(&["serve", "--stdio"])).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert!(credential_endpoint.is_none());
+        for subcommand in ["run", "check", "profile"] {
+            assert!(parse(&tokens(&[
+                subcommand,
+                "--credential-endpoint",
+                "/run/vault.sock",
+                "true"
+            ]))
+            .is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accept_only_local_pipes_with_a_fixed_length_identifier() {
+        let id = "a1".repeat(16);
+        let accepted = |path: &str| {
+            parse(&tokens(&[
+                "serve",
+                "--credential-endpoint",
+                path,
+                "--stdio",
+            ]))
+            .is_ok()
+        };
+        assert!(accepted(&format!(r"\\.\pipe\adv-{id}")));
+        assert!(!accepted(&format!(r"\\remote\pipe\adv-{id}")));
+        assert!(!accepted(&format!(r"\\.\pipe\adv-{id}\suffix")));
+        assert!(!accepted(r"\\.\pipe\adv-0000"));
     }
 
     #[test]
@@ -892,10 +981,12 @@ const BACKEND_HELP: &str = concat!(
 );
 
 const SERVE_HELP: &str = concat!(
-    "Usage: hypershell serve --stdio [context options]\n",
+    "Usage: hypershell serve --stdio [--credential-endpoint ENDPOINT] [context options]\n",
     "\n",
     "Serve the proto=3 framed stdio protocol used by the Python SDK. The service\n",
     "is owned by its caller: requests are serialized on its pipes and shutdown\n",
     "follows the protocol. Context options select the bindings registered\n",
-    "policies compile against. See docs/protocol.md.\n",
+    "policies compile against. Credential resolution is off by default. Only a\n",
+    "trusted host should specify --credential-endpoint (Linux absolute Unix\n",
+    "socket path or Windows local adv- pipe). See docs/protocol.md.\n",
 );
