@@ -391,11 +391,15 @@ pub fn init(
             Some(hint) => match expand_home(hint) {
                 Some(path) if path.is_absolute() => {
                     if path.exists() {
+                        let workspace_note = if workspace.is_none() {
+                            "; the copy keeps ${WORKSPACE} runtime-bound (the launch \
+                             directory, or --workspace)"
+                        } else {
+                            ""
+                        };
                         notes.push(format!(
                             "Bound ${{AGENT_ROOT}} placeholders to the template agent_root \
-                             {}; the copy keeps ${{WORKSPACE}} runtime-bound (the launch \
-                             directory, or --workspace). Pass --agent-root to choose another \
-                             root.",
+                             {}{workspace_note}. Pass --agent-root to choose another root.",
                             path.display()
                         ));
                         Some(path)

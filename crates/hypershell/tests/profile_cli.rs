@@ -670,6 +670,14 @@ fn jiuwen_swarm_template_personalizes_with_state_root_and_project_venv() {
 
 #[test]
 fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
+    fn has_note(report: &Value, text: &str) -> bool {
+        report["binding_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains(text))
+    }
+
     let fixture = Fixture::new();
     // The fixture HOME is root/home; the hermes convention ~/.hermes does
     // not exist yet, so init keeps ${AGENT_ROOT} unbound and says so.
@@ -704,6 +712,7 @@ fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
         agent_root.to_str().unwrap()
     );
     assert!(report.get("workspace").is_none());
+    assert!(has_note(&report, "${WORKSPACE} runtime-bound"), "{report}");
     let path = report["path"].as_str().unwrap().to_owned();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("${AGENT_ROOT}"), "{text}");
@@ -759,6 +768,9 @@ fn profile_init_binds_agent_root_and_keeps_the_runtime_workspace() {
         String::from_utf8_lossy(&pinned_run.stderr)
     );
     let report = json(&pinned_run);
+    assert!(has_note(&report, "Bound ${WORKSPACE}"), "{report}");
+    assert!(has_note(&report, "Bound ${AGENT_ROOT}"), "{report}");
+    assert!(!has_note(&report, "${WORKSPACE} runtime-bound"), "{report}");
     assert_eq!(
         report["workspace"].as_str().unwrap(),
         pinned.to_str().unwrap()
