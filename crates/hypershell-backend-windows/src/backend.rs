@@ -651,6 +651,9 @@ impl Backend for WindowsBackend {
             controls: controls(),
             details: json!({"request_capability_probe": "passed", "job_object": "created", "policy_installation": "at_launch"}),
         };
+        report.details["resource_budget"] = json!({
+            "wall_time_ms": declaration.resources.wall_time_ms(),
+        });
         if !glob_report.is_empty() {
             report.details["filesystem_deny_globs"] = json!(glob_report);
             report.details["filesystem_deny_glob_removed_grants"] = json!({
@@ -668,6 +671,7 @@ impl Backend for WindowsBackend {
         };
         let mut effective = json!({
             "backend": ID,
+            "wall_time_ms": declaration.resources.wall_time_ms(),
             "network": mode,
             "network_ingress": if request.ingress {"allow"} else {"deny"},
             "ingress_enforcement": "native",

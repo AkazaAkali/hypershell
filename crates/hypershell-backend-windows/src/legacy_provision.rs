@@ -4,7 +4,7 @@ use crate::{
     legacy_account_secret::{persist_worker, require_system},
     legacy_installation::{program_data, InstallRecord, InstalledController},
     legacy_journal_dir::TrustedJournalDir,
-    legacy_registration::{legacy_profile, Registration},
+    legacy_registration::{installation_profile, Registration},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -62,7 +62,7 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         println!("{}", serde_json::json!({ "account": account, "sid": sid }));
         return Ok(());
     }
-    if verb != "prepare" || !(5..=7).contains(&rest.len()) {
+    if verb != "prepare" || !(5..=8).contains(&rest.len()) {
         return Err(invalid("invalid Legacy provisioning arguments"));
     }
     let [worker, worker_sid, caller_sid, approved_parent, shell, optional @ ..] = rest else {
@@ -81,7 +81,11 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         caller_sid: caller_sid.into(),
         runs: runs.identity(),
     };
-    let policy = legacy_profile()?;
+    let (optional, unlimited) = match optional {
+        [options @ .., flag] if flag == "--unlimited-wall-time" => (options, true),
+        _ => (optional, false),
+    };
+    let policy = installation_profile(unlimited)?;
     let mut registration = Registration::scoped(
         crate::legacy_trial::ID.into(),
         crate::legacy_trial::GENERATION,

@@ -28,11 +28,34 @@ use hypershell_core::{
 };
 use std::sync::Arc;
 
+const LEGACY_SOURCE: &str = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+
 pub(crate) fn legacy_profile() -> io::Result<PolicyDeclaration> {
-    PolicyDeclaration::parse(include_str!(
-        "../../../profiles/windows/legacy-tool-execution.toml"
-    ))
-    .map_err(io::Error::other)
+    PolicyDeclaration::parse(LEGACY_SOURCE).map_err(io::Error::other)
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn installation_profile(unlimited: bool) -> io::Result<PolicyDeclaration> {
+    if !unlimited {
+        return legacy_profile();
+    }
+    let mut table: toml::Table = LEGACY_SOURCE.parse().map_err(io::Error::other)?;
+    table["resources"]["wall_time"] = "unlimited".into();
+    PolicyDeclaration::parse(&toml::to_string(&table).map_err(io::Error::other)?)
+        .map_err(io::Error::other)
+}
+
+// Only installer-selectable variants are recognized. RegisteredIntent separately
+// pins the exact digest from the protected registration before granting access.
+#[cfg(feature = "legacy-dev-trial")]
+pub(crate) fn profile_for_hash(hash: &str) -> io::Result<PolicyDeclaration> {
+    for unlimited in [false, true] {
+        let profile = installation_profile(unlimited)?;
+        if profile.document_hash() == hash {
+            return Ok(profile);
+        }
+    }
+    Err(deny("unrecognized Legacy profile"))
 }
 
 const MAX_RECORD: u64 = 4096;
@@ -273,10 +296,10 @@ impl Registration {
         let (_file, record) = Self::read(root)?;
         if record.id != crate::legacy_trial::ID
             || record.generation != crate::legacy_trial::GENERATION
-            || record.policy_hash != legacy_profile()?.document_hash()
         {
             return Err(deny("no compatible scoped Legacy registration"));
         }
+        profile_for_hash(&record.policy_hash)?;
         let parent = record.workspace_id.pin(&record.workspace, true)?;
         let _shell = record.program_id.pin(&record.program, false)?;
         if parent.object.identity.volume_serial != root.volume_serial() {

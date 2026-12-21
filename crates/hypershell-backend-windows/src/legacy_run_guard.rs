@@ -82,7 +82,7 @@ pub(crate) struct LegacyRunLease<'a> {
 /// Limits come from the broker's effective policy, never from the raw run
 /// intent. Caps here also bound untrusted output before the transport sees it.
 pub(crate) struct CaptureLimits {
-    pub wall: Duration,
+    pub wall: Option<Duration>,
     pub stdout: usize,
     pub stderr: usize,
     pub combined: usize,
@@ -184,7 +184,7 @@ fn capture_process(
             if cancelled() {
                 return Ok(CapturedExit::Cancelled);
             }
-            if start.elapsed() >= limits.wall {
+            if limits.wall.is_some_and(|wall| start.elapsed() >= wall) {
                 return Ok(CapturedExit::Timeout);
             }
             if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
@@ -264,8 +264,7 @@ pub(crate) fn capture_job(
     let launched = (|| {
         if input.len() > 1024 * 1024
             || limits.combined > 8 * 1024 * 1024
-            || limits.wall.is_zero()
-            || limits.wall > Duration::from_secs(600)
+            || limits.wall.is_some_and(|wall| wall.is_zero())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

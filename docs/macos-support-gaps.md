@@ -6,7 +6,7 @@ Seatbelt 对进程的具体操作实施内核级访问控制。按路径限制�
 
 macOS 默认 agent profile 使用 `macos.seatbelt` 和 `fresh`。每个任务从绑定的工作区启动，可运行 Bash、管道和外部工具。默认读取系统工具目录和存在的 Homebrew、Command Line Tools 安装目录，可写范围为工作区和任务 scratch，`HOME` 与 `TMPDIR` 指向 scratch。CLI 默认绑定当前目录，SDK 调用时用 `Sandbox(workspace=...)` 显式指定工作区。默认继承宿主网络。允许子进程意味着运行时只能确认进程组回收，无法确认完整后代回收时会保留 scratch，CLI 可在载荷成功后仍以 125 报告清理失败。[默认 agent profile](../profiles/macos/tool-execution.toml)
 
-启动器准备普通用户身份、环境、工作目录和 umask，并执行 `wall_time`、`stdout_max`、`stderr_max`。两路输出还受任务的合计捕获上限约束。
+启动器准备普通用户身份、环境、工作目录和 umask，并执行 `wall_time`、`stdout_max`、`stderr_max`。两路输出还受任务的合计捕获上限约束。 默认运行时限为 5 分钟。常驻任务可在 `[resources]` 中使用 `wall_time = "unlimited"`。显式 Job 超时、启动握手超时、取消和进程组清理仍然生效。
 
 可信 profile 的 `filesystem.read_write` 可显式授权其他路径。准备阶段解析已存在的路径，并拒绝指向宿主根目录的写授权。Job 只能收窄已有授权。标准设备节点另有默认规则，显式 `deny` 优先。
 

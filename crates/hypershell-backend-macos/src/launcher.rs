@@ -140,12 +140,8 @@ impl Launcher {
         let mut err = CapturedStream::default();
         let mut exceeded = false;
         let limit = control.output_limit();
-        let wall_time = plan.spec.wall_time;
-        let timeout = Some(
-            control
-                .timeout()
-                .map_or(wall_time, |job| job.min(wall_time)),
-        );
+        // Core already combined the optional policy deadline and the job timeout.
+        let timeout = control.timeout();
         let stdout_max = plan.spec.stdout_max;
         let stderr_max = plan.spec.stderr_max;
         let pump = |out: &mut CapturedStream,

@@ -23,6 +23,10 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 
 `dedicated_user` 的目标 UID/GID 发生变化时，可信子进程清空补充组，然后设置目标主 GID 和 UID。调用者需自行提供实际权限。任务启动后，Linux syscall 规则默认拒绝再次修改身份和补充组。可信 profile 可对受支持的调用显式声明例外，内核仍检查身份和能力。能力报告列出起始集合、基线、Job 移除和最终目标，执行结果记录启动前核验通过的能力集合。
 
+## 跨平台运行时限
+
+Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数时长或 `"unlimited"`。`"0s"` 等零值无效。`"unlimited"` 取消策略时限，仍允许为单次 Job 设置超时。有限时长下，超过策略上限的 Job 超时会在启动前被拒绝。详见[运行时长与常驻 Agent](resources.md#运行时长与常驻-agent)。
+
 ## Linux 配置速查
 
 显式设置 `resources.mode`、`syscalls.allow_from_default` 或 `syscalls.sockets` 时，`runtime.backend` 须为 `"linux.process"`。
@@ -30,6 +34,7 @@ Linux 固定核验 NNP。默认资源模式使用 cgroup 委托执行硬限额�
 | 配置项 | 支持的值 | 省略时 |
 |---|---|---|
 | [`resources.mode`](resources.md#资源管理模式) | `"required"`、`"external"` | `"required"` |
+| [`resources.wall_time`](resources.md#运行时长与常驻-agent) | 两种模式均遵循跨平台运行时限规则 | 必填 |
 | [`syscalls.allow_from_default`](linux-seccomp.md#系统调用例外) | 支持的 syscall 名称数组 | `[]` |
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |

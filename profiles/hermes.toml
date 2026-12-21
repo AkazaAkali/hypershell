@@ -127,7 +127,7 @@ swap_max = "0B"
 pids_max = 128
 open_files_max = 256
 disk_max = "2GiB"
-wall_time = "24h"
+wall_time = "unlimited"
 stdout_max = "1MiB"
 stderr_max = "1MiB"
 

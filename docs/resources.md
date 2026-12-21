@@ -9,7 +9,7 @@ CLI、Python `Sandbox` 和单次 `Executor` Worker 使用相同的资源限额�
 | `"required"` 或省略 | HyperShell 通过 systemd 用户委托创建任务专用 cgroup v2，写入并读回配额。需要可用控制器和可写的 `cgroup.kill`。准备或安装失败时拒绝启动。 [cgroup 委托](cgroup-delegate.md) |
 | `"external"` | 任务留在外层 cgroup，由部署方管理 CPU、内存、swap 和进程限额。适用于满足其他隔离要求的 cgroup v1 或 v2 环境。回收依赖私有 PID namespace，或[只读继承 `/proc`](policy.md#只读继承-proc)时的固定进程组。 |
 
-外层模式必须显式填写 `wall_time`、`stdout_max` 和 `stderr_max`，对应的零值 `"0s"`、`"0B"` 和 `"0B"` 取消本字段的额外预算。Job 限额和 Runtime 捕获安全预算仍适用。`open_files_max` 可选，用于设置每进程 FD 限额。外层模式拒绝填写 CPU、内存、swap、PID 或磁盘配额，`runtime.required_controls` 也不能包含 `resources`。
+外层模式必须显式填写 `wall_time`、`stdout_max` 和 `stderr_max`。将 `stdout_max` 或 `stderr_max` 设为 `"0B"` 可以取消对应流的额外预算。Job 限额和 Runtime 捕获安全预算仍适用。`open_files_max` 可选，用于设置每进程 FD 限额。外层模式拒绝填写 CPU、内存、swap、PID 或磁盘配额，`runtime.required_controls` 也不能包含 `resources`。
 
 从默认 profile 启用外层模式时，用下例的 `[resources]` 替换原表。
 
@@ -32,6 +32,20 @@ stderr_max = "1MiB"
 
 后端探测的 `details.resource_mode` 表示当前检查采用 `required` 还是 `external`。`cgroup_writable` 始终保留实际探测结果；在 `external` 下，它为 `false` 不构成 cgroup 委派阻断，其他必需隔离能力仍须满足。不带 profile 的原始探测按 `required` 报告，不能代替按 profile 的准备检查。
 
+## 运行时长与常驻 Agent
+
+Linux、Windows 和 macOS 都必须填写 `wall_time`。可用正整数时长（如 `"500ms"`、`"30s"`、`"5m"`、`"24h"`）或小写的 `"unlimited"`。Linux 的 `required`（含省略 `mode`）和 `external` 使用相同的时长规则。升级时请将旧版 Linux 外层模式中的 `wall_time = "0s"` 改为 `wall_time = "unlimited"`。所有零时长均无法通过校验。
+
+使用 `runtime.backend = "auto"` 时也可填写 `wall_time = "unlimited"`。策略仍须通过 `auto` 的其他字段校验，后端选择仍取决于运行环境和策略要求。显式填写 `resources.mode` 需要指定 `runtime.backend = "linux.process"`。预留的 MicroVM 后端暂不支持 `"unlimited"`。
+
+Linux 内置 `agent-base`、`hermes`、`jiuwenswarm` 和 `openclaw` 使用 `"unlimited"`。`default`、`python-code` 和 `linux-network-proxy` 保留 5 分钟上限。已通过 `profile init` 创建的同名用户副本优先生效，升级不会覆盖它们。可用 `hypershell profile show hermes` 查看当前配置。如需常驻运行，只修改现有 `[resources]` 表中的 `wall_time`，保留其他字段。
+
+macOS Seatbelt 内置模板仍为 5 分钟，Windows MXC 和 Legacy 内置模板仍为 120 秒。可以在自定义模板中将 `wall_time` 改为 `"unlimited"`。Windows Legacy 还需要[安装时授权对应模板](windows-legacy.md#wall-time)。`resources.mode` 仅适用于 Linux。
+
+升级后，Windows MXC 会执行策略声明的有限时长。即使未传 `--timeout-ms`，使用内置模板的任务运行满 120 秒也会因超时返回 124。若请求 `--timeout-ms 180000`，任务会在启动前被拒绝并返回 126。需要运行超过 120 秒时，请使用自定义模板，将 `wall_time` 调大或设为 `"unlimited"`。Windows Legacy 的[工作区排队](windows-legacy.md#workspace-admission)仍有独立的 572 秒上限。
+
+`"unlimited"` 只取消策略对任务总时长的限制。准备报告中的 `resource_budget.wall_time_ms` 为 `null`。调用方仍可通过 CLI 的 `--timeout-ms`、SDK 的 `timeout` 或 `job.run` 的 `timeout_ms` 指定单次任务时限。启动超时、主动取消和任务树回收仍然有效。常驻任务的输出按任务累计，超过捕获预算仍会终止任务。
+
 ## 字段与执行机制
 
 | 字段 | 执行机制和作用域 |
@@ -40,7 +54,7 @@ stderr_max = "1MiB"
 | `memory_max`、`swap_max` | 每个任务 cgroup 的 `memory.max` 和 `memory.swap.max`。正容量须能按内核内存页精确表示。swap 的 `0B` 禁用该任务的 swap。 |
 | `pids_max` | 每个任务 cgroup 的 `pids.max`，计入任务进程、线程和该叶子中的隔离辅助进程。创建进程超过上限由内核拒绝。 |
 | `open_files_max` | 子进程在执行前设置并读回相等的 soft/hard `RLIMIT_NOFILE`。限制随子进程继承，作用于每个进程可新分配的 FD 编号，现有 FD 仍按启动描述符清理规则处理。 |
-| `wall_time` | 从受限任务获准执行起计量，超时终止并回收任务树。显式 Job 超时只允许等于或小于策略上限。 |
+| `wall_time` | 从任务获准执行起计量，包含空闲时间。策略设有时限时，Job 超时不得超过该时限。超时后终止并回收任务树。见[运行时长与常驻 Agent](#运行时长与常驻-agent)。 |
 | `stdout_max`、`stderr_max` | 两路分别限制捕获字节，同时执行下文的合计预算。任何一个上限超出时报告输出超限并回收。 |
 | `disk_max` | 已校验的声明仍为延期。磁盘限额的目标是受管 Workspace 或写时复制层的配额。普通共享授权目录没有任务专用的配额目标。 |
 

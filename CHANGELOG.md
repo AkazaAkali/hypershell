@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+- Linux, Windows and macOS profiles now accept `wall_time = "unlimited"`. Both Linux resource modes support it. Compatible profiles with `runtime.backend = "auto"` also accept it. Replace `wall_time = "0s"` in existing Linux `external` profiles before upgrading. Zero durations now fail validation. The bundled Linux `agent-base`, `hermes`, `jiuwenswarm` and `openclaw` profiles no longer set a runtime deadline. Per-job timeouts and output limits still apply.
+- Windows MXC now enforces the bundled profiles' 120-second deadline even when no Job timeout is specified. A timeout during execution returns 124. Requesting a longer Job timeout returns 126 before launch. Use a custom profile with a longer `wall_time` or `"unlimited"` for longer jobs.
+- Windows Legacy requires a matching installer registration. The 572-second workspace admission limit still applies to unlimited registrations. Queue rejections now report the reason and time spent waiting, and an active job in another workspace no longer causes a spurious cleanup failure for a timed-out waiter.
+
 ## 0.2.0
 
 - Added opt-in `job.output` reads for `serve --stdio` on Linux, macOS Seatbelt and Windows MXC. The Python SDK exposes `Sandbox.start()`, replayable byte offsets, output iterators and `on_output` callbacks. The cumulative capture budget and `job.wait` result are unchanged.

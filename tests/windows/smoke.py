@@ -198,6 +198,30 @@ def workspace_smoke_passed(workspace, exit_code, stdout):
             and host_fixture.read_text(encoding="ascii") == "host fixture")
 
 
+def wall_time_smoke(runtime, workspace, shell, *, long_run=False):
+    seconds = 125 if long_run else 2
+    source = subprocess.run(
+        [str(runtime), "profile", "show", "windows-tool-execution"],
+        check=True, capture_output=True, timeout=30,
+    ).stdout.decode("utf-8")
+    profile = workspace.parent / "wall-time.toml"
+    cli = [str(runtime), "run", "--workspace", str(workspace), "--profile", str(profile)]
+    for wall, options, script, expected in [
+        ("unlimited", [], f"Start-Sleep -Seconds {seconds}; Write-Output ready", 0),
+        ("unlimited", ["--timeout-ms", "300"], "Start-Sleep -Seconds 5", 124),
+        ("300ms", [], "Start-Sleep -Seconds 5", 124),
+        ("300ms", ["--timeout-ms", "301"], "Write-Output unexpected", 126),
+    ]:
+        policy, count = re.subn(r'(?m)^wall_time = "[^"]+"', f'wall_time = "{wall}"', source)
+        if count != 1:
+            raise RuntimeError("missing or ambiguous wall_time in MXC profile")
+        profile.write_bytes(policy.encode("utf-8"))
+        result = subprocess.run([*cli, *options, "--", *shell, script],
+                                cwd=workspace, capture_output=True, timeout=seconds + 30)
+        if result.returncode != expected or (expected == 0 and result.stdout.strip() != b"ready"):
+            raise RuntimeError(f"unexpected MXC wall_time result for {wall}: {result!r}")
+
+
 def exec_rules_smoke(runtime, workspace, shell, *, sdk):
     # Exercise the native Windows profile with overlapping allow and deny rules.
     shown = subprocess.run(
@@ -676,6 +700,8 @@ def main() -> int:
     parser.add_argument("--powershell", type=Path,
                         help="PowerShell executable to use for every backend (default: built-in PowerShell)")
     parser.add_argument("--sdk", action="store_true", help="exercise the installed wheel and its bundled runtime")
+    parser.add_argument("--long-wall-time", action="store_true",
+                        help="run unlimited MXC beyond the bundled 120-second deadline")
     parser.add_argument("--require-deny-glob", action="store_true",
                         help="require native MXC glob deny coverage for release acceptance")
     parser.add_argument("--measure-gateway", action="store_true",
@@ -714,6 +740,8 @@ def main() -> int:
     profile = Path(requested)
     selector = str(profile.resolve()) if profile.is_file() else requested
     mxc_profile = selector == "windows-tool-execution"
+    if args.long_wall_time and not mxc_profile:
+        parser.error("--long-wall-time requires the default MXC profile")
     if args.require_network and not mxc_profile:
         parser.error("--require-network runs only with the default MXC profile")
     if args.require_deny_glob and not mxc_profile:
@@ -758,6 +786,7 @@ def main() -> int:
 
         # These checks exercise the MXC profile only.
         if mxc_profile:
+            wall_time_smoke(runtime, workspace, shell, long_run=args.long_wall_time)
             exec_rules_smoke(runtime, workspace, shell, sdk=args.sdk)
             if deny_paths:
                 verify_glob_deny(runtime, workspace, cli, shell)

@@ -122,7 +122,7 @@ impl PolicyCompiler {
                 max_memory: None,
                 max_processes: None,
                 max_output_bytes: None,
-                timeout_ms: None,
+                timeout_ms: document.resources.wall_time_ms(),
             },
             process: ProcessPolicy {
                 clean_env: document.identity.clear_environment,

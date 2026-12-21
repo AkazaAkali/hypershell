@@ -62,10 +62,25 @@ root when its file-system provider cannot resolve the workspace under the
 worker's existing access rights, even though the process working directory
 is correct. Legacy does not grant access to private ancestor directories.
 
-The registration binds to the built-in Legacy profile digest. To upgrade an
+The registration binds to the exact Legacy profile digest selected at installation. To upgrade an
 existing preview installation to a release with new built-in command rules,
 uninstall and provision it again from the trusted deployment session. Use the
 matching CLI release for subsequent jobs.
+
+### Wall time
+
+The default registration pins the 120-second `windows-legacy` profile. For an
+unlimited registration, add `-UnlimitedWallTime` to the trusted installation
+command. In a copy of the matching release's `windows-legacy` profile, change
+only `[resources]` → `wall_time = "unlimited"`. Pass that file to `--profile`.
+The broker checks the exact installed digest at launch. Changing a client
+profile alone cannot remove an installed limit. Changing the registration
+requires provisioning again. Queue admission, cancellation, output and
+cleanup limits still apply. Use `--timeout-ms` for a single shorter run.
+An unlimited job can keep another workspace waiting until its independent
+[572-second admission deadline](#workspace-admission).
+
+### Run with the default registration
 
 In the ordinary caller's shell, use their normal copy of the same release CLI:
 
@@ -194,4 +209,44 @@ scoped registration, and policies other than the registered built-in profile
 fail closed. The privileged account-native fixture is separate from the documented installer;
 its passing probes are not a substitute for the common suite.
 
-The preview admits at most four simultaneous run connections and at most 64 existing file objects per workspace authorization. Further requests may be refused or time out while waiting for authorization. New workspace authorizations are chosen in FIFO order. Compatible jobs can join the current authorization while other workspaces wait. The broker bounds the admission wait to 572 seconds.
+## Workspace admission
+
+The preview accepts up to four simultaneous run connections. Each workspace
+authorization covers up to 64 existing file objects. The broker grants new
+workspace authorizations in FIFO order. Compatible jobs may join the active
+authorization while other workspaces wait.
+
+Each waiter has **572 seconds** to obtain admission, including when the
+installed profile has `wall_time = "unlimited"`. For example, if an agent
+in workspace A remains active throughout that interval, a request for B
+expires before launch. The agent in A keeps running. Stop the agent or
+wait for the last job in A to finish before retrying B.
+
+The broker reports `Legacy workspace admission timed out after 572 seconds`
+with exit code 125 and the actual `queue_duration`. No payload started
+(`workload_executed = false`). Queue saturation, cancellation while waiting
+and unconfirmed cleanup have distinct diagnostics. An unrelated active
+lease does not count as a cleanup failure for a rejected waiter. A timeout
+after launch uses exit code 124.
+
+### Verify the installed deadline
+
+Use the registered ordinary caller, built-in Windows PowerShell and a
+matching checkout and runtime. Run the command for the current installation
+from the repository root. The tests create disposable workspaces and leave
+the installed registration unchanged.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\python).Path
+$runtime = (Get-Command hypershell.exe).Source
+# Default registration
+python tests/windows/legacy_wall_time.py --runtime $runtime --workspace-parent C:\Projects --registration 120s
+# Registration provisioned with -UnlimitedWallTime
+python tests/windows/legacy_wall_time.py --runtime $runtime --workspace-parent C:\Projects --registration unlimited --queue
+```
+
+Both runs check the mismatched profile, a shorter Job deadline, output
+limits, cancellation and a 125-second payload. The optional `--queue`
+case adds about ten minutes to verify cross-workspace cancellation, timeout
+and subsequent reuse. On an MXC host, `python tests/windows/smoke.py --runtime
+$runtime --long-wall-time` exercises the 125-second unlimited case for MXC.
