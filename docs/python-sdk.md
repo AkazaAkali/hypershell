@@ -40,7 +40,7 @@ Agent 可在可信 profile 的 `[isolation]` 中分别为 `process_view`、`ipc_
 
 | 参数 | 作用 |
 |---|---|
-| `profile` | Runtime 注册表名称，默认为 `python-code`。 |
+| `profile` | Runtime 注册表名称。省略时，Linux 使用 `python-code`，macOS 使用 `macos-tool-execution`，Windows 使用 `windows-tool-execution`。 |
 | `workspace`、`agent_root` | 可信调用方提供的绝对目录。仅在策略执行字段引用相应变量时必需。 |
 | `argv` | 非空字符串列表或元组。Linux 和 macOS 从最终任务环境的 `PATH` 查找裸命令。Windows 按 [启动器的原生搜索规则](cli.md#windows-可执行文件查找) 查找。 |
 | `cwd` | 任务起始目录。使用已授权的绝对路径或策略保留变量表达式，如 `${WORKSPACE}/project`。省略时使用策略的 `identity.working_directory`。 |
