@@ -1,6 +1,10 @@
 from contextlib import redirect_stderr
 import io
+from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +12,17 @@ from smoke import launch_failure_passed, main
 
 
 class WindowsPublicContractTests(unittest.TestCase):
+    def test_standalone_smoke_does_not_require_optional_observer(self):
+        with tempfile.TemporaryDirectory() as root:
+            standalone = Path(root) / "smoke.py"
+            shutil.copyfile(Path(__file__).with_name("smoke.py"), standalone)
+            result = subprocess.run(
+                [sys.executable, "-I", str(standalone), "--help"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--tree-observer-dir", result.stdout)
+
     def test_required_glob_checks_cannot_be_skipped(self):
         args = ["smoke.py", "--runtime", sys.executable, "--powershell", sys.executable,
                 "--require-deny-glob"]

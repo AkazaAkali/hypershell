@@ -211,6 +211,10 @@ try {
     } else {
         Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
     }
+    Write-Output ("Registered worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
+    Write-Output ("Registered PowerShell: {0}" -f $shell)
+    Write-Warning 'Before running Legacy workloads, have the policy administrator verify that this worker SID has SeInteractiveLogonRight and is not covered by SeDenyInteractiveLogonRight in effective policy.'
+
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_

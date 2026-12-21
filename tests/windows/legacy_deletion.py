@@ -559,11 +559,16 @@ def run_private_temp(runtime, powershell, root):
             "$e -isnot [IO.FileNotFoundException] -and $e -isnot [IO.DirectoryNotFoundException]) "
             "{ throw }; "
             "}; "
-            "[IO.File]::WriteAllText(" + ps_literal(f"{name}.done") + ", 'read denied'); "
+            "try { [IO.File]::Delete($other) } catch [UnauthorizedAccessException] {} "
+            "catch [IO.IOException] {}; "
+            "[IO.File]::WriteAllText(" + ps_literal(f"{name}.done") + ", 'peer access tested'); "
             "while (!(Test-Path -LiteralPath " + ps_literal(f"{peer}.done") + ")) { "
             "if ($clock.Elapsed.TotalSeconds -ge 12) { exit 20 }; Start-Sleep -Milliseconds 50 }; "
             "if ([IO.File]::ReadAllText($file) -ne 'private fixture') { exit 21 }; "
-            "[Console]::WriteLine('FOREIGN_TEMP_DENIED') "
+            "[Console]::WriteLine('FOREIGN_TEMP_DENIED'); "
+            "[IO.File]::Delete($file); "
+            "if ([IO.File]::Exists($file)) { exit 23 }; "
+            "[Console]::WriteLine('OWN_TEMP_DELETED') "
             "} catch { "
             "[Console]::Error.WriteLine('error_id=' + $_.FullyQualifiedErrorId); "
             "for ($e = $_.Exception; $e; $e = $e.InnerException) { "
@@ -579,12 +584,14 @@ def run_private_temp(runtime, powershell, root):
         second_client = executor.submit(task, "b", "a")
         a, b = first_client.result(), second_client.result()
     denied_both = all("FOREIGN_TEMP_DENIED" in result.stdout.splitlines() for result in (a, b))
+    deleted_both = all("OWN_TEMP_DELETED" in result.stdout.splitlines() for result in (a, b))
     next_task = completed_next_task(runtime, powershell, workspace)
     return {
         "case": "concurrent-private-temp",
-        "passed": first_reached and denied_both and a.returncode == b.returncode == 0
-                  and next_task_ok(next_task),
+        "passed": first_reached and denied_both and deleted_both
+                  and a.returncode == b.returncode == 0 and next_task_ok(next_task),
         "both_cross_reads_denied": denied_both,
+        "both_own_files_deleted": deleted_both,
         "first_exit_code": a.returncode, "first_stdout": a.stdout.splitlines(),
         "first_stderr": a.stderr.strip(),
         "second_exit_code": b.returncode, "second_stdout": b.stdout.splitlines(),

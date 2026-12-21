@@ -65,7 +65,13 @@ def verified_selection(report: dict) -> bool:
         and report.get("workload_executed") is False
         and report.get("execution_policy_compiled") is True
         and all(controls.get(control) in {"native", "equivalent"}
-                for control in ("identity", "filesystem", "network"))
+                for control in (
+                    "identity",
+                    "windows.legacy.workspace_acl",
+                    "windows.legacy.direct_network",
+                ))
+        and all(controls.get(control) in {"native", "equivalent", "partial"}
+                for control in ("filesystem", "network"))
     )
 
 
@@ -86,7 +92,11 @@ def main() -> int:
     parser.add_argument("--powershell", type=Path, help="PowerShell executable for the shared suite")
     parser.add_argument("--sdk", action="store_true",
                         help="also require the installed wheel to contain this exact candidate")
+    parser.add_argument("--tree-observer-dir", type=Path,
+                        help="same fresh observation directory used by the SYSTEM observer")
     args = parser.parse_args()
+    if args.tree_observer_dir is not None and not args.sdk:
+        parser.error("--tree-observer-dir requires --sdk")
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
         parser.exit(2, "UNVERIFIED: requires a Windows x64 guest.\n")
 
@@ -117,7 +127,7 @@ def main() -> int:
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             parser.exit(1, f"FAIL: explicit Legacy policy did not prepare safely: {error}\n")
         if not verified_selection(selected):
-            parser.exit(1, "FAIL: explicit policy did not prepare with fully enforced windows.legacy controls.\n")
+            parser.exit(1, "FAIL: explicit policy did not prepare with required windows.legacy workspace ACL, identity, and direct network controls.\n")
     print(json.dumps({
         **identity,
         "psec_api_present": False,
@@ -132,6 +142,8 @@ def main() -> int:
         command += ["--powershell", str(args.powershell)]
     if args.sdk:
         command.append("--sdk")
+    if args.tree_observer_dir is not None:
+        command += ["--tree-observer-dir", str(args.tree_observer_dir.resolve(strict=True))]
     result = subprocess.run(command, check=False)
     if result.returncode == 0:
         print(f"PASS: native non-PSEC Windows {identity['edition']} build {identity['full_build']}"

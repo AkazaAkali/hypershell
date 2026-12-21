@@ -21,9 +21,25 @@ the account-scoped fence. The fence does not survive a Base Filtering Engine
 
 Build the Windows release with the opt-in `legacy-dev-trial` Cargo feature.
 Use `tools/windows/legacy-setup.ps1` from a trusted **LocalSystem** software
-deployment session on 64-bit Windows 11. The script does not self-elevate.
+deployment session on a 64-bit Windows host. The preview has been exercised
+on Windows 11 and Windows 10 Enterprise LTSC 2021 (build 19044).
+The script does not self-elevate.
+
+The dedicated worker must have the effective **Allow log on locally**
+(`SeInteractiveLogonRight`) user right before accepting Legacy workloads.
+Deployment creates the worker and reports its account name, SID and registered
+PowerShell path. Have the authorized Windows policy administrator grant the
+right to that exact worker SID while preserving the existing entries. Verify
+that the worker and its groups do not have **Deny log on locally**
+(`SeDenyInteractiveLogonRight`), which takes precedence. On domain-managed
+devices, verify the effective policy. The next logon uses the new right
+without a Windows restart. Repeat this step if provisioning creates a worker
+with a new SID.
+
 Prepare the release executable and its SHA-256 from an independently trusted
-source. Register the built-in Windows PowerShell or a machine-wide PowerShell
+source. On a clean machine, install the Microsoft Visual C++ x64
+Redistributable if the supplied executable depends on the dynamic MSVC
+runtime. Register the built-in Windows PowerShell or a machine-wide PowerShell
 installation. For Python Executor, optionally register a Python interpreter
 under administrator-controlled Program Files. Do not register an installation
 whose DLL or module directories are writable by ordinary users. Add `-Git`
@@ -127,12 +143,14 @@ volume. Normal install and uninstall do not change the MXC profile.
 ### Worker logon denied (Windows error 1385)
 
 Installation and `hypershell check` can succeed even when Windows policy
-does not grant the dedicated worker the required logon type. On error 1385,
+does not grant the dedicated worker `SeInteractiveLogonRight`. On error 1385,
 `run` reports that the worker logon was denied and the command was not
-executed. Legacy does not change Windows login rights, retry as the caller,
-or fall back to an unsandboxed or `unelevated` run. On managed devices, ask
-the administrator whether the dedicated worker deployment is permitted; if
-not, use a supported host.
+executed. Verify the registered worker's current SID, effective allow and
+deny rights, and group membership. The policy administrator must grant the
+required right before retrying the same workload using the registered
+PowerShell and workspace. Legacy uses `LOGON32_LOGON_INTERACTIVE` and
+does not change Windows login rights, retry as the caller, or fall back to
+another logon type or an unsandboxed run.
 
 ## First execution path
 

@@ -157,7 +157,11 @@ impl Namespace {
         // The protected child grants access to exactly one logon session.
         // The worker account cannot delete or replace this directory through
         // the parent because the shared scratch ACL omits DELETE_CHILD.
-        let acl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{logon})");
+        // DELETE is inherit-only: tasks can remove their own temporary
+        // files and subdirectories while the broker retains the task root.
+        let acl = format!(
+            "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;OICI;0x1201bf;;;{logon})(A;OICIIO;0x10000;;;{logon})"
+        );
         let directory = create_protected(handle.as_handle(), leaf, &acl)?;
         Ok(TaskScratch {
             path: root.join(leaf),
