@@ -18,6 +18,8 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use hypershell_core::policy::DEFAULT_PROFILE;
+
 const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
@@ -760,7 +762,7 @@ const GLOBAL_HELP: &str = concat!(
 );
 
 impl HelpTopic {
-    fn help(&self) -> &'static str {
+    fn help(&self) -> String {
         match self {
             HelpTopic::Run => RUN_HELP,
             HelpTopic::Learn => LEARN_HELP,
@@ -770,6 +772,7 @@ impl HelpTopic {
             HelpTopic::Backend => BACKEND_HELP,
             HelpTopic::Serve => SERVE_HELP,
         }
+        .replace("{default_profile}", DEFAULT_PROFILE)
     }
 }
 
@@ -784,7 +787,7 @@ const RUN_HELP: &str = concat!(
     "Options:\n",
     "      --profile NAME_OR_PATH   Builtin profile name, user registry name, or a\n",
     "                               complete policy document path\n",
-    "                               (default: python-code)\n",
+    "                               (default: {default_profile})\n",
     "      --workspace PATH         Trusted payload workspace directory\n",
     "                               (default: current directory)\n",
     "      --stdin                  Read the CLI's stdin to EOF (max 1 MiB) and\n",
@@ -826,7 +829,7 @@ const CHECK_HELP: &str = concat!(
     "capabilities only.\n",
     "\n",
     "Options:\n",
-    "      --profile NAME_OR_PATH   Profile to verify (default: python-code)\n",
+    "      --profile NAME_OR_PATH   Profile to verify (default: {default_profile})\n",
     "      --workspace PATH         Trusted workspace binding\n",
     "                               (default: current directory)\n",
     "      --json                   Machine-readable report\n",
