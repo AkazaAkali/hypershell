@@ -20,7 +20,7 @@
 {"id":2,"type":"policy.register","profile":"python-code","workspace":"/home/alice/agent-work"}
 ```
 
-`profile` 选择可信注册表名称，`source` 提供完整的 v1 TOML。一次只能选择一个来源，均省略时选择 `python-code`。按声明需要提供绝对路径 `workspace` 及 `agent_root`。Runtime 按执行准备需要分配临时目录。
+`profile` 选择可信注册表名称，`source` 提供完整的 v1 TOML。一次只能选择一个来源。两者均省略时，Linux 使用 `python-code`，macOS 使用 `macos-tool-execution`，Windows 使用 `windows-tool-execution`。按声明需要提供绝对路径 `workspace` 及 `agent_root`。Runtime 按执行准备需要分配临时目录。
 
 `policy_ok` 返回当前服务的 `instance_id`、递增的 `generation`、声明的 `document_hash` 和空的 `policy_hash`。注册仅校验并保存完整声明。有执行要求的任务随后独立准备。用 `instance_id` 与 `generation` 共同引用注册，服务重启后旧引用失效。
 

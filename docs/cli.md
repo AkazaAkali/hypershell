@@ -2,6 +2,8 @@
 
 ## 检查配置和本机能力
 
+以下示例使用 Linux 内置的 `python-code`。在 macOS 上，可将示例中的 `python-code` 换成 `macos-tool-execution`。其他 Profile 名称可用 `hypershell profile list` 查看。
+
 ```bash
 work="$(mktemp -d)"
 hypershell policy check python-code --json
@@ -10,9 +12,19 @@ hypershell policy explain python-code --workspace "$work" --json
 hypershell backend capabilities --profile python-code --workspace "$work" --json
 ```
 
-`policy check` 只检查声明。 `check --probe-only` 报告注入的本机后端和机制能力。 `policy explain`、`policy inspect`、`backend capabilities --profile` 和 `check --profile` 可尝试实际准备，显式释放准备资源，并报告是否生成有效策略摘要。检查阶段不执行载荷。`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。
+以下检查均不执行载荷。
 
-`profile list` 列出内置和用户 registry Profile（同名时用户副本优先于内置，`profile init NAME` 即以同名个性化内置模板）。 `profile show` 显示原始 TOML。 `profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH] [--agent-root ABSOLUTE_PATH]` 创建完整 v1 文件。`--agent-root` 把模板的 `${AGENT_ROOT}` 占位符（agent 服务与配置树）钉成字面路径，省略时若模板的 `metadata.agent_root`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定；`--workspace` 把任务目录 `${WORKSPACE}` 也钉死，否则它在运行时绑定（默认为启动目录）。均不可用时保持占位符并打印说明。 `profile validate` 走相同声明校验。
+| 目的 | 命令 | 检查内容 |
+|---|---|---|
+| 校验配置 | `policy check`、`profile validate` | 只校验策略声明，不尝试在本机准备执行计划 |
+| 探测本机能力 | `check --probe-only` | 报告本机后端和机制能力，不检查指定 Profile |
+| 预检指定 Profile | `policy explain`、`policy inspect`、`backend capabilities --profile`、`check --profile` | 尝试准备执行计划，显式释放准备资源，并报告是否生成有效策略摘要 |
+
+`policy check` 和 `profile validate` 提示 `devices_default = "all"` 请求的 Linux 宿主设备透传。执行预检将实际准备的设备视图和遮盖记入准备报告。各类摘要的含义见[检查与标识](policy.md#检查与标识)。
+
+`profile list` 列出内置和用户 registry Profile。同名时优先使用用户副本。可用 `profile init NAME` 创建内置模板的同名副本，用 `profile show NAME` 查看原始 TOML。
+
+`profile init NAME --from NAME_OR_PATH [--workspace ABSOLUTE_PATH] [--agent-root ABSOLUTE_PATH]` 创建完整 v1 文件。`--agent-root` 把模板的 `${AGENT_ROOT}` 占位符（agent 服务与配置树）钉成字面路径，省略时若模板的 `metadata.agent_root`（如 hermes 的 `~/.hermes`）指向已存在的目录则按其绑定；`--workspace` 把任务目录 `${WORKSPACE}` 也钉死，否则它在运行时绑定（默认为启动目录）。均不可用时保持占位符并打印说明。
 
 ## 运行命令
 

@@ -12,7 +12,7 @@ cat /proc/self/cgroup
 "$HYPERSHELL_BIN" check --profile python-code --workspace "$PWD" --json
 ```
 
-默认 profile 应达到 `assessment.status = "Ready"`，且 `execution_enforcement.resource_limits_enforced = true`。查看 `probe.cgroup_writable`、`probe.cgroup_error` 和 `preparation_error` 可区分委托探测与实际资源准备失败。`check` 会创建并释放诊断/计划资源，不运行载荷。仅运行 `check --probe-only` 返回零，或只看到 `cgroup.controllers` 中的控制器名称，都不足以证明该 profile 可执行。
+默认 profile 应达到 `execution_enforcement.details.assessment.status = "Ready"`，且 `execution_enforcement.details.resource_limits_enforced = true`。查看 `probe.details.cgroup_writable`、`probe.details.issues` 中 `stage` 为 `cgroup` 的条目和 `preparation_error` 可区分委托探测与实际资源准备失败。`check` 会创建并释放诊断/计划资源，不运行载荷。仅运行 `check --probe-only` 返回零，或只看到 `cgroup.controllers` 中的控制器名称，都不足以证明该 profile 可执行。
 
 当前实现要求运行时进程位于本用户 `user@<uid>.service` 委托树内：内核只允许用户管理器自身的后代进入该树——迁移与 `CLONE_INTO_CGROUP` 都要求对源/目的 cgroup 公共祖先的 `cgroup.procs` 有写权限，交互 shell 所在的 `session-*.scope` 归 root 所有，永远不满足该条件。已在合法树内且检查成功的进程无需额外包裹。
 
@@ -40,7 +40,7 @@ systemd-run --user --wait --pipe --collect --same-dir --property=UMask=0022 \
 | 直接检查失败，用户服务内检查成功 | 在该服务上下文启动应用/测试，无需因此修改委托 drop-in |
 | `systemd-run --user` 无法连接用户管理器 | 检查登录会话和用户管理器；在容器/CI 中确认宿主确实提供受支持的 systemd 用户委托 |
 | 已在 `user@<uid>.service` 下，创建叶子或控制文件读写失败 | 保留具体错误，检查委托/控制器设置，再考虑下面的管理员步骤 |
-| `cgroup_writable=true`，profile 仍 `FailClosed` | 检查其它 blocker 或 `preparation_error`，不要将所有失败归因于 cgroup |
+| `probe.details.cgroup_writable=true`，但 profile 准备失败 | 检查其它 blocker 或 `preparation_error`，不要将所有失败归因于 cgroup |
 
 ## 委托缺失时的管理员配置
 
