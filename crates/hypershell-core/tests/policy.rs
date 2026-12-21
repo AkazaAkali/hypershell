@@ -707,6 +707,290 @@ fn windows_read_narrowing_preserves_workspace_readonly_carveouts() {
     assert!(snapshot.fs().writable().contains(&context.workspace));
 }
 
+#[test]
+fn job_narrowing_preserves_profile_readonly_carveouts() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let protected = context.workspace.join("limited");
+    let source =
+        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "narrowed",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().readonly().contains(&protected));
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+}
+
+#[test]
+fn job_narrowing_cannot_promote_profile_readonly_path() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let protected = context.workspace.join("limited");
+    let source =
+        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let error = PolicyCompiler::new(None)
+        .prepare(
+            "promoted",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    read_write: Some(vec![protected.display().to_string()]),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("read-only"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn job_narrowing_ignores_excluded_git_worktree_optional_path() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let src = context.workspace.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(context.workspace.join(".git"), b"gitdir: /tmp/real-git\n").unwrap();
+    let source = Fixture::source().replace(
+        "read_only = []",
+        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/.git/config\"]",
+    );
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "worktree",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    read_write: Some(vec![src.display().to_string()]),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().writable().contains(&src));
+    assert!(!snapshot
+        .fs()
+        .readonly()
+        .contains(&context.workspace.join(".git/config")));
+}
+
+#[test]
+fn job_narrowing_only_readonly_ignores_excluded_git_worktree_optional_path() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    fs::write(context.workspace.join(".git"), b"gitdir: /tmp/real-git\n").unwrap();
+    let source = Fixture::source().replace(
+        "read_only = []",
+        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/.git/config\"]",
+    );
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "worktree-readonly",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+    assert!(!snapshot
+        .fs()
+        .readonly()
+        .contains(&context.workspace.join(".git/config")));
+}
+
+#[test]
+fn job_narrowing_ignores_excluded_optional_path_outside_final_writable() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let src = context.workspace.join("src");
+    fs::create_dir(&src).unwrap();
+    let blocker = context.workspace.join("not-a-dir");
+    fs::write(&blocker, b"file").unwrap();
+    let source = Fixture::source().replace(
+        "read_only = []",
+        "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/not-a-dir/config\"]",
+    );
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "excluded",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    read_write: Some(vec![src.display().to_string()]),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().writable().contains(&src));
+    assert!(!snapshot.fs().readonly().contains(&blocker.join("config")));
+}
+
+#[cfg(unix)]
+#[test]
+fn job_narrowing_does_not_inspect_denied_dangling_optional_path() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let private = context.workspace.join("private");
+    fs::create_dir(&private).unwrap();
+    let dangling = private.join("dangling");
+    std::os::unix::fs::symlink("missing-target", &dangling).unwrap();
+    let source = Fixture::source()
+        .replace(
+            "read_only = []",
+            "read_only = []\nread_only_if_exists = [\"${WORKSPACE}/private/dangling\"]",
+        )
+        .replacen("deny = []", "deny = [\"${WORKSPACE}/private\"]", 1);
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "denied",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(!snapshot.fs().readonly().contains(&dangling));
+}
+
+#[cfg(unix)]
+#[test]
+fn job_narrowing_restores_symlink_alias_carveout() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.agent_root = fixture.0.join("outside");
+    let link = context.agent_root.join("link");
+    std::os::unix::fs::symlink(context.workspace.join("limited"), &link).unwrap();
+    let source =
+        Fixture::source().replace("read_only = []", "read_only = [\"${AGENT_ROOT}/link\"]");
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "alias",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().readonly().contains(&link));
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+}
+
+#[cfg(unix)]
+#[test]
+fn job_narrowing_skips_symlink_alias_outside_writable_carveout() {
+    let fixture = Fixture::new();
+    let mut context = fixture.context();
+    context.agent_root = fixture.0.join("outside");
+    let link = context.agent_root.join("escape");
+    std::os::unix::fs::symlink(fixture.0.join("outside"), &link).unwrap();
+    let source =
+        Fixture::source().replace("read_only = []", "read_only = [\"${AGENT_ROOT}/escape\"]");
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "alias-outside",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(!snapshot.fs().readonly().contains(&link));
+    assert!(snapshot.fs().writable().contains(&context.workspace));
+}
+
+#[test]
+fn narrowed_profile_readonly_can_be_upgraded_by_explicit_add_read_write() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let protected = context.workspace.join("limited");
+    let source =
+        Fixture::source().replace("read_only = []", &format!("read_only = [{protected:?}]"));
+    let declaration = PolicyDeclaration::parse(&source).unwrap();
+    let snapshot = PolicyCompiler::new(None)
+        .prepare(
+            "upgraded",
+            &declaration,
+            &context,
+            0,
+            &JobRestrictions {
+                filesystem: Some(JobFilesystemRestrictions {
+                    read_only: Some(Vec::new()),
+                    add_read_write: vec![protected.display().to_string()],
+                    ..JobFilesystemRestrictions::default()
+                }),
+                ..JobRestrictions::default()
+            },
+        )
+        .unwrap();
+    assert!(snapshot.fs().writable().contains(&protected));
+    assert!(!snapshot.fs().readonly().contains(&protected));
+    assert!(snapshot
+        .fs()
+        .added()
+        .iter()
+        .any(|entry| entry.path == protected));
+}
+
 #[cfg(unix)]
 #[test]
 fn writable_grants_cannot_resolve_to_the_host_root_through_a_symlink() {

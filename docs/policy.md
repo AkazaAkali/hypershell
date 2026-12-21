@@ -198,10 +198,10 @@ Linux 对原生可执行文件使用已核验的文件描述符。带 shebang �
 
 Job 的 `restrictions.filesystem` 除了用于收窄的 `read_only`、`read_write` 和 `deny`，还可以携带 `add_read_only` 与 `add_read_write`，为本次调用追加 profile 之外的授权。批准由使用 SDK 的 Agent 负责：询问用户，或交给 Auto-Mode 判断请求是否合理。HyperShell 不设上限，也不会询问，而是按收到的路径修改本次任务的策略。
 
-- 编译顺序：profile 授权 → Job 收窄（`read_only`/`read_write` 替换为子集）→ 追加 `add_*` → 为位于追加读写授权内的 profile 只读路径补上只读 carve-out → profile 与 Job 的 deny。追加在收窄之后进行，收窄列表无需重复列出追加的路径。
+- 编译顺序：profile 授权 → Job 收窄（`read_only`/`read_write` 替换为子集）→ 追加 `add_*`（权限判定保留 profile 原始只读边界与收窄后的可写授权）→ 记录待恢复的 profile 只读 carve-out 候选 → 解析并过滤 profile 与 Job 的 deny → 对过滤后的最终可写树补回 profile 只读 carve-out（仅检查实际落入可写树的路径，符号链接别名按解析后的目标判断，被 deny 覆盖的路径不检查）→ verify。收窄不会丢掉可写树内的 profile 只读保护，也不能把 profile 只读路径提升为可写；只有显式 `add_read_write` 可以升级。追加在收窄之后进行，收窄列表无需重复列出追加的路径。
 - `add_read_write` 可把 profile 只读路径（包括嵌套在追加读写授权内的路径）及其子路径升级为读写，即使同一请求也追加了其父目录。只有在追加前已可写（覆盖它的最深授权为可写）的路径才不重复追加。`add_read_only` 跳过已经可读的路径（包括已存在的 `read_only_if_exists` 授权所覆盖的路径），不会把可写路径降为只读。
 - 路径必须存在（即使已被现有授权覆盖或位于 deny 内），使用规范的绝对路径，不接受策略变量，不能是 `/`，Linux 上不能位于 `/dev`。deny 始终优先，完全落在 deny 内的追加授权会被移除。
-- Windows 后端（`windows.mxc` 和 `windows.legacy`）拒绝把追加的读写路径嵌套在 profile 只读路径之下。后端须报告 `filesystem.expansion` 控制项才会接收带追加授权的任务。Linux、macOS Seatbelt 和 Windows MXC 已支持；未报告该控制项的后端（例如 `windows.legacy`）在选择后端时即被拒绝。
+- Windows 后端（`windows.mxc` 和 `windows.legacy`）拒绝把可写授权（含追加的读写路径）嵌套在最终有效只读路径之下。后端须报告 `filesystem.expansion` 控制项才会接收带追加授权的任务。Linux、macOS Seatbelt 和 Windows MXC 已支持；未报告该控制项的后端（例如 `windows.legacy`）在选择后端时即被拒绝。
 - 实际追加的授权记录在 `job.started`、`job.done` 和 `job.info` 的 `expansion` 字段，以及审计事件 `ExpansionApplied` 中。追加的授权会改变 `policy_hash`。
 
 ### 路径授权与符号链接
