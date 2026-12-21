@@ -53,7 +53,6 @@ pub(super) struct LaunchSpec {
     pub env: BTreeMap<OsString, OsString>,
     pub stdin: Option<Vec<u8>>,
     pub umask: u32,
-    pub wall_time: std::time::Duration,
     pub stdout_max: usize,
     pub stderr_max: usize,
 }
@@ -199,7 +198,6 @@ impl LaunchPlan {
                 env: BTreeMap::new(),
                 stdin: job.stdin.clone(),
                 umask: task.umask,
-                wall_time: std::time::Duration::from_millis(resources.wall_time),
                 stdout_max: usize::try_from(resources.stdout_max).unwrap_or(usize::MAX),
                 stderr_max: usize::try_from(resources.stderr_max).unwrap_or(usize::MAX),
             },
@@ -215,6 +213,7 @@ impl LaunchPlan {
                 controls: controls(native.is_some()),
                 details: json!({
                     "rules": "seatbelt",
+                    "resource_budget": { "wall_time_ms": resources.wall_time_ms() },
                     "rule_revision": "seatbelt-v1",
                     "installation": "not_attempted",
                     "network": network_mode,
@@ -360,7 +359,7 @@ impl LaunchPlan {
         });
         plan.effective_policy["seatbelt"] = json!({
             "rules": plan.profile.replace(plan.scratch.to_str().ok_or_else(|| invalid("non-UTF8 scratch path"))?, "${SANDBOX_TMP}"),
-            "wall_time_ms": resources.wall_time,
+            "wall_time_ms": resources.wall_time_ms(),
             "stdout_max": resources.stdout_max,
             "stderr_max": resources.stderr_max,
         });

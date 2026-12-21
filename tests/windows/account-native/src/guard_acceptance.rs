@@ -484,7 +484,7 @@ fn run(root: &Path) -> io::Result<()> {
             OsStr::new(&desk),
             REGISTERED_BYTES.to_vec(),
             CaptureLimits {
-                wall: Duration::from_secs(10),
+                wall: Some(Duration::from_secs(10)),
                 stdout: 4096,
                 stderr: 4096,
                 combined: limit,

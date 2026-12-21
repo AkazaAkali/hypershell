@@ -34,7 +34,7 @@ fn external_resources_preserve_isolation_and_independent_budgets() {
     let start = base.find("[resources]").unwrap();
     let end = start + base[start..].find("[execution]").unwrap();
     let source = format!(
-        "{}[resources]\nmode=\"external\"\nwall_time=\"0s\"\nstdout_max=\"0B\"\nstderr_max=\"1KiB\"\nopen_files_max=256\n{}\n",
+        "{}[resources]\nmode=\"external\"\nwall_time=\"unlimited\"\nstdout_max=\"0B\"\nstderr_max=\"1KiB\"\nopen_files_max=256\n{}\n",
         &base[..start], &base[end..]
     );
     let snapshot = Arc::new(
@@ -51,6 +51,10 @@ fn external_resources_preserve_isolation_and_independent_budgets() {
     };
     let result = runtime.run(job()).unwrap();
     assert_eq!(result.stdout, b"ONCE\n");
+    assert_eq!(
+        result.enforcement.details["resource_budget"]["wall_time_ms"],
+        serde_json::Value::Null
+    );
     assert!(result.enforcement_installed && result.workload_executed && result.reaped);
     assert_eq!(result.exit_code, 0);
     assert_eq!(

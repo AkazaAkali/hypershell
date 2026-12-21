@@ -162,16 +162,6 @@ impl Backend for LinuxBackend {
                 "reusable Python pools and warm templates are deferred".into(),
             ));
         }
-        let resources = &job.snapshot.declaration().resources;
-        if resources.wall_time != 0
-            && job.timeout.is_some_and(|timeout| {
-                timeout > std::time::Duration::from_millis(resources.wall_time)
-            })
-        {
-            return Err(ExecutionError::Rejected(
-                "Job timeout would broaden resources.wall_time".into(),
-            ));
-        }
         let mut spec = match &job.python {
             Some(python) => crate::worker::launch_spec(python).map_err(backend_error)?,
             None => LaunchSpec::new(job.argv.clone()),

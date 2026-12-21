@@ -49,6 +49,23 @@ class SeatbeltTests(unittest.TestCase):
         path.write_text(source)
         return path, source
 
+    def test_wall_time_and_job_timeout(self):
+        source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
+        source = source.replace("[execution]", "[execution]\nallow_child_processes = false")
+        self.assertIn('wall_time = "5m"', source)
+        profile = self.root / "wall-time.toml"
+        for wall, options, seconds, expected in [
+            ("unlimited", [], "1", 0),
+            ("unlimited", ["--timeout-ms", "250"], "3", 124),
+            ("250ms", [], "3", 124),
+            ("250ms", ["--timeout-ms", "251"], "1", 126),
+        ]:
+            with self.subTest(wall=wall, options=options):
+                profile.write_text(source.replace('wall_time = "5m"', f'wall_time = "{wall}"'))
+                result = self.cli("run", "--profile", str(profile), *options,
+                                  "--", "/bin/sleep", seconds)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_native_network_allows_only_listed_localhost_tcp_ports(self):
         source = (ROOT / "profiles/macos/tool-execution.toml").read_text()
         source = source.replace("[execution]", "[execution]\nallow_child_processes = false")

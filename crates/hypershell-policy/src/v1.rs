@@ -266,11 +266,18 @@ pub struct Resources {
     pub pids_max: u64,
     pub open_files_max: u64,
     pub disk_max: u64,
+    /// Milliseconds. Only the explicit `"unlimited"` keyword normalizes to zero.
     pub wall_time: u64,
     pub stdout_max: u64,
     pub stderr_max: u64,
     /// Whether the platform-specific quotas are part of the declaration.
     pub platform_limits: bool,
+}
+
+impl Resources {
+    pub fn wall_time_ms(&self) -> Option<u64> {
+        (self.wall_time != 0).then_some(self.wall_time)
+    }
 }
 
 impl Serialize for Resources {
@@ -1950,6 +1957,22 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
     if backend != "linux.process" {
         t.prohibit(v, "mode", "requires runtime.backend = linux.process");
     }
+    let wall_time = match t
+        .table
+        .and_then(|table| table.get("wall_time"))
+        .and_then(Value::as_str)
+    {
+        Some("unlimited") => {
+            if !matches!(backend, "auto" | "linux.process") && !local_process_backend(backend) {
+                v.error(
+                    t.field("wall_time"),
+                    format!("unlimited wall_time is not supported by runtime.backend = {backend}"),
+                );
+            }
+            0
+        }
+        _ => t.quantity(v, "wall_time", MILLISECONDS, false, "2m"),
+    };
     if t.has("mode") && t.choice(v, "mode", &["required", "external"], "required") == "external" {
         for name in ["cpu_max", "memory_max", "swap_max", "pids_max", "disk_max"] {
             t.prohibit(v, name, "external mode cannot enforce this limit");
@@ -1962,7 +1985,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             } else {
                 0
             },
-            wall_time: t.quantity(v, "wall_time", MILLISECONDS, true, "0s"),
+            wall_time,
             stdout_max: t.quantity(v, "stdout_max", BYTES, true, "0B"),
             stderr_max: t.quantity(v, "stderr_max", BYTES, true, "0B"),
             ..Resources::default()
@@ -1996,7 +2019,7 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
             ..Resources::default()
         }
     };
-    resources.wall_time = t.quantity(v, "wall_time", MILLISECONDS, false, "2m");
+    resources.wall_time = wall_time;
     resources.stdout_max = t.quantity(v, "stdout_max", BYTES, false, "2MiB");
     resources.stderr_max = t.quantity(v, "stderr_max", BYTES, false, "2MiB");
     resources
@@ -3176,6 +3199,11 @@ denylist = [["bad\u0000token"]]"#,
                 PolicyDocumentV1::parse(source).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(doc.metadata.name, name);
             assert_eq!(doc.syscalls.preset, preset);
+            let expected_ms = match name {
+                "agent-base" | "hermes" | "jiuwenswarm" | "openclaw" => 0,
+                _ => 300_000,
+            };
+            assert_eq!(doc.resources.wall_time, expected_ms, "{name}");
             assert!(doc
                 .filesystem
                 .read_write

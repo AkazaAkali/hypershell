@@ -598,7 +598,7 @@ impl Runtime {
         let timeout = narrow(
             job.timeout,
             limits.timeout_ms().map(Duration::from_millis),
-            "timeout",
+            "resources.wall_time",
         )?;
         if timeout.is_some_and(|value| value.is_zero() || accepted.checked_add(value).is_none()) {
             return Err(ExecutionError::Rejected(

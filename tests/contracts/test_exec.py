@@ -169,10 +169,15 @@ class ExecContracts(unittest.TestCase):
             return response
 
         client.request = record
-        policy = self.register(client)
-        started = self.start(client, policy, LONG_COMMAND)
+        policy = self.register(client, source=self.resource_source(wall_time="unlimited"))
+        stream = "job.output" in client.handshake["features"]
+        started = self.start(client, policy, LONG_COMMAND, stream_output=stream)
         job = started["job_id"]
         self.ready()
+        if stream:
+            output = client.request("job.output", job_id=job, stdout_offset=0,
+                                    stderr_offset=0, max_bytes=1024, timeout_ms=0)
+            self.assertFalse(output["eof"])
         observed_pending = client.request("job.wait", job_id=job, timeout_ms=0)
         self.assertEqual(observed_pending["type"], "job.pending")
         client.request("job.inspect", job_id=job)
@@ -275,16 +280,13 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
     def test_cli_and_sdk_produce_equal_hashes_without_job_specific_bindings(self):
         client = self.client()
         self.require_execution(client)
-        source = self.source.replace('TMPDIR = "${SANDBOX_TMP}"\n', "")
-        source = source.replace(', "${SANDBOX_TMP}"', "")
-        self.assertNotIn("SANDBOX_TMP", source)
+        source = self.resource_source(scratch=False, wall_time="unlimited")
         command = ["/bin/echo", "same-policy"]
-        cli = subprocess.run(self.cli_args(command, source=source), env=self.cli_env(),
-                             capture_output=True, timeout=5, check=True)
-        audit = []
-        for line in cli.stderr.splitlines():
-            if line.startswith(b"{"):
-                audit.append(json.loads(line))
+        audit_path = self.root / "audit.jsonl"
+        args = self.cli_args(command, source=source)
+        args[2:2] = ["--audit-log", str(audit_path)]
+        cli = subprocess.run(args, env=self.cli_env(), capture_output=True, timeout=5, check=True)
+        audit = [json.loads(line) for line in audit_path.read_text().splitlines()]
         applied = next(item for item in audit if item["event"] == "PolicyApplied")
         policy = self.register(client, source=source)
         started = self.start(client, policy, command)
@@ -395,6 +397,31 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
         self.assertEqual(cli.returncode, 124, cli.stderr)
         self.assert_released()
 
+    def test_auto_unlimited_wall_time_preserves_job_timeout(self):
+        client = self.client()
+        self.require_execution(client)
+        source = self.resource_source(backend="auto", wall_time="unlimited")
+        policy = self.register(client, source=source)
+        started = self.start(client, policy, ["/bin/sleep", "30"], timeout_ms=300)
+        self.assertIsNone(started["enforcement"]["details"]["resource_budget"]["wall_time_ms"])
+        result = self.done(client, started)
+        self.assertEqual((result["reason"]["kind"], result["exit_code"]), ("timeout", 124))
+        self.assert_released()
+
+    def test_required_unlimited_wall_time_preserves_job_timeout_and_output_caps(self):
+        client = self.client()
+        self.require_execution(client)
+        source = self.resource_source(wall_time="unlimited", stdout_max="3B")
+        policy = self.register(client, source=source)
+        started = self.start(client, policy, ["/bin/sleep", "30"], timeout_ms=200)
+        budget = started["enforcement"]["details"]["resource_budget"]
+        self.assertIsNone(budget["wall_time_ms"])
+        timed = self.done(client, started)
+        self.assertEqual((timed["reason"]["kind"], timed["exit_code"]), ("timeout", 124))
+        output = self.start(client, policy, ["/bin/echo", "abcd"])
+        self.assertEqual(self.done(client, output)["reason"]["kind"], "output_limit")
+        self.assert_released()
+
     def test_policy_output_caps_each_stream_and_job_can_add_a_combined_cap(self):
         client = self.client()
         self.require_execution(client)
@@ -433,10 +460,12 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
     def test_running_job_reads_back_real_cgroup_limits_and_removes_its_leaf(self):
         client = self.client()
         self.require_execution(client)
-        source = self.resource_source(memory_max="64MiB", swap_max="0B", pids_max=16, cpu_max="50%")
+        source = self.resource_source(memory_max="64MiB", swap_max="0B", pids_max=16,
+                                      cpu_max="50%", wall_time="unlimited")
         policy = self.register(client, source=source)
         started = self.start(client, policy, LONG_COMMAND)
         self.ready()
+        self.assertIsNone(started["enforcement"]["details"]["resource_budget"]["wall_time_ms"])
         deadline = time.monotonic() + 2
         pid = None
         while pid is None and time.monotonic() < deadline:

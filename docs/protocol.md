@@ -30,7 +30,7 @@
 {"id":3,"type":"job.run","instance_id":"<current instance>","generation":1,"argv":["/usr/bin/echo","ok"],"timeout_ms":1000,"max_output_bytes":65536}
 ```
 
-`job.run` 在非空 `argv`、Python `code`、绝对脚本 `path` 或函数 `call` 中恰选一项。可选的 `args` 仅用于 `call`。可选 `cwd` 使用已授权的绝对路径或策略保留变量表达式。`env` 提供任务环境变量，`identity.environment` 中固定的值受保护。`stdin` 可通过 Base64 提供最多 1 MiB 的任务输入。`timeout_ms` 是正整数毫秒，在 Linux 可收紧策略的 `wall_time`。`max_output_bytes` 控制 stdout 与 stderr 的合计预算，协议上限 1 MiB。Linux 同时执行策略的独立 `stdout_max` 与 `stderr_max`。
+`job.run` 在非空 `argv`、Python `code`、绝对脚本 `path` 或函数 `call` 中恰选一项。可选的 `args` 仅用于 `call`。可选 `cwd` 使用已授权的绝对路径或策略保留变量表达式。`env` 提供任务环境变量，`identity.environment` 中固定的值受保护。`stdin` 可通过 Base64 提供最多 1 MiB 的任务输入。`timeout_ms` 是正整数毫秒，在 Linux、Windows 和 macOS 上均不得超过策略的 `wall_time` 上限。当 `wall_time = "unlimited"` 时，省略 `timeout_ms` 即无运行时限，传入正值可限制本次任务。`max_output_bytes` 控制 stdout 与 stderr 的合计预算，协议上限 1 MiB。Linux 同时执行策略的独立 `stdout_max` 与 `stderr_max`。
 
 对含 `argv` 的请求，Runtime 用本次任务引用的已注册声明评估 [命令权限](policy.md#命令权限)。请求拒绝时返回 `command_permission_denied` 和退出码 126。响应携 `document_hash`，`policy_hash` 为空，且无已注册任务 ID。
 

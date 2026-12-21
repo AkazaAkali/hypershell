@@ -13,7 +13,7 @@ pub(super) struct ResourceBudget {
 impl ResourceBudget {
     pub(super) fn new(declaration: &Resources) -> Result<Self, LaunchError> {
         let budget = Self {
-            wall_time_ms: (declaration.wall_time != 0).then_some(declaration.wall_time),
+            wall_time_ms: declaration.wall_time_ms(),
             stdout_max: (declaration.stdout_max != 0).then_some(declaration.stdout_max),
             stderr_max: (declaration.stderr_max != 0).then_some(declaration.stderr_max),
         };

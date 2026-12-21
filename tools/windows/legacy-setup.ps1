@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PowerShell,
     [Parameter(ParameterSetName = 'Install')][string]$Python,
     [Parameter(ParameterSetName = 'Install')][switch]$Git,
+    [Parameter(ParameterSetName = 'Install')][switch]$UnlimitedWallTime,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -175,6 +176,7 @@ try {
              $approved.Value, $workspace.TrimEnd('\'), $shell)
     if ($pythonImage) { $arg += $pythonImage }
     if ($Git) { $arg += '--git' }
+    if ($UnlimitedWallTime) { $arg += '--unlimited-wall-time' }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
     $start.Arguments = ($arg | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -204,7 +206,11 @@ try {
         -DisplayName 'HyperShell Windows Legacy' -StartupType Manual)
     $serviceCreated = $true
     Start-Service -Name $name
-    Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
+    if ($UnlimitedWallTime) {
+        Write-Output 'HyperShell Legacy installed. Use a copy of windows-legacy with only wall_time changed to "unlimited".'
+    } else {
+        Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
+    }
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_

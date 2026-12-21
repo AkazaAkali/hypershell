@@ -74,9 +74,8 @@ fn validate(intent: &RunIntent) -> io::Result<()> {
         .into_iter()
         .any(|path| path.is_empty() || path.len() > 2048 || path.contains('\0'))
         || binding.stdin_length as usize > MAX_INPUT
-        || binding
-            .timeout_ms
-            .is_some_and(|value| value == 0 || value > 120_000)
+        // The broker applies the installed policy ceiling after authentication.
+        || binding.timeout_ms == Some(0)
         || binding
             .max_output_bytes
             .is_some_and(|value| value > 2 * 1024 * 1024)
@@ -164,6 +163,17 @@ mod tests {
     fn preserves_argument_boundaries_and_unicode() {
         let value = known();
         assert_eq!(decode(&encode(&value).unwrap()).unwrap(), value);
+    }
+
+    #[test]
+    fn trial_timeout_is_optional_and_positive() {
+        let mut request = known();
+        for timeout in [None, Some(1), Some(900_000)] {
+            request.trial.timeout_ms = timeout;
+            assert_eq!(decode(&encode(&request).unwrap()).unwrap(), request);
+        }
+        request.trial.timeout_ms = Some(0);
+        assert!(encode(&request).is_err());
     }
 
     #[test]

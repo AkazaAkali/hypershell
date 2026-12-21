@@ -535,12 +535,26 @@ pub(crate) fn query_scoped_ready(expected_pid: impl Fn() -> io::Result<u32>) -> 
 }
 
 #[cfg(feature = "legacy-dev-trial")]
+pub(crate) const REPLY_GRACE: Duration = Duration::from_secs(23);
+
+#[cfg(feature = "legacy-dev-trial")]
+fn after_start(elapsed: Duration, wall: Option<Duration>) -> Duration {
+    wall.map_or(Duration::MAX, |limit| elapsed + limit + REPLY_GRACE)
+}
+
+#[cfg(feature = "legacy-dev-trial")]
+fn bounded_reply(budget: Duration, elapsed: Duration) -> Duration {
+    budget.min(elapsed + REPLY_GRACE)
+}
+
+#[cfg(feature = "legacy-dev-trial")]
 pub(crate) fn call_trial(
     expected_pid: impl Fn() -> io::Result<u32>,
     request: &[u8],
     input: &[u8],
     max_reply: usize,
-    receive_budget: Duration,
+    admission_budget: Duration,
+    wall: Option<Duration>,
     cancelled: impl Fn() -> bool,
     mut started: impl FnMut(u32),
 ) -> io::Result<Vec<u8>> {
@@ -573,19 +587,21 @@ pub(crate) fn call_trial(
         write_wait(raw, chunk, begin, send_budget)?;
     }
     let receive_start = Instant::now();
-    let mut cancel_sent = false;
-    let mut read = |data: &mut [u8]| -> io::Result<()> {
+    let mut cancel_budget = None;
+    let mut read = |data: &mut [u8], budget: Duration| -> io::Result<()> {
         let mut offset = 0;
         while offset < data.len() {
+            if cancel_budget.is_none() && cancelled() {
+                let until = bounded_reply(budget, receive_start.elapsed());
+                write_wait(raw, b"HSLCAN1\0", receive_start, until)?;
+                cancel_budget = Some(until);
+            }
+            let receive_budget = cancel_budget.unwrap_or(budget).min(budget);
             if receive_start.elapsed() >= receive_budget {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Legacy result timed out",
                 ));
-            }
-            if !cancel_sent && cancelled() {
-                write_wait(raw, b"HSLCAN1\0", receive_start, receive_budget)?;
-                cancel_sent = true;
             }
             let mut count = 0;
             if unsafe {
@@ -615,9 +631,10 @@ pub(crate) fn call_trial(
         Ok(())
     };
     let mut reported = false;
+    let mut budget = admission_budget;
     loop {
         let mut size = [0; 4];
-        read(&mut size)?;
+        read(&mut size, budget)?;
         let bytes = u32::from_le_bytes(size) as usize;
         if bytes == 0 || bytes > max_reply {
             return Err(io::Error::new(
@@ -626,7 +643,7 @@ pub(crate) fn call_trial(
             ));
         }
         let mut content = vec![0; bytes];
-        read(&mut content)?;
+        read(&mut content, bounded_reply(budget, receive_start.elapsed()))?;
         verify_peer(raw, pid, &expected_pid)?;
         if content.len() == 12 && content.starts_with(b"HSLPID1\0") {
             let child = u32::from_le_bytes(content[8..12].try_into().unwrap());
@@ -637,6 +654,8 @@ pub(crate) fn call_trial(
                 ));
             }
             reported = true;
+            // Only a verified start notice can lift the admission deadline.
+            budget = after_start(receive_start.elapsed(), wall);
             started(child);
         } else {
             return Ok(content);
@@ -811,6 +830,17 @@ pub(crate) fn test_name() -> String {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[cfg(feature = "legacy-dev-trial")]
+    #[test]
+    fn verified_start_replaces_admission_budget_but_cancellation_stays_bounded() {
+        let secs = Duration::from_secs;
+        assert_eq!(after_start(secs(570), Some(secs(120))), secs(713));
+        let unlimited = after_start(secs(570), None);
+        assert_eq!(unlimited, Duration::MAX);
+        assert_eq!(bounded_reply(unlimited, secs(900)), secs(923));
+        assert_eq!(bounded_reply(secs(595), secs(590)), secs(595));
+    }
 
     #[test]
     fn only_exact_greeting_is_status() {

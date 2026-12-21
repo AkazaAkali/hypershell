@@ -443,7 +443,7 @@ fn disabled_stream_limits_do_not_override_audit_output_budget() {
         fs::write(
             &fixture.profile,
             format!(
-                "{}[resources]\nmode = \"external\"\nwall_time = \"0s\"\nstdout_max = \"0B\"\nstderr_max = {stderr_max:?}\n\n{}",
+                "{}[resources]\nmode = \"external\"\nwall_time = \"unlimited\"\nstdout_max = \"0B\"\nstderr_max = {stderr_max:?}\n\n{}",
                 &base[..start], &base[end..]
             ),
         )

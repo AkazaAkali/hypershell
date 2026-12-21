@@ -154,10 +154,9 @@ fn serve_worker(
                             Ok((result, pending, queued)) => {
                                 crate::legacy_trial::reply(result, pending, queued)
                             }
-                            Err(error) => crate::legacy_trial::rejected_reply(
-                                error,
-                                installed.cleanup_clear().unwrap_or(false),
-                            ),
+                            Err(failure) => crate::legacy_trial::rejected_reply(failure, || {
+                                installed.cleanup_clear().unwrap_or(false)
+                            }),
                         };
                         pipe.reply_trial(&frame, Duration::from_secs(6))
                     }

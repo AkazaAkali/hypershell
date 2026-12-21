@@ -37,6 +37,8 @@ hypershell run --profile ./my-policy.toml --workspace "$work" \
 
 `run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem` 也可以携带 `add_read_only`、`add_read_write`，追加调用方已经批准的授权（见 [任务扩展](policy.md#任务扩展)），CLI 不会询问。启用审计时记录 `ExpansionApplied`。
 
+Linux、Windows 和 macOS 上，`--timeout-ms N` 为本次任务设置正整数毫秒时限。策略设有时限时，`N` 不得超过该上限。使用 [`wall_time = "unlimited"`](resources.md#运行时长与常驻-agent) 且省略此选项时，任务没有执行截止时间。
+
 配置了 [命令权限](policy.md#命令权限) 时，`run` 在准备本次任务的沙箱前判定载荷参数。拒绝返回 126，诊断和已启用的审计记录命中的规则位置或默认拒绝原因。直接执行 `check --profile`、`policy explain` 和 `profile validate` 仍可检查该 profile。
 
 Linux 的 `filesystem.deny` 拒绝已存在的目录及其子树。准备时缺失的目标会跳过，`run` 把警告写到 stderr。详见 [目录拒绝规则](policy.md#目录拒绝规则)。Linux 的设备视图准备警告也会出现在运行报告中，实际安装后的设备警告可在 `run` 的 stderr 查看。
@@ -53,9 +55,9 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 |---|---|
 | 载荷正常退出 | 原退出码 |
 | 信号终止 | 128 + 信号编号 |
-| 任务超时 | 124 |
-| 运行基础设施、输出预算或回收错误 | 125 |
-| 策略拒绝、后端不支持或执行权限拒绝 | 126 |
+| 任务超过策略 `wall_time` 或单次 `--timeout-ms` 时限 | 124 |
+| 运行基础设施、输出预算或回收错误，含 [Windows Legacy 工作区排队超时](windows-legacy.md#workspace-admission) | 125 |
+| 策略拒绝（含 Job 时限超过策略上限）、后端不支持或执行权限拒绝 | 126 |
 | 命令不存在 | 127 |
 | CLI 参数错误 | 2 |
 

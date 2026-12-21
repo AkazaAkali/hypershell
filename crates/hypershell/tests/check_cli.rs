@@ -261,6 +261,19 @@ fn check_output_failures_override_readiness_exit_codes() {
 }
 
 #[test]
+fn run_help_explains_policy_and_job_timeouts() {
+    let output = run(&["run", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("cannot exceed the profile wall_time"));
+    assert!(help.lines().any(|line| {
+        line.trim_start().starts_with("124")
+            && line.contains("wall_time")
+            && line.contains("job timeout")
+    }));
+}
+
+#[test]
 fn help_works_for_every_subcommand_shape() {
     // A trailing --help routes to the owning subcommand's help; without a
     // subcommand it stays global.

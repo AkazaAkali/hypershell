@@ -38,22 +38,27 @@ use windows_sys::Win32::{
 pub(crate) const ID: &str = "internal-trial";
 pub(crate) const GENERATION: u64 = 1;
 pub(crate) const OUTPUT: usize = 2 * 1024 * 1024;
-pub(crate) const WALL: Duration = Duration::from_secs(120);
 const STREAM: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TrialLimits {
-    wall: Duration,
+    wall: Option<Duration>,
     output: usize,
 }
 
 impl TrialLimits {
-    fn from_restrictions(timeout: Option<Duration>, output: Option<u64>) -> Self {
+    fn from_restrictions(
+        policy_ms: Option<u64>,
+        timeout: Option<Duration>,
+        output: Option<u64>,
+    ) -> Self {
         Self {
-            wall: timeout
-                .unwrap_or(WALL)
-                .min(WALL)
-                .max(Duration::from_millis(1)),
+            wall: policy_ms
+                .map(Duration::from_millis)
+                .into_iter()
+                .chain(timeout)
+                .min()
+                .map(|limit| limit.max(Duration::from_millis(1))),
             output: output.unwrap_or(OUTPUT as u64).min(OUTPUT as u64) as usize,
         }
     }
@@ -103,7 +108,53 @@ pub(crate) fn reply(
     frame
 }
 
-pub(crate) fn rejected_reply(error: io::Error, cleanup_confirmed: bool) -> Vec<u8> {
+#[derive(Debug)]
+pub(crate) enum TrialFailure {
+    QueueFull,
+    QueueTimeout(Duration),
+    Cancelled(Duration),
+    CleanupBlocked(Duration),
+    Other(io::Error, Duration),
+}
+
+impl From<io::Error> for TrialFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error, Duration::ZERO)
+    }
+}
+
+pub(crate) fn rejected_reply(
+    failure: TrialFailure,
+    cleanup_clear: impl FnOnce() -> bool,
+) -> Vec<u8> {
+    // Only the first three cases are known to precede any workspace changes.
+    // Another job's active lease may legitimately keep the global journal open.
+    let (error, queued, cleanup_confirmed) = match failure {
+        TrialFailure::QueueFull => (
+            "Legacy execution queue is full".into(),
+            Duration::ZERO,
+            true,
+        ),
+        TrialFailure::QueueTimeout(wait) => (
+            format!(
+                "Legacy workspace admission timed out after {} seconds",
+                QUEUE_BUDGET.as_secs()
+            ),
+            wait,
+            true,
+        ),
+        TrialFailure::Cancelled(wait) => (
+            "Legacy admission cancelled before launch".into(),
+            wait,
+            true,
+        ),
+        TrialFailure::CleanupBlocked(wait) => (
+            "Legacy admission blocked by unconfirmed cleanup".into(),
+            wait,
+            false,
+        ),
+        TrialFailure::Other(error, wait) => (error.to_string(), wait, cleanup_clear()),
+    };
     // This is visible only to the explicitly Registered caller in a trial build.
     // Report an admission or cleanup error without returning workload stdout.
     let mut stderr = format!("hypershell: internal Legacy trial: {error}\n").into_bytes();
@@ -115,7 +166,7 @@ pub(crate) fn rejected_reply(error: io::Error, cleanup_confirmed: bool) -> Vec<u
     frame.extend_from_slice(&0u32.to_le_bytes());
     frame.extend_from_slice(&0u32.to_le_bytes());
     frame.extend_from_slice(&(stderr.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&0u64.to_le_bytes());
+    frame.extend_from_slice(&(queued.as_millis() as u64).to_le_bytes());
     frame.extend(stderr);
     frame
 }
@@ -147,7 +198,7 @@ pub(crate) fn request(
             workspace: string(workspace.as_os_str())?,
             document_hash: document_hash.to_owned(),
             stdin_length: u32::try_from(input.len()).map_err(io::Error::other)?,
-            timeout_ms: Some(limits.wall.as_millis() as u64),
+            timeout_ms: limits.wall.map(|wall| wall.as_millis() as u64),
             max_output_bytes: Some(limits.output as u64),
         },
     };
@@ -157,13 +208,18 @@ pub(crate) fn request(
         &crate::legacy_run_request::encode(&request)?,
         input,
         HEADER + limits.output.max(512),
-        QUEUE_BUDGET + limits.wall + Duration::from_secs(23),
+        QUEUE_BUDGET + crate::legacy_local_pipe::REPLY_GRACE,
+        limits.wall,
         cancelled,
         |pid| {
             observed_pid = Some(pid);
             started(pid);
         },
     )?;
+    decode_reply(&result, observed_pid)
+}
+
+fn decode_reply(result: &[u8], observed_pid: Option<u32>) -> io::Result<TrialResult> {
     if result.len() < HEADER || !result.starts_with(RESULT_MAGIC) {
         return Err(refused(
             "Legacy trial was refused; no workload result returned",
@@ -220,9 +276,9 @@ impl TrialPrepared {
     ) -> Result<Self, hypershell_core::execution::ExecutionError> {
         use hypershell_core::backend::PreparationReport;
         use hypershell_core::execution::{CleanupScope, ExecutionError};
-        if job.snapshot.document_hash()
-            != crate::legacy_registration::legacy_profile()?.document_hash()
-            || job.snapshot.declaration().runtime.backend != "windows.legacy"
+        crate::legacy_registration::profile_for_hash(job.snapshot.document_hash())
+            .map_err(|error| ExecutionError::Rejected(error.to_string()))?;
+        if job.snapshot.declaration().runtime.backend != "windows.legacy"
             || !job.env.is_empty()
             || job.pool.is_some()
             || job.interactive_stdio
@@ -283,16 +339,20 @@ impl TrialPrepared {
                 "Legacy requires a command and at most 1 MiB of stdin".into(),
             ));
         }
+        let wall_time_ms = job.snapshot.limits().timeout_ms();
         Ok(Self {
             job,
             report: PreparationReport {
                 backend: "windows.legacy",
                 cleanup_scope: CleanupScope::ProcessTree,
                 controls: crate::backend::legacy_controls(true),
-                details: crate::backend::legacy_boundary_details(serde_json::json!({})),
+                details: crate::backend::legacy_boundary_details(serde_json::json!({
+                    "resource_budget": {"wall_time_ms": wall_time_ms},
+                })),
             },
             effective: crate::backend::legacy_boundary_details(serde_json::json!({
                 "direct_network": "deny",
+                "wall_time_ms": wall_time_ms,
                 "live_checks_at_launch": true,
             })),
         })
@@ -380,6 +440,7 @@ impl hypershell_core::backend::PreparedTask for TrialPrepared {
     {
         use hypershell_core::backend::{TaskSignal, TaskStop};
         let limits = TrialLimits::from_restrictions(
+            self.job.snapshot.limits().timeout_ms(),
             self.job.timeout.into_iter().chain(control.timeout()).min(),
             self.job
                 .max_output_bytes
@@ -559,7 +620,31 @@ pub(crate) struct TrialCoordinator<'a> {
 }
 
 const RUN_CONNECTIONS: usize = 4;
-const QUEUE_BUDGET: Duration = Duration::from_secs(4 * (WALL.as_secs() + 23));
+// Preserve the original four 143-second admission slots as a single fixed
+// wait budget. A running job's wall_time never extends another caller's wait.
+const QUEUE_BUDGET: Duration = Duration::from_secs(572);
+
+impl Admission<'_> {
+    fn check_waiter(
+        &mut self,
+        ticket: u64,
+        elapsed: Duration,
+        cancelled: bool,
+    ) -> Result<(), TrialFailure> {
+        let failure = if self.failed_cleanup || self.active.as_ref().is_some_and(|a| a.unconfirmed)
+        {
+            TrialFailure::CleanupBlocked(elapsed)
+        } else if cancelled {
+            TrialFailure::Cancelled(elapsed)
+        } else if elapsed >= QUEUE_BUDGET {
+            TrialFailure::QueueTimeout(elapsed)
+        } else {
+            return Ok(());
+        };
+        self.tickets.retain(|waiting| *waiting != ticket);
+        Err(failure)
+    }
+}
 
 struct RunConnection<'a>(&'a std::sync::atomic::AtomicUsize);
 
@@ -589,15 +674,13 @@ impl<'a> TrialCoordinator<'a> {
             .is_ok()
     }
 
-    fn reserve_connection(&self) -> io::Result<RunConnection<'_>> {
+    fn reserve_connection(&self) -> Result<RunConnection<'_>, TrialFailure> {
         use std::sync::atomic::Ordering;
         self.connections
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < RUN_CONNECTIONS).then_some(count + 1)
             })
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::WouldBlock, "Legacy execution queue is full")
-            })?;
+            .map_err(|_| TrialFailure::QueueFull)?;
         Ok(RunConnection(&self.connections))
     }
 
@@ -607,7 +690,7 @@ impl<'a> TrialCoordinator<'a> {
         receipt: &crate::legacy_registration::RegisteredIntent,
         profile: &hypershell_core::policy::PolicyDeclaration,
         cancelled: impl Fn() -> bool,
-    ) -> io::Result<Duration> {
+    ) -> Result<Duration, TrialFailure> {
         let begin = std::time::Instant::now();
         let mut state = self
             .admission
@@ -620,16 +703,14 @@ impl<'a> TrialCoordinator<'a> {
             .ok_or_else(|| io::Error::other("Legacy admission ticket exhausted"))?;
         state.tickets.push_back(ticket);
         loop {
-            if state.failed_cleanup || cancelled() || begin.elapsed() >= QUEUE_BUDGET {
-                state.tickets.retain(|waiting| *waiting != ticket);
+            if let Err(failure) = state.check_waiter(ticket, begin.elapsed(), cancelled()) {
                 self.changed.notify_all();
-                return Err(refused("Legacy admission stopped before launch"));
+                return Err(failure);
             }
             // Compatible tasks can join an existing authorization even when
             // another workspace is queued. FIFO still governs new leases.
             if let Some(active) = state.active.as_mut() {
-                if !active.unconfirmed
-                    && active.identity == receipt.workspace_identity()
+                if active.identity == receipt.workspace_identity()
                     && crate::legacy_file_plan::same_local_path(&active.root, receipt.workspace())
                         .unwrap_or(false)
                 {
@@ -649,7 +730,7 @@ impl<'a> TrialCoordinator<'a> {
                         .store(false, std::sync::atomic::Ordering::Release);
                 }
                 self.changed.notify_all();
-                state.active = Some(prepared?);
+                state.active = Some(prepared.map_err(|error| TrialFailure::Other(error, queued))?);
                 return Ok(queued);
             }
             (state, _) = self
@@ -767,21 +848,16 @@ impl<'a> TrialCoordinator<'a> {
         request: &RunIntent,
         connection: &mut LocalPipe,
         stopped: impl Fn() -> bool,
-    ) -> io::Result<(CapturedRun, bool, Duration)> {
+    ) -> Result<(CapturedRun, bool, Duration), TrialFailure> {
         let _connection = self.reserve_connection()?;
         if request.registration != ID || request.generation != GENERATION {
-            return Err(refused("Legacy trial registration is unavailable"));
+            return Err(refused("Legacy trial registration is unavailable").into());
         }
         let binding = &request.trial;
         if stopped() || !connection.connected() {
-            return Err(refused("Legacy trial client disconnected before admission"));
+            return Err(TrialFailure::Cancelled(Duration::ZERO));
         }
-        let profile = crate::legacy_registration::legacy_profile()?;
-        if binding.document_hash != profile.document_hash() {
-            return Err(refused(
-                "Legacy trial requires the exact installed built-in profile",
-            ));
-        }
+        let profile = crate::legacy_registration::profile_for_hash(&binding.document_hash)?;
         let input = connection.receive_trial_input(binding.stdin_length as usize, |sender| {
             self.installed.verify_status_peer(sender)
         })?;
@@ -828,6 +904,7 @@ impl<'a> TrialCoordinator<'a> {
                     )?;
                 }
                 let limits = TrialLimits::from_restrictions(
+                    profile.document().resources.wall_time_ms(),
                     binding.timeout_ms.map(Duration::from_millis),
                     binding.max_output_bytes,
                 );
@@ -854,8 +931,13 @@ impl<'a> TrialCoordinator<'a> {
             result
         })();
         drop(job);
-        let pending_shared_cleanup = self.leave(reaped)?;
-        result.map(|captured| (captured, pending_shared_cleanup, queue_duration))
+        let failure = |error| TrialFailure::Other(error, queue_duration);
+        let pending_shared_cleanup = self.leave(reaped).map_err(failure)?;
+        Ok((
+            result.map_err(failure)?,
+            pending_shared_cleanup,
+            queue_duration,
+        ))
     }
 }
 
@@ -955,6 +1037,82 @@ impl Drop for Desktop {
         unsafe {
             CloseDesktop(self.desktop);
             CloseWindowStation(self.station);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy_registration::{installation_profile, profile_for_hash};
+
+    #[test]
+    fn admission_rejections_preserve_wait_and_report_only_this_jobs_cleanup() {
+        let limit = Duration::from_secs(572);
+        let mut state = Admission::default();
+        state.tickets.extend([1, 2, 3, 4]);
+        state
+            .check_waiter(1, limit - Duration::from_millis(1), false)
+            .unwrap();
+        let timed = state.check_waiter(1, limit, false).unwrap_err();
+        let cancelled = state
+            .check_waiter(2, Duration::from_secs(3), true)
+            .unwrap_err();
+        state.failed_cleanup = true;
+        let blocked = state.check_waiter(3, limit, true).unwrap_err();
+        assert_eq!(state.tickets, [4]);
+        for (failure, message, queued, kind) in [
+            (timed, "timed out after 572 seconds", limit, 4),
+            (
+                cancelled,
+                "cancelled before launch",
+                Duration::from_secs(3),
+                4,
+            ),
+            (TrialFailure::QueueFull, "queue is full", Duration::ZERO, 4),
+            (blocked, "unconfirmed cleanup", limit, 5),
+        ] {
+            let frame = rejected_reply(failure, || panic!("unrelated global journal queried"));
+            let result = decode_reply(&frame, None).unwrap();
+            assert_eq!((result.code, result.kind, result.pid), (125, kind, None));
+            assert_eq!(result.queue_duration, queued);
+            assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+        }
+    }
+
+    #[test]
+    fn authorization_failures_still_require_cleanup_confirmation() {
+        for confirmed in [false, true] {
+            let frame = rejected_reply(io::Error::other("authorization failed").into(), || {
+                confirmed
+            });
+            let result = decode_reply(&frame, None).unwrap();
+            assert_eq!(result.kind, if confirmed { 4 } else { 5 });
+        }
+    }
+
+    #[test]
+    fn legacy_installer_pins_distinct_wall_time_variants() {
+        let standard = installation_profile(false).unwrap();
+        let unlimited = installation_profile(true).unwrap();
+        assert_ne!(standard.document_hash(), unlimited.document_hash());
+        for (profile, expected) in [(standard, Some(120_000)), (unlimited, None)] {
+            let resolved = profile_for_hash(profile.document_hash()).unwrap();
+            assert_eq!(resolved.document().resources.wall_time_ms(), expected);
+        }
+        assert!(profile_for_hash(&"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn broker_enforces_its_ceiling_even_if_the_request_omits_it() {
+        let long = Duration::from_secs(900);
+        let short = Duration::from_secs(1);
+        let wall = |policy, job| TrialLimits::from_restrictions(policy, job, None).wall;
+        assert_eq!(wall(None, None), None);
+        assert_eq!(wall(None, Some(long)), Some(long));
+        assert_eq!(wall(Some(120_000), Some(short)), Some(short));
+        for job in [None, Some(long)] {
+            assert_eq!(wall(Some(120_000), job), Some(Duration::from_secs(120)));
         }
     }
 }
