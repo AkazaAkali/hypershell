@@ -53,13 +53,18 @@ def test_schema_fields_and_required_keys_match_serde(contract):
         if "properties" in value and "type" in value["properties"]}
     assert set(definitions) == {sample["value"]["type"] for sample in contract["requests"]}
     job_runs = [sample["value"] for sample in contract["requests"] if sample["value"]["type"] == "job.run"]
+    assert any("credential_ref" not in run and "credential_env" not in run for run in job_runs)
+    assert any("credential_ref" in run and "credential_env" not in run for run in job_runs)
+    assert any(run.get("credential_env") == "API_TOKEN" and "credential_ref" in run for run in job_runs)
     assert any("stream_output" not in run for run in job_runs)
     assert any(run.get("stream_output") is True for run in job_runs)
     for sample in contract["requests"]:
         definition = definitions[sample["value"]["type"]]
         properties = set(definition["properties"])
-        if sample["value"]["type"] == "job.run" and "stream_output" not in sample["value"]:
-            properties.remove("stream_output")
+        if sample["value"]["type"] == "job.run":
+            for key in ("stream_output", "credential_ref", "credential_env"):
+                if key not in sample["value"]:
+                    properties.remove(key)
         assert properties == set(sample["value"])
         assert set(definition["required"]) == set(sample["required"])
     assert schema["$defs"]["jobRun"]["properties"]["max_output_bytes"]["anyOf"][0]["maximum"] == MAX_OUTPUT_BYTES

@@ -17,8 +17,20 @@ pub fn serve(
     input: &mut impl Read,
     output: &mut impl Write,
     control: &Controller,
-    hello: Value,
+    mut hello: Value,
+    credential_requested: bool,
 ) -> io::Result<u8> {
+    if credential_requested && !control.credentials_enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--credential-endpoint is unsupported in this build",
+        ));
+    }
+    if control.credentials_enabled() {
+        if let Some(features) = hello["features"].as_array_mut() {
+            features.push("credential_ref.v1".into());
+        }
+    }
     let mut greeted = false;
     loop {
         let value = match read_frame(input) {

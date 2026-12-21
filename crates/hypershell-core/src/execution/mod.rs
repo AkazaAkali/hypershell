@@ -7,8 +7,8 @@ mod output;
 mod python;
 use crate::{
     backend::{
-        required_controls, BackendRegistry, PreparationReport, PreparedTask, Stage, TaskControl,
-        TaskOutcome, TaskSignal, TaskStop,
+        required_controls, Backend, BackendRegistry, PreparationReport, PreparedTask, Stage,
+        TaskControl, TaskOutcome, TaskSignal, TaskStop,
     },
     policy::{ExpansionEntry, PolicySnapshot},
 };
@@ -294,6 +294,7 @@ fn serialize_output<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result
 /// A prepared plan cannot be substituted across backend instances.
 #[derive(Debug)]
 pub struct PreparedJob {
+    protected: bool,
     owner: u64,
     id: JobId,
     plan: Box<dyn PreparedTask>,
@@ -438,8 +439,16 @@ pub struct Runtime {
     collector_failed: AtomicBool,
 }
 
+struct Admission<'a> {
+    backend: &'a dyn Backend,
+    timeout: Option<Duration>,
+    max_output_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
 enum PreparationPurpose {
     Execution,
+    Protected,
     Inspection,
 }
 
@@ -572,12 +581,24 @@ impl Runtime {
         }
     }
 
-    fn prepare_job(
+    /// Reuse the execution checks without creating a plan, allocating an ID
+    /// or launching a network helper. Preparation repeats them after IPC.
+    pub(crate) fn credential_backend(&self, job: &JobSpec) -> Result<&'static str, ExecutionError> {
+        let admitted = self.admit(job, PreparationPurpose::Protected, Instant::now())?;
+        admitted.backend.preflight_credentials(job)?;
+        Ok(admitted.backend.descriptor().id)
+    }
+
+    pub(crate) fn prepare_protected(&self, job: &JobSpec) -> Result<PreparedJob, ExecutionError> {
+        self.prepare_job(job, PreparationPurpose::Protected)
+    }
+
+    fn admit(
         &self,
         job: &JobSpec,
         purpose: PreparationPurpose,
-    ) -> Result<PreparedJob, ExecutionError> {
-        let accepted = Instant::now();
+        accepted: Instant,
+    ) -> Result<Admission<'_>, ExecutionError> {
         if job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
                 "reusable worker pools are deferred".into(),
@@ -617,8 +638,11 @@ impl Runtime {
             ));
         }
         let declaration = job.snapshot.declaration();
-        if let (PreparationPurpose::Execution, None, Some(exec_rules)) =
-            (purpose, &job.python, &declaration.exec_rules)
+        if let (
+            PreparationPurpose::Execution | PreparationPurpose::Protected,
+            None,
+            Some(exec_rules),
+        ) = (purpose, &job.python, &declaration.exec_rules)
         {
             let decision = exec_rules.evaluate(&job.argv);
             if decision.action == Action::Deny {
@@ -634,6 +658,11 @@ impl Runtime {
             .select_for_policy(&job.snapshot)
             .map_err(ExecutionError::Unsupported)?;
         let descriptor = backend.descriptor();
+        if matches!(purpose, PreparationPurpose::Protected)
+            && descriptor.id != job.snapshot.backend()
+        {
+            return Err(ExecutionError::WrongBackend);
+        }
         if job.stream_output && (job.interactive_stdio || !backend.supports_output_streaming()) {
             return Err(ExecutionError::Unsupported(format!(
                 "{} cannot stream output for this job",
@@ -646,6 +675,25 @@ impl Runtime {
                 descriptor.id
             )));
         }
+        Ok(Admission {
+            backend,
+            timeout,
+            max_output_bytes,
+        })
+    }
+
+    fn prepare_job(
+        &self,
+        job: &JobSpec,
+        purpose: PreparationPurpose,
+    ) -> Result<PreparedJob, ExecutionError> {
+        let accepted = Instant::now();
+        let Admission {
+            backend,
+            timeout,
+            max_output_bytes,
+        } = self.admit(job, purpose, accepted)?;
+        let descriptor = backend.descriptor();
         let id = JobId(next_id()?);
         let plan = backend.prepare(job)?;
         let report = plan.report();
@@ -684,6 +732,7 @@ impl Runtime {
             })
             .filter(|entries| !entries.is_empty());
         Ok(PreparedJob {
+            protected: matches!(purpose, PreparationPurpose::Protected),
             owner: self.owner,
             id,
             plan,
@@ -784,7 +833,7 @@ impl Drop for Runtime {
 
 fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<JobId>>>) {
     let scope = job.plan.report().cleanup_scope;
-    let enforcement = job.plan.report().clone();
+    let mut enforcement = job.plan.report().clone();
     let begin = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         job.plan.execute(Arc::clone(&shared.control))
@@ -811,6 +860,18 @@ fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<
     // Switch readers to the final result under the same lock that publishes it.
     if let Some(output) = &shared.control.output {
         output.finish(&mut outcome);
+    }
+    // Discard protected data before publishing or retaining a completed job.
+    if job.protected {
+        outcome.stdout = Vec::new();
+        outcome.stderr = Vec::new();
+        outcome.details = serde_json::Value::Null;
+        enforcement.details = serde_json::Value::Null;
+        match &mut outcome.reason {
+            TerminationReason::RuntimeError { message } => *message = "protected job failed".into(),
+            TerminationReason::Denied { mechanism } => *mechanism = "policy".into(),
+            _ => {}
+        }
     }
     shared.sync_running(&mut progress);
     record_terminal(&mut progress.history, &outcome.reason, reaped);

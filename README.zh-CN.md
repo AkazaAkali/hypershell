@@ -19,6 +19,8 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 
 Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端。各平台如何映射共享策略——资源模式、命令规则、Windows 的 MXC 映射——见[平台执行细节](#平台执行细节)。
 
+凭据解析默认关闭。受信宿主可通过 `hypershell serve --stdio --credential-endpoint ENDPOINT` 启用。声明 [credential_ref.v1](docs/protocol.md#credential_refv1) 的控制器可通过受信的本机服务为单次命令解析工具凭据引用。部署时须隔离服务端点使所有作业均不可访问，或由服务独立验证控制器身份。受管请求携带非空 `env` 时在查询前拒绝。固定的工具配置应写入受信策略。命令及子进程可以读取获批变量。受管作业保留结构化状态，清空两路输出。普通作业保持原有行为。
+
 ## 快速开始
 
 一条命令安装最新[发行版](https://gitcode.com/openeuler/hypershell/releases)：所有下载逐个校验 SHA256，安装系统包（Linux 为 RPM/DEB），并创建带 Python SDK 的 `.venv`。
