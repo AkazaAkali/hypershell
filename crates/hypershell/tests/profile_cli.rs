@@ -365,6 +365,30 @@ fn user_registry_symlinks_cannot_promote_project_files_to_trusted_profiles() {
     assert!(fixture.validate("alias").status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn profile_list_includes_safe_registry_symlink_aliases() {
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("config/hypershell/profiles");
+    fixture.write("config/hypershell/profiles/actual.toml", &source("alias"));
+    std::os::unix::fs::symlink(registry.join("actual.toml"), registry.join("alias.toml")).unwrap();
+    let project = fixture.write("project-base.toml", &source("local"));
+    std::os::unix::fs::symlink(&project, registry.join("local.toml")).unwrap();
+    std::os::unix::fs::symlink(fixture.root.join("missing"), registry.join("dangling.toml"))
+        .unwrap();
+
+    let listed = json(&fixture.run(&["profile", "list", "--json"]));
+    let entries = listed.as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| entry["name"] == "alias" && entry["origin"] == "user"));
+    assert!(entries
+        .iter()
+        .any(|entry| entry["name"] == "actual" && entry["origin"] == "user"));
+    assert!(!entries.iter().any(|entry| entry["name"] == "local"));
+    assert!(!entries.iter().any(|entry| entry["name"] == "dangling"));
+}
+
 #[test]
 fn policy_selection_requires_one_complete_document_and_ignores_unselected_files() {
     let fixture = Fixture::new();

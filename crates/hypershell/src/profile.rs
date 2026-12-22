@@ -204,16 +204,30 @@ pub fn list() -> Result<Vec<Entry>, Error> {
         );
     }
     if let Some(directory) = user_directory() {
-        let files = match std::fs::read_dir(directory) {
+        let files = match std::fs::read_dir(&directory) {
             Ok(files) => Some(files),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
         if let Some(files) = files {
+            let root = std::fs::canonicalize(&directory)?;
             for file in files {
                 let file = file?;
                 let path = file.path();
-                if path.extension() != Some(OsStr::new("toml")) || !file.file_type()?.is_file() {
+                if path.extension() != Some(OsStr::new("toml")) {
+                    continue;
+                }
+                let file_type = file.file_type()?;
+                let is_file = if file_type.is_symlink() {
+                    // Safe registry aliases must resolve to a regular file
+                    // inside the registry itself; escaping or dangling
+                    // symlinks stay hidden, matching `source`'s rule.
+                    std::fs::canonicalize(&path)
+                        .is_ok_and(|resolved| resolved.starts_with(&root) && resolved.is_file())
+                } else {
+                    file_type.is_file()
+                };
+                if !is_file {
                     continue;
                 }
                 if let Some(name) = path.file_stem().and_then(OsStr::to_str) {
