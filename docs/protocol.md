@@ -59,6 +59,100 @@ Linux 允许在 `read_only` 中保留可信 profile 已授权的 `/dev` 普通�
 
 Linux Process 在单次受限 Worker 中执行 Python 载荷。`call` 使用 `module:qualified_function` 和 JSON 对象形式的关键字参数。`job.run.pool`、`pool.ensure` 和 `pool.drop` 返回 `policy_unsupported`，策略中的 `execution.*` 仍仅解析。macOS 对 Python Worker 请求继续拒绝执行。
 
+## credential_ref.v1
+
+这是一项供**可信命令**使用的可选能力，字段、授权范围和错误响应可能变化。
+受信宿主仅在启动 `serve` 时通过 `--credential-endpoint` 指定本机地址。示例命令如下。
+
+```sh
+# Linux
+hypershell serve --stdio --credential-endpoint /run/adv/vault.sock
+# Windows PowerShell
+hypershell serve --stdio --credential-endpoint '\\.\pipe\adv-0123456789abcdef0123456789abcdef'
+```
+
+省略参数时不声明 `credential_ref.v1`，受管请求返回 `credential_denied`，普通作业不受影响。
+环境变量、策略和作业请求均不能启用或更改端点。缺值、重复或地址格式错误时启动失败。
+Linux 绝对路径不能含空路径段、`.` 或 `..`。命令行仅传地址，不得传入凭据或引用。
+`hello_ok.features` 中的 `credential_ref.v1` 表示已配置解析器。服务可用性和对端校验在
+实际查询时检查。客户端不得把不支持该能力的受管调用改为普通作业。
+
+仅在命令型 `job.run` 中增加以下字段。
+
+```json
+{
+  "credential_ref": "sk-tool-0123456789abcdef0123456789abcdef",
+  "credential_env": "API_TOKEN"
+}
+```
+
+`credential_ref` 为完整的 `sk-tool-` 加 32 个小写十六进制字符。
+后缀由外部服务对独立标识组合求 SHA-256 后截取，运行时不重算。
+`credential_env` 可选，用于限定授权变量名。无引用时应同时省略两个字段。
+普通环境变量值不触发解析。`credential_ref` 或 `credential_env` 显式传入 null、
+空引用、单独传入变量名均失败。受管请求的 `env` 只能省略或传入 `null`、`{}`。
+非空 `env` 在查询前返回 `invalid_request`，包括与凭据变量名无关的工具配置。
+需要固定配置时，由受信调用方预先配置策略的 `identity.environment`。
+
+### 查询与作业准入
+
+控制器先检查作业参数、命令规则、后端能力及变量冲突，再调用本地凭据服务。
+运行时在查询前和实际准备作业时复用同一组准入检查，拒绝超过策略
+`resources.wall_time` 上限的 `timeout_ms`。Linux 针对不含斜杠的命令名检查
+策略环境的 `PATH`，要求非空且每个目录均为绝对路径。可执行文件仍由作业在
+沙箱内选择。Windows MXC
+拒绝非空的 `capability_drop`、`additional_deny` 以及 `clear_environment=false`，
+也拒绝非 `fresh` 进程模型、显式 `exec_paths` 或 `allow_child_processes`。
+MXC 在查询前用未注入的环境检查本地路径、文本和请求编码大小，返回授权后
+用最终环境重新构建请求。授权值可能增加报文长度，文件系统状态也可能变化。
+本地预检拒绝不消耗查询额度。每个控制器在任意一秒内最多发起 8 次查询，
+已发起的查询即使通信失败或被凭据服务拒绝也计入。超限直接拒绝。
+服务返回后重新检查策略代次、注册容量及执行条件。后端资源准备、进程启动
+仍可能失败，查询成功并不保证命令已经运行。
+
+暂定操作 `resolve` 每次连接收发一个 UTF-8 JSON 请求及响应，操作名不进入报文。
+请求包含 `version`（1）、`reference`（完整引用）和 `launch_sha256`（紧凑
+UTF-8 JSON 数组 `[生效工作目录, argv]` 的 SHA-256，64 个小写十六进制字符）。
+
+成功响应形如 `{"name":"API_TOKEN","value":"<synthetic>"}`，上限 8192 字节。
+仅接受 API_TOKEN、PIP_INDEX_URL、GH_TOKEN、GH_ENTERPRISE_TOKEN 中的一个。
+值为 1 到 4096 字节，禁止 NUL 和换行。授权拒绝可返回 `{}`。
+策略环境与目标名冲突时拒绝查询，不区分大小写。未指定目标名时，
+任何候选名冲突都会被拒绝。失败时不启动命令。
+
+### 本机传输约定
+
+- Linux `linux.process` 使用绝对路径 Unix 套接字。每个 JSON 帧前加 4 字节
+  大端长度。路径各级不允许符号链接或 `..`，通过文件描述符固定后再连接。
+  套接字不能向组或其他用户开放，所有者和 `SO_PEERCRED` 对端 UID 都必须
+  等于控制器有效 UID。连接与所有分段读写共用两秒期限。部署方仍须保护父目录，
+  防止同一 UID 下的非受信进程冒用服务。
+  这些检查只验证服务端。作业可能与控制器共用宿主 UID，套接字权限 `0600`
+  和 UID 无法让服务端区分两者。部署时须把套接字置于所有作业均不可见的
+  宿主私有目录，工作区、只读挂载、额外文件授权及别名均不得覆盖该目录。
+  若无法保证隔离，凭据服务必须独立鉴别控制器身份并拒绝来自作业的请求。
+  两者均无保障时不得指定 `--credential-endpoint`。测试中的模拟服务使用端点隔离。
+- Windows 仅允许离线 `windows.mxc`，拒绝 Host、代理和 Legacy 作业。
+  使用本机消息型管道 `\\.\pipe\adv-<32 位十六进制随机标识>`，标识独立于引用。
+  收发各一条消息，写入前切换到消息读取模式，字节型管道及超长消息均拒绝。
+  服务端须限制 ACL、禁止远程客户端并防止管道抢占。控制器同时只允许一次
+  管道查询。读写共享两秒期限。超时后控制器取消未完成的 I/O，等待其结束，
+  再关闭句柄并释放查询名额。旧服务实例保持打开时，新实例仍可处理下次查询。
+
+### 授权与输出边界
+
+此通道独立于 Policy v1 尚未实现的 `[secrets]`，其中的 `default` 和 `grants`
+不参与授权。`launch_sha256` 不绑定策略身份、文件内容、文件系统授权、环境
+或网络权限。受信调用方必须先核准命令及实际策略，凭据服务负责调用身份、
+授权、有效期与防重放。如需把授权绑定到指定策略，应在契约支持前禁用该能力。
+
+受管作业只使用策略环境和获批变量。拒绝 stdin、Python、
+池和流式输出。`job.output` 返回 `credential_denied`。`job.wait` 保留标准结果
+结构和终止原因，区分正常退出 124 与超时。运行时在保存最终结果前丢弃两路
+输出与后端详情，并替换自由文本错误。执行期间仍会临时捕获输出。
+命令和子进程可以读取获批变量并通过文件或获准网络发送数据，输出保护不能
+隔离不可信代码。无引用作业沿用原有环境、输出和生命周期。
+
 ## 增量读取输出
 
 检查 `hello_ok.features` 中是否有 `job.output`。有此能力时，提交任务可设置 `stream_output=true`，默认关闭。Linux Process、macOS Seatbelt 和 Windows MXC 支持此功能。选用不支持的后端时，开启流式输出会在准备阶段返回 `policy_unsupported`。连接使用原有的 proto=3 请求响应顺序，服务不会主动发送事件帧。

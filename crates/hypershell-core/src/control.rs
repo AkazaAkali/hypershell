@@ -30,6 +30,7 @@ pub const MAX_REGISTERED_JOBS: usize = 128;
 pub const MAX_WAIT_MS: u64 = 1000;
 
 struct RegisteredJob {
+    protected: bool,
     handle: JobHandle,
     generation: u64,
     document_hash: String,
@@ -63,6 +64,8 @@ struct RunRequest {
     generation: u64,
     restrictions: JobRestrictions,
     argv: Vec<String>,
+    credential_ref: Option<Box<str>>,
+    credential_env: Option<Box<str>>,
     python: Option<PythonJob>,
     pool: Option<String>,
     cwd: Option<PathBuf>,
@@ -94,9 +97,24 @@ pub struct Controller {
     runtime: Runtime,
     context: CompileContext,
     registry: Mutex<Registry>,
+    resolver: Option<crate::credential::Resolver>,
 }
 
 impl Controller {
+    /// Install a trusted local transport at startup, never from a job request.
+    pub fn with_credential_resolver(
+        mut self,
+        backend: &'static str,
+        exchange: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.resolver = Some(crate::credential::Resolver::new(backend, exchange));
+        self
+    }
+
+    pub fn credentials_enabled(&self) -> bool {
+        self.resolver.is_some()
+    }
+
     pub fn new(
         runtime: Runtime,
         compiler: PolicyCompiler,
@@ -105,6 +123,7 @@ impl Controller {
         Ok(Self {
             runtime,
             context,
+            resolver: None,
             registry: Mutex::new(Registry {
                 instance_id: random_id(),
                 compiler,
@@ -145,6 +164,8 @@ impl Controller {
                 generation,
                 restrictions,
                 argv,
+                credential_ref,
+                credential_env,
                 code,
                 path,
                 call,
@@ -176,10 +197,12 @@ impl Controller {
                             generation,
                             restrictions: *restrictions,
                             argv,
+                            credential_ref,
+                            credential_env,
                             python,
                             pool,
                             cwd,
-                            env,
+                            env: env.map(|entries| *entries),
                             stdin,
                             timeout_ms,
                             max_output_bytes,
@@ -298,23 +321,68 @@ impl Controller {
             Ok(budget) => budget,
             Err(message) => return invalid(id, message),
         };
+        let protected = request.credential_ref.is_some();
+        let denied = || {
+            Response::error(
+                Some(id),
+                "credential_denied",
+                "credential request refused",
+                125,
+            )
+        };
         let mut spec = JobSpec::new(Arc::clone(&snapshot), request.argv);
         spec.python = request.python;
         spec.pool = request.pool;
-        spec.env = request
-            .env
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect();
         spec.stdin = request.stdin;
         spec.timeout = request.timeout_ms.map(Duration::from_millis);
         spec.max_output_bytes = Some(max_output_bytes);
         spec.stream_output = request.stream_output;
+        if let Some(reference) = request.credential_ref.as_deref() {
+            if request.env.as_ref().is_some_and(|env| !env.is_empty()) {
+                return invalid(id, "credential jobs require an empty job.env");
+            }
+            let Some(resolver) = &self.resolver else {
+                return denied();
+            };
+            // Do not hold the registry across a platform probe or external I/O.
+            drop(registry);
+            let Ok(backend) = self.runtime.credential_backend(&spec) else {
+                return denied();
+            };
+            let Some((name, value)) =
+                resolver.resolve(backend, &spec, reference, request.credential_env.as_deref())
+            else {
+                return denied();
+            };
+            registry = lock(&self.registry);
+            if registry.instance_id != request.instance_id
+                || !registry.policies.contains_key(&request.generation)
+                || registry.jobs.len() >= MAX_REGISTERED_JOBS
+            {
+                return denied();
+            }
+            spec.env.insert(name.into(), value.into());
+        } else if request.credential_env.is_some() {
+            return denied();
+        } else {
+            spec.env = request
+                .env
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect();
+        }
         // Capacity is reserved under the registry lock before prepare can create
         // any resources. The same immutable snapshot reaches Runtime unchanged.
-        let prepared = match self.runtime.prepare(&spec) {
+        let prepared = if protected {
+            self.runtime.prepare_protected(&spec)
+        } else {
+            self.runtime.prepare(&spec)
+        };
+        drop(spec);
+        let prepared = match prepared {
             Ok(prepared) => prepared,
+            Err(_) if protected => return denied(),
             Err(error) => {
                 let mut response = execution_error(id, &error);
                 response.data["document_hash"] = json!(snapshot.document_hash());
@@ -322,17 +390,22 @@ impl Controller {
                 return response;
             }
         };
-        let enforcement = prepared.enforcement_report().clone();
+        let mut enforcement = prepared.enforcement_report().clone();
+        if protected {
+            enforcement.details = Value::Null;
+        }
         let policy_hash = prepared.policy_hash().to_owned();
         let expansion = prepared.expansion().map(<[ExpansionEntry]>::to_vec);
         let handle = match self.runtime.execute(prepared) {
             Ok(handle) => handle,
+            Err(_) if protected => return denied(),
             Err(error) => return execution_error(id, &error),
         };
         let job_id = handle.id().to_string();
         registry.jobs.insert(
             job_id.clone(),
             RegisteredJob {
+                protected,
                 handle,
                 generation: snapshot.generation(),
                 document_hash: snapshot.document_hash().to_owned(),
@@ -377,6 +450,14 @@ impl Controller {
             let Some(job) = registry.jobs.get(job_id) else {
                 return unknown_job(id);
             };
+            if job.protected {
+                return Response::error(
+                    Some(id),
+                    "credential_denied",
+                    "output unavailable for credential jobs",
+                    125,
+                );
+            }
             job.handle.clone()
         };
         match handle.read_output(
@@ -412,7 +493,7 @@ impl Controller {
         }
         // Never hold the registry lock across a wait: another connection must
         // remain able to inspect or cancel this job while its caller waits.
-        let (handle, instance_id, generation, document_hash, policy_hash, expansion) = {
+        let (handle, instance_id, generation, document_hash, policy_hash, expansion, protected) = {
             let registry = lock(&self.registry);
             let Some(job) = registry.jobs.get(job_id) else {
                 return unknown_job(id);
@@ -424,6 +505,7 @@ impl Controller {
                 job.document_hash.clone(),
                 job.policy_hash.clone(),
                 job.expansion.clone(),
+                job.protected,
             )
         };
         match self
@@ -442,6 +524,9 @@ impl Controller {
                 "job.pending",
                 json!({ "job_id": job_id, "state": handle.state() }),
             ),
+            Err(_) if protected => {
+                Response::error(Some(id), "job_failed", "protected job failed", 125)
+            }
             Err(error) => execution_error(id, &error),
         }
     }

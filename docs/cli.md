@@ -61,7 +61,9 @@ Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模�
 | 命令不存在 | 127 |
 | CLI 参数错误 | 2 |
 
-`serve --stdio` 提供 SDK 使用的 [proto=3 服务](protocol.md)。 `learn` 在 Linux 从可信命令生成完整的人工审阅草稿，见 [learn](learn.md)。
+`serve --stdio` 提供 SDK 使用的 [proto=3 服务](protocol.md)。凭据解析默认关闭。仅受信宿主可在启动 `serve` 时指定 [`--credential-endpoint ENDPOINT`](protocol.md#credential_refv1)。省略时不声明该能力，地址格式错误时启动失败。
+
+`learn` 在 Linux 从可信命令生成完整的人工审阅草稿，见 [learn](learn.md)。
 
 ### Windows 可执行文件查找
 

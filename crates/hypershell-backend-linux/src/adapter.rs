@@ -48,6 +48,15 @@ impl LinuxBackend {
 }
 
 impl LinuxBackend {
+    fn validate_job(job: &JobSpec) -> Result<(), ExecutionError> {
+        if job.pool.is_some() {
+            return Err(ExecutionError::Unsupported(
+                "reusable Python pools and warm templates are deferred".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn probe_options(&self, external_resources: bool) -> Result<BackendProbe, ExecutionError> {
         let probe = &self.probe;
         let managed_network = probe.namespaces.network && probe.seccomp_ok;
@@ -156,12 +165,22 @@ impl Backend for LinuxBackend {
         )
     }
 
+    fn preflight_credentials(&self, job: &JobSpec) -> Result<(), ExecutionError> {
+        Self::validate_job(job)?;
+        let task = job
+            .snapshot
+            .task_policy()
+            .ok_or(ExecutionError::WrongBackend)?;
+        // The grant cannot set PATH. Reuse candidate construction on a
+        // disposable spec without probing executables or starting a proxy.
+        let mut spec = LaunchSpec::new(job.argv.clone());
+        spec.cwd = job.cwd.clone();
+        spec.prepare_task_command(task).map_err(backend_error)?;
+        Ok(())
+    }
+
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
-        if job.pool.is_some() {
-            return Err(ExecutionError::Unsupported(
-                "reusable Python pools and warm templates are deferred".into(),
-            ));
-        }
+        Self::validate_job(job)?;
         let mut spec = match &job.python {
             Some(python) => crate::worker::launch_spec(python).map_err(backend_error)?,
             None => LaunchSpec::new(job.argv.clone()),

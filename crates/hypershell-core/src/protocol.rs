@@ -111,6 +111,11 @@ macro_rules! messages {
     };
 }
 
+// A missing field is ordinary. Explicit null must not opt out of credential checks.
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<str>>, D::Error> {
+    Box::<str>::deserialize(d).map(Some)
+}
+
 messages! {
     Hello("hello", false) { proto: u32 },
     PolicyRegister("policy.register", true) {
@@ -132,6 +137,10 @@ messages! {
         restrictions: Box<crate::policy::JobRestrictions>,
         #[serde(default)]
         argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_string")]
+        credential_ref: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_string")]
+        credential_env: Option<Box<str>>,
         #[serde(default)]
         code: Option<String>,
         #[serde(default)]
@@ -145,7 +154,7 @@ messages! {
         #[serde(default)]
         cwd: Option<PathBuf>,
         #[serde(default)]
-        env: Option<BTreeMap<String, String>>,
+        env: Option<Box<BTreeMap<String, String>>>,
         #[serde(default)]
         timeout_ms: Option<u64>,
         #[serde(default)]
@@ -477,6 +486,10 @@ mod tests {
             json!({"type":"policy.forget","instance_id":"instance","generation":2}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"]}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"],"stream_output":true}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],
+                "credential_ref":"sk-tool-0123456789abcdef0123456789abcdef"}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],
+                "credential_ref":"sk-tool-0123456789abcdef0123456789abcdef","credential_env":"API_TOKEN"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"code":"print(1)","pool":"python-code"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"path":"/usr/share/example.py"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"call":"json:dumps","args":{"obj":[1,true,null]}}),
@@ -503,7 +516,9 @@ mod tests {
             assert_eq!(output["type"], input["type"]);
             assert_eq!(output["id"], 9);
             if input["type"] == "job.run" {
-                assert_eq!(output.get("stream_output"), input.get("stream_output"));
+                for field in ["stream_output", "credential_ref", "credential_env"] {
+                    assert_eq!(output.get(field), input.get(field));
+                }
             }
         }
         let request: Request = serde_json::from_value(json!({

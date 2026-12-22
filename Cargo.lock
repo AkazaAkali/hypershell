@@ -353,6 +353,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "socket2",
  "toml",
  "toml_edit",
 ]
@@ -388,6 +389,7 @@ dependencies = [
  "blake3",
  "hypershell-policy",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "toml",

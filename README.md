@@ -19,6 +19,8 @@ Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups
 
 Policy v1 and the controller are shared; each build links its native backend. How every platform maps the shared policy — resource modes, command rules, the Windows MXC mapping — is covered in [platform enforcement](#platform-enforcement).
 
+Credential resolution is off by default. A trusted host can enable it with `hypershell serve --stdio --credential-endpoint ENDPOINT`. A controller advertising [credential_ref.v1](docs/protocol.md#credential_refv1) can resolve a tool reference through a trusted local service for one command. Isolate the service endpoint from all jobs or require independent controller authentication. Protected requests reject nonempty `env` before lookup. Put fixed tool settings in the trusted policy. The command and its children can read the granted variable. Protected jobs return structured status with empty output. Ordinary jobs are unchanged.
+
 ## Quick start
 
 Install the latest [release](https://gitcode.com/openeuler/hypershell/releases) with one command: every download is verified against its SHA256 checksum, the native package (RPM/DEB on Linux) is installed, and a `.venv` with the Python SDK is created.

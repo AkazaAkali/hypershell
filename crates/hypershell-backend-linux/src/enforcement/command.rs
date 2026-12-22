@@ -88,7 +88,7 @@ impl LaunchSpec {
 
     /// Prepare candidates without inspecting the host filesystem. The child
     /// selects one inside the installed filesystem view with its final identity.
-    pub(super) fn prepare_task_command(
+    pub(crate) fn prepare_task_command(
         &mut self,
         policy: &crate::policy::TaskPolicy,
     ) -> Result<Vec<PathBuf>, LaunchError> {

@@ -21,6 +21,7 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hypershell-backend-linux = { path = "../hypershell-backend-linux" }
+socket2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hypershell-backend-macos = { path = "../hypershell-backend-macos" }

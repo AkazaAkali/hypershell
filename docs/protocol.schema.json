@@ -152,6 +152,22 @@
     "jobRun": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": { "credential_env": ["credential_ref"] },
+      "if": { "required": ["credential_ref"] },
+      "then": {
+        "required": ["argv"],
+        "properties": {
+          "argv": { "minItems": 1 },
+          "env": { "maxProperties": 0 },
+          "code": { "type": "null" },
+          "path": { "type": "null" },
+          "call": { "type": "null" },
+          "args": { "type": "null" },
+          "pool": { "type": "null" },
+          "stdin": { "type": "null" },
+          "stream_output": { "const": false }
+        }
+      },
       "properties": {
         "id": {
           "$ref": "#/$defs/u64"
@@ -179,6 +195,13 @@
         },
         "cwd": {
           "$ref": "#/$defs/optionalString"
+        },
+        "credential_ref": {
+          "type": "string", "minLength": 40, "maxLength": 40,
+          "pattern": "^sk-tool-[0-9a-f]{32}$"
+        },
+        "credential_env": {
+          "enum": ["API_TOKEN", "PIP_INDEX_URL", "GH_TOKEN", "GH_ENTERPRISE_TOKEN"]
         },
         "env": {
           "type": [
