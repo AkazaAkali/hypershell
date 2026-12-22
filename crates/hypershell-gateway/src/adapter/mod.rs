@@ -597,6 +597,32 @@ rules = [
     }
 
     #[test]
+    fn metadata_guard_covers_ipv4_mapped_ipv6_targets() {
+        let source = format!(
+            "{PYTHON}\n{}",
+            NETWORK.replace(
+                "allow_private_destinations = false",
+                "allow_private_destinations = true",
+            )
+        );
+        let document = PolicyDocumentV1::parse(&source).unwrap();
+        let config = filter_config(document.network.as_ref().unwrap()).unwrap();
+        let mapped: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        let decision = crate::filter::evaluate(
+            "test",
+            "api.example.com",
+            "POST",
+            "/v1/chat",
+            None,
+            &[mapped],
+            443,
+            &config,
+        );
+        assert_eq!(decision.action, Action::Deny);
+        assert_eq!(decision.reason, crate::model::Reason::BlacklistMatch);
+    }
+
+    #[test]
     fn rejects_udp_and_dpu_execution() {
         let document = PolicyDocumentV1::parse(&format!("{PYTHON}\n{NETWORK}")).unwrap();
         let mut network = document.network.unwrap();
