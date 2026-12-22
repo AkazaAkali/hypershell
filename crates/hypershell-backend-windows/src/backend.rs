@@ -393,43 +393,17 @@ mod glob_tests {
     }
 }
 
-impl Backend for WindowsBackend {
-    fn descriptor(&self) -> BackendDescriptor {
-        BackendDescriptor {
-            id: ID,
-            boundary: Boundary::Process,
-            cleanup_scope: SCOPE,
-        }
-    }
+struct LaunchInputs {
+    request: LaunchRequest,
+    payload: Vec<u8>,
+    stdin: Option<Vec<u8>>,
+    scratch: PathBuf,
+    removed_grants: Vec<PathBuf>,
+    details: Value,
+}
 
-    fn supports_output_streaming(&self) -> bool {
-        true
-    }
-
-    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
-        let native = capabilities()?;
-        let mut details = json!({
-            "psec_api_present": native.psec,
-            "deny_paths": native.deny_paths,
-            "network_modes":["offline","host","proxy"],
-            "proxy_backends":["rust"],
-            "proxy_attribution":"dedicated_listener",
-            "policy_installation": "at_launch",
-        });
-        if !native.psec {
-            details["legacy_fallback"] = json!({
-                "available": false,
-                "reason": LEGACY_BLOCKER,
-            });
-        }
-        Ok(BackendProbe {
-            controls: controls(),
-            blockers: native.blocker.into_iter().collect(),
-            details,
-        })
-    }
-
-    fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+impl WindowsBackend {
+    fn validate_job(job: &JobSpec) -> Result<NetworkMode<'_>, ExecutionError> {
         let native = capabilities().map_err(|error| {
             io::Error::other(format!("MXC native capability probe failed: {error}"))
         })?;
@@ -468,47 +442,8 @@ impl Backend for WindowsBackend {
                 "MXC requires identity.clear_environment".into(),
             ));
         }
-        let task = job
-            .snapshot
-            .task_policy()
-            .ok_or(ExecutionError::WrongBackend)?;
         let mode = network_plan::select(declaration.network.as_ref())
             .map_err(|message| ExecutionError::Unsupported(message.into()))?;
-        let (network, managed_network) = match mode {
-            NetworkMode::Offline => (LaunchNetwork::Offline, None),
-            NetworkMode::Host => (LaunchNetwork::Host, None),
-            NetworkMode::Proxy(policy) => {
-                let id = format!(
-                    "hypershell-mxc-{}-{}",
-                    job.snapshot.generation(),
-                    NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
-                );
-                let proxy = GatewayJob::start(
-                    policy,
-                    job.snapshot.job_scratch_root(),
-                    id,
-                    declaration.audit.record_allowed,
-                )
-                .map_err(network_error)?;
-                (
-                    LaunchNetwork::Proxy {
-                        url: proxy.url.clone(),
-                        peer: proxy.name.clone(),
-                    },
-                    Some(proxy),
-                )
-            }
-        };
-        let mut env = BTreeMap::new();
-        for (key, value) in task
-            .inherited_environment
-            .iter()
-            .chain(&task.environment)
-            .chain(&job.env)
-            .chain(managed_network.iter().flat_map(GatewayJob::env))
-        {
-            env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
-        }
         let fs = job.snapshot.fs();
         if !native.deny_paths
             && !(fs.deny().is_empty()
@@ -519,6 +454,33 @@ impl Backend for WindowsBackend {
                 "filesystem.deny requires native MXC deny-path support".into(),
             ));
         }
+        Ok(mode)
+    }
+
+    // Construct and encode the exact inputs without starting a gateway,
+    // creating scratch, probing a launch or allocating a Windows Job.
+    fn launch_inputs(
+        job: &JobSpec,
+        network: LaunchNetwork,
+        managed_network: Option<&GatewayJob>,
+    ) -> Result<LaunchInputs, ExecutionError> {
+        let declaration = job.snapshot.declaration();
+        let restrictions = job.snapshot.job_restrictions();
+        let task = job
+            .snapshot
+            .task_policy()
+            .ok_or(ExecutionError::WrongBackend)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in task
+            .inherited_environment
+            .iter()
+            .chain(&task.environment)
+            .chain(&job.env)
+            .chain(managed_network.into_iter().flat_map(GatewayJob::env))
+        {
+            env.insert(text(key)?.to_ascii_uppercase(), text(value)?);
+        }
+        let fs = job.snapshot.fs();
         let mut deny = fs
             .deny()
             .iter()
@@ -621,7 +583,7 @@ impl Backend for WindowsBackend {
         if !scratch.as_os_str().is_empty() {
             local_path("scratch", &scratch, false)?;
         }
-        if let Some(ca_path) = managed_network.as_ref().and_then(GatewayJob::ca_path) {
+        if let Some(ca_path) = managed_network.and_then(GatewayJob::ca_path) {
             if scratch.as_os_str().is_empty() {
                 return Err(ExecutionError::Unsupported(
                     "proxy CA requires job scratch".into(),
@@ -643,27 +605,125 @@ impl Backend for WindowsBackend {
         }
         let payload = launcher::encode_request(&request)
             .map_err(|error| ExecutionError::Rejected(error.to_string()))?;
-        probe_request(&request)?;
-        let job_object = Job::new()?;
-        let mut report = PreparationReport {
-            backend: ID,
-            cleanup_scope: SCOPE,
-            controls: controls(),
-            details: json!({"request_capability_probe": "passed", "job_object": "created", "policy_installation": "at_launch"}),
-        };
-        report.details["resource_budget"] = json!({
-            "wall_time_ms": declaration.resources.wall_time_ms(),
-        });
+        let mut details = json!({});
         if !glob_report.is_empty() {
-            report.details["filesystem_deny_globs"] = json!(glob_report);
-            report.details["filesystem_deny_glob_removed_grants"] = json!({
+            details["filesystem_deny_globs"] = json!(glob_report);
+            details["filesystem_deny_glob_removed_grants"] = json!({
                 "read_only": removed_read_only,
                 "read_write": removed_read_write,
             });
         }
         if let Some(warning) = grants.warning {
-            report.details["filesystem_deny_glob_warnings"] = json!([warning]);
+            details["filesystem_deny_glob_warnings"] = json!([warning]);
         }
+        Ok(LaunchInputs {
+            request,
+            payload,
+            stdin,
+            scratch,
+            removed_grants: grants.removed,
+            details,
+        })
+    }
+}
+
+impl Backend for WindowsBackend {
+    fn descriptor(&self) -> BackendDescriptor {
+        BackendDescriptor {
+            id: ID,
+            boundary: Boundary::Process,
+            cleanup_scope: SCOPE,
+        }
+    }
+
+    fn supports_output_streaming(&self) -> bool {
+        true
+    }
+
+    fn probe(&self) -> Result<BackendProbe, ExecutionError> {
+        let native = capabilities()?;
+        let mut details = json!({
+            "psec_api_present": native.psec,
+            "deny_paths": native.deny_paths,
+            "network_modes":["offline","host","proxy"],
+            "proxy_backends":["rust"],
+            "proxy_attribution":"dedicated_listener",
+            "policy_installation": "at_launch",
+        });
+        if !native.psec {
+            details["legacy_fallback"] = json!({
+                "available": false,
+                "reason": LEGACY_BLOCKER,
+            });
+        }
+        Ok(BackendProbe {
+            controls: controls(),
+            blockers: native.blocker.into_iter().collect(),
+            details,
+        })
+    }
+
+    fn preflight_credentials(&self, job: &JobSpec) -> Result<(), ExecutionError> {
+        if job.python.is_some() || !matches!(Self::validate_job(job)?, NetworkMode::Offline) {
+            return Err(ExecutionError::Unsupported(
+                "credentials require an offline MXC command".into(),
+            ));
+        }
+        // No grant yet. Preparation repeats path and size checks with the
+        // final environment and the then-current filesystem view.
+        Self::launch_inputs(job, LaunchNetwork::Offline, None).map(|_| ())
+    }
+
+    fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        let mode = Self::validate_job(job)?;
+        let declaration = job.snapshot.declaration();
+        let (network, managed_network) = match mode {
+            NetworkMode::Offline => (LaunchNetwork::Offline, None),
+            NetworkMode::Host => (LaunchNetwork::Host, None),
+            NetworkMode::Proxy(policy) => {
+                let id = format!(
+                    "hypershell-mxc-{}-{}",
+                    job.snapshot.generation(),
+                    NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+                );
+                let proxy = GatewayJob::start(
+                    policy,
+                    job.snapshot.job_scratch_root(),
+                    id,
+                    declaration.audit.record_allowed,
+                )
+                .map_err(network_error)?;
+                (
+                    LaunchNetwork::Proxy {
+                        url: proxy.url.clone(),
+                        peer: proxy.name.clone(),
+                    },
+                    Some(proxy),
+                )
+            }
+        };
+        let LaunchInputs {
+            request,
+            payload,
+            stdin,
+            scratch,
+            removed_grants,
+            mut details,
+        } = Self::launch_inputs(job, network, managed_network.as_ref())?;
+        probe_request(&request)?;
+        let job_object = Job::new()?;
+        details["request_capability_probe"] = json!("passed");
+        details["job_object"] = json!("created");
+        details["policy_installation"] = json!("at_launch");
+        details["resource_budget"] = json!({
+            "wall_time_ms": declaration.resources.wall_time_ms(),
+        });
+        let mut report = PreparationReport {
+            backend: ID,
+            cleanup_scope: SCOPE,
+            controls: controls(),
+            details,
+        };
         let mode = match &request.network {
             LaunchNetwork::Offline => "offline",
             LaunchNetwork::Host => "host",
@@ -706,7 +766,7 @@ impl Backend for WindowsBackend {
             scratch,
             report,
             effective,
-            removed_grants: grants.removed,
+            removed_grants,
         }))
     }
 }
