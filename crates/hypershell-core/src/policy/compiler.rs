@@ -261,8 +261,8 @@ fn checked_set(
     Ok(names)
 }
 
-/// Compile order: profile grants, Job narrowing, Job additions, read-only
-/// carve-outs for profile paths inside added writable grants, then denies.
+/// Compile order: profile grants, Job narrowing, Job additions, pending
+/// read-only carve-outs, deny resolution/filtering, final carve-outs, verify.
 /// `FsPolicy::added` records the grants the additions really added.
 fn compile_filesystem(
     document: &PolicyDocumentV1,
@@ -348,16 +348,14 @@ fn compile_filesystem(
     }
 
     let mut added = BTreeSet::new();
-    // Read-only carve-outs for added writable grants: (grants, protected paths).
-    let mut addition_carveouts = None;
+    // Pending read-only carve-outs: (writable grants, profile read-only paths).
+    // Path checks and set insertion happen after deny resolution.
+    let mut pending_carveouts = None;
+    let windows = matches!(backend, "windows.mxc" | v1::WINDOWS_LEGACY_BACKEND);
     if let Some(job) = job {
         let profile_readonly = readonly.union(&optional).cloned().collect::<BTreeSet<_>>();
-        let windows = matches!(backend, "windows.mxc" | v1::WINDOWS_LEGACY_BACKEND);
-        let protected = if windows {
-            profile_readonly.clone()
-        } else {
-            BTreeSet::new()
-        };
+        let original_writes =
+            (job.read_only.is_some() || job.read_write.is_some()).then(|| writable.clone());
         if let Some(paths) = &job.read_only {
             (readonly, optional) = narrow_grants(
                 "job.filesystem.read_only",
@@ -368,9 +366,6 @@ fn compile_filesystem(
                 backend,
             )?;
         }
-        let original_writes = (root_access
-            && (job.read_only.is_some() || job.read_write.is_some()))
-        .then(|| writable.clone());
         if let Some(paths) = &job.read_write {
             (writable, _) = narrow_grants(
                 "job.filesystem.read_write",
@@ -380,22 +375,6 @@ fn compile_filesystem(
                 &BTreeSet::new(),
                 backend,
             )?;
-        }
-        if !protected.is_empty() {
-            for grant in &writable {
-                let target = physical_location(grant)?;
-                for path in &protected {
-                    let protected_target = physical_location(path)?;
-                    if target.starts_with(&protected_target) {
-                        return Err(invalid(format!(
-                            "job.filesystem.read_write conflicts with profile read-only path {}",
-                            path.display()
-                        )));
-                    }
-                }
-            }
-            // Keep the read-only carve-outs inside the selected writable trees.
-            add_carveouts(&writable, &protected, &mut readonly, &optional)?;
         }
         if let Some(original_writes) = original_writes {
             // Narrowing cannot silently promote a read-only child. Only an
@@ -410,7 +389,6 @@ fn compile_filesystem(
                     ));
                 }
             }
-            add_carveouts(&writable, &profile_readonly, &mut readonly, &optional)?;
         }
         // Additions come after narrowing, so a narrowing list never has to
         // name them. The calling Agent approved them; only shape is checked.
@@ -419,8 +397,13 @@ fn compile_filesystem(
         // skipped as covered by that parent, or the parent's read-only
         // carve-out would take the approved write away again.
         let base_writable = writable.clone();
-        let base_readonly = readonly.union(&optional).cloned().collect::<BTreeSet<_>>();
-        let mut added_writable = BTreeSet::new();
+        // Permission decisions must still see the original profile read-only
+        // boundary even when Job narrowing dropped it from the active lists.
+        let base_readonly = readonly
+            .union(&optional)
+            .chain(profile_readonly.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
         for path in job_paths(
             "job.filesystem.add_read_write",
             &job.add_read_write,
@@ -436,19 +419,6 @@ fn compile_filesystem(
             // also resolves missing paths.
             require_existing(&path)?;
             let source = physical_location(&path)?;
-            if windows {
-                for protected in &profile_readonly {
-                    let protected = physical_location(protected)?;
-                    if source.starts_with(&protected) && source != protected {
-                        // Windows Job expansion must preserve the trusted profile’s read-only boundaries.
-                        return Err(invalid(format!(
-                            "job.filesystem.add_read_write: {} lies under profile read-only path {}",
-                            path.display(),
-                            protected.display()
-                        )));
-                    }
-                }
-            }
             // Already writable: the deepest grant covering it is writable.
             // A read-only grant at or below that depth (the same path, or a
             // carve-out inside the writable tree) is upgraded.
@@ -462,7 +432,6 @@ fn compile_filesystem(
             readonly.remove(&path);
             optional.remove(&path);
             writable.insert(path.clone());
-            added_writable.insert(path.clone());
             added.insert(ExpansionEntry {
                 mode: AccessMode::ReadWrite,
                 path,
@@ -510,7 +479,7 @@ fn compile_filesystem(
             .difference(&writable)
             .cloned()
             .collect::<BTreeSet<_>>();
-        addition_carveouts = Some((added_writable, protected));
+        pending_carveouts = Some((writable.clone(), protected));
         deny.extend(job_paths(
             "job.filesystem.deny",
             &job.deny,
@@ -547,9 +516,44 @@ fn compile_filesystem(
         deny.iter()
             .any(|rule| grant.starts_with(&rule.declared) || grant.starts_with(&rule.resolved))
     };
-    if let Some((added_writable, protected)) = addition_carveouts {
-        let protected = protected.into_iter().filter(|path| !denied(path)).collect();
-        add_carveouts(&added_writable, &protected, &mut readonly, &optional)?;
+    if let Some((grants, protected)) = pending_carveouts {
+        let protected = protected
+            .into_iter()
+            .filter(|path| !denied(path))
+            .collect::<BTreeSet<_>>();
+        if !protected.is_empty() {
+            let grants = grants.into_iter().filter(|grant| !denied(grant)).collect();
+            add_carveouts(&grants, &protected, &mut readonly, &optional)?;
+        }
+    }
+    if job.is_some() && windows {
+        let readonly_boundaries = readonly
+            .union(&optional)
+            .filter(|path| !denied(path))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for grant in writable.iter().filter(|grant| !denied(grant)) {
+            let target = physical_location(grant)?;
+            for path in &readonly_boundaries {
+                let protected_target = physical_location(path)?;
+                if target.starts_with(&protected_target) {
+                    if added
+                        .iter()
+                        .any(|entry| entry.mode == AccessMode::ReadWrite && entry.path == *grant)
+                    {
+                        return Err(invalid(format!(
+                            "job.filesystem.add_read_write: {} lies under profile read-only path {}",
+                            grant.display(),
+                            path.display()
+                        )));
+                    }
+                    return Err(invalid(format!(
+                        "job.filesystem.read_write conflicts with profile read-only path {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
     }
     let verify = |grants: BTreeSet<PathBuf>| -> Result<Vec<PathBuf>, PolicyError> {
         let mut verified = Vec::new();
@@ -706,20 +710,39 @@ fn deepest_cover<'p>(
 }
 
 /// Keep each existing protected path read-only inside the writable trees.
+fn path_has_symlink_component(path: &Path) -> bool {
+    path.ancestors().any(|candidate| {
+        fs::symlink_metadata(candidate).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    })
+}
+
 fn add_carveouts(
     writable: &BTreeSet<PathBuf>,
     protected: &BTreeSet<PathBuf>,
     readonly: &mut BTreeSet<PathBuf>,
     optional: &BTreeSet<PathBuf>,
 ) -> Result<(), PolicyError> {
+    if writable.is_empty() || protected.is_empty() {
+        return Ok(());
+    }
     for grant in writable {
-        let target = physical_location(grant)?;
+        let Ok(target) = physical_location(grant) else {
+            continue;
+        };
         for path in protected {
-            if physical_location(path)?.starts_with(&target)
-                && !readonly.contains(path)
-                && !optional.contains(path)
-                && optional_grant_exists(path)?
-            {
+            if readonly.contains(path) || optional.contains(path) {
+                continue;
+            }
+            // Job narrowing can leave unrelated profile read-only paths behind;
+            // only paths that can lie under this writable grant (directly or
+            // through a symlink alias) may be checked.
+            if !path.starts_with(grant) && !path_has_symlink_component(path) {
+                continue;
+            }
+            let Ok(location) = physical_location(path) else {
+                continue;
+            };
+            if location.starts_with(&target) && optional_grant_exists(path).unwrap_or(false) {
                 readonly.insert(path.clone());
             }
         }
