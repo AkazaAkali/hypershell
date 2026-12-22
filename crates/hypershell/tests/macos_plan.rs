@@ -50,6 +50,21 @@ fn json(output: &Output) -> Value {
 }
 
 #[test]
+fn run_and_check_help_show_default_profile() {
+    let fixture = Fixture::new();
+    let expected = format!("(default: {})", hypershell_core::policy::DEFAULT_PROFILE);
+    for command in ["run", "check"] {
+        let help = fixture.cli().args([command, "--help"]).output().unwrap();
+        assert!(help.status.success(), "{help:?}");
+        let text = String::from_utf8(help.stdout).unwrap();
+        assert!(text.contains(&expected), "{command} --help: {text}");
+        let short = fixture.cli().args([command, "-h"]).output().unwrap();
+        assert!(short.status.success(), "{short:?}");
+        assert_eq!(short.stdout, text.as_bytes());
+    }
+}
+
+#[test]
 fn default_agent_profile_can_modify_workspace_git_metadata() {
     let fixture = Fixture::new();
     let workspace = fixture.0.join("workspace");
