@@ -86,3 +86,16 @@ def test_sessions_remain_deferred_without_starting_a_service(monkeypatch):
     assert failure.value.exit_code == 126
     executor.close()
     executor.close()
+
+
+def test_executor_resource_limits(recorded_jobs):
+    executor = Executor()
+    try:
+        for key in ("max_memory_bytes", "max_cpu_percent", "max_processes"):
+            for value, error in [(True, TypeError), (1.0, TypeError), (0, ValueError)]:
+                with pytest.raises(error):
+                    executor.run(code="pass", **{key: value})
+        limits = dict(max_memory_bytes=4096, max_cpu_percent=10, max_processes=4)
+        assert executor.run(code="pass", **limits) == {"code": "pass", **limits}
+    finally:
+        executor.close()

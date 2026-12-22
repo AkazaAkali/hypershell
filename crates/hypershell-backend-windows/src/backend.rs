@@ -664,6 +664,7 @@ impl Backend for WindowsBackend {
     }
 
     fn preflight_credentials(&self, job: &JobSpec) -> Result<(), ExecutionError> {
+        crate::job::resolve_limits(job.resources)?;
         if job.python.is_some() || !matches!(Self::validate_job(job)?, NetworkMode::Offline) {
             return Err(ExecutionError::Unsupported(
                 "credentials require an offline MXC command".into(),
@@ -675,6 +676,7 @@ impl Backend for WindowsBackend {
     }
 
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        let resources = crate::job::resolve_limits(job.resources)?;
         let mode = Self::validate_job(job)?;
         let declaration = job.snapshot.declaration();
         let (network, managed_network) = match mode {
@@ -711,11 +713,12 @@ impl Backend for WindowsBackend {
             mut details,
         } = Self::launch_inputs(job, network, managed_network.as_ref())?;
         probe_request(&request)?;
-        let job_object = Job::new()?;
+        let job_object = Job::with_limits(resources, 1)?;
         details["request_capability_probe"] = json!("passed");
         details["job_object"] = json!("created");
         details["policy_installation"] = json!("at_launch");
         details["resource_budget"] = json!({
+            "resources": resources,
             "wall_time_ms": declaration.resources.wall_time_ms(),
         });
         let mut report = PreparationReport {
@@ -731,6 +734,7 @@ impl Backend for WindowsBackend {
         };
         let mut effective = json!({
             "backend": ID,
+            "resources": resources,
             "wall_time_ms": declaration.resources.wall_time_ms(),
             "network": mode,
             "network_ingress": if request.ingress {"allow"} else {"deny"},

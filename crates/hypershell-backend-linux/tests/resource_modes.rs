@@ -49,6 +49,12 @@ fn external_resources_preserve_isolation_and_independent_budgets() {
             ["/usr/bin/python3", "-I", "-S", "-c", payload],
         )
     };
+    let mut restricted = job();
+    restricted.resources.max_processes = Some(10);
+    assert!(matches!(
+        runtime.run(restricted),
+        Err(hypershell_core::execution::ExecutionError::Unsupported(_))
+    ));
     let result = runtime.run(job()).unwrap();
     assert_eq!(result.stdout, b"ONCE\n");
     assert_eq!(

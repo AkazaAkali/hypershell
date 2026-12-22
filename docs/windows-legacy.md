@@ -268,3 +268,8 @@ limits, cancellation and a 125-second payload. The optional `--queue`
 case adds about ten minutes to verify cross-workspace cancellation, timeout
 and subsequent reuse. On an MXC host, `python tests/windows/smoke.py --runtime
 $runtime --long-wall-time` exercises the 125-second unlimited case for MXC.
+
+
+## Per-job limits
+
+The broker validates memory, CPU and process counts independently and applies [defaults](resources.md#per-job-memory-cpu-and-process-limits) to missing values. Reinstall Legacy after upgrading. Older brokers reject the new fields sent by the client.

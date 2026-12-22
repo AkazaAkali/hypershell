@@ -2,7 +2,7 @@
 //! No caller migration or controller/subtree reconfiguration is performed.
 
 use super::{internal_fd, LaunchError};
-use hypershell_core::policy::v1::Resources;
+use hypershell_core::{execution::JobResourceLimits, policy::v1::Resources};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -33,7 +33,83 @@ pub struct CgroupResourceLimits {
 }
 
 impl CgroupResourceLimits {
-    pub(super) fn for_policy(resources: &Resources) -> Result<Self, LaunchError> {
+    pub(crate) fn for_job(
+        profile: &Resources,
+        job: JobResourceLimits,
+        private_pid: bool,
+    ) -> Result<Option<Self>, LaunchError> {
+        if profile.mode == hypershell_policy::v1::ResourceMode::External {
+            return if job == JobResourceLimits::default() {
+                Ok(None)
+            } else {
+                Err(LaunchError::Unsupported(
+                    "external resources cannot enforce per-job limits",
+                ))
+            };
+        }
+        // sysconf counts all online CPUs, independent of the caller's affinity.
+        let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if online <= 0 {
+            return Err(LaunchError::InvalidPlan(
+                "cannot determine online CPUs".into(),
+            ));
+        }
+        let limits = Self::effective(profile, job, online as u64)?;
+        // Private PID mode adds a host-side anchor and PID 1 before exec.
+        if private_pid && limits.pids_max < 3 {
+            return Err(LaunchError::InvalidPlan(
+                "max_processes and resources.pids_max must be at least 3 with a private PID namespace".into(),
+            ));
+        }
+        Ok(Some(limits))
+    }
+    fn effective(
+        profile: &Resources,
+        job: JobResourceLimits,
+        online: u64,
+    ) -> Result<Self, LaunchError> {
+        Self::for_policy(profile)?;
+        let limits = job
+            .resolve()
+            .map_err(|e| LaunchError::InvalidPlan(e.to_string()))?;
+        let narrow = |requested: Option<u64>, value: u64, cap: u64, name: &str| {
+            if requested.is_some() && value > cap {
+                Err(LaunchError::InvalidPlan(format!(
+                    "{name} would broaden the profile limit"
+                )))
+            } else {
+                Ok(value.min(cap))
+            }
+        };
+        let page = memory_page_size()?;
+        let memory = narrow(
+            job.max_memory_bytes,
+            limits.max_memory_bytes,
+            profile.memory_max,
+            "max_memory_bytes",
+        )?;
+        if memory < page {
+            return Err(LaunchError::InvalidPlan(format!(
+                "max_memory_bytes must be at least one Linux page ({page} bytes)"
+            )));
+        }
+        let mut resources = profile.clone();
+        resources.memory_max = memory - memory % page;
+        resources.pids_max = narrow(
+            job.max_processes,
+            limits.max_processes.into(),
+            profile.pids_max,
+            "max_processes",
+        )?;
+        resources.cpu_max = narrow(
+            job.max_cpu_percent,
+            limits.max_cpu_percent.saturating_mul(online),
+            profile.cpu_max,
+            "max_cpu_percent",
+        )?;
+        Self::for_policy(&resources)
+    }
+    fn for_policy(resources: &Resources) -> Result<Self, LaunchError> {
         let cpu_quota_usec = resources
             .cpu_max
             .checked_mul(CPU_PERIOD_USEC / 100)
@@ -102,7 +178,7 @@ impl CgroupLease {
         Self::create_leaf(&[
             (c"memory.max", limit_text(memory)),
             (c"memory.swap.max", "0".into()),
-            (c"memory.oom.group", "1".into()),
+            (c"memory.oom.group", "0".into()),
             (c"pids.max", limit_text(max_processes)),
         ])
     }
@@ -113,7 +189,7 @@ impl CgroupLease {
         Self::create_leaf(&[
             (c"memory.max", limits.memory_max.to_string()),
             (c"memory.swap.max", limits.swap_max.to_string()),
-            (c"memory.oom.group", "1".into()),
+            (c"memory.oom.group", "0".into()),
             (c"pids.max", limits.pids_max.to_string()),
             (
                 c"cpu.max",
@@ -732,6 +808,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimum_process_count_depends_on_pid_mode() {
+        let policy = hypershell_core::policy::PolicyDeclaration::parse(include_str!(
+            "../../../../profiles/default.toml"
+        ))
+        .unwrap();
+        let mut profile = policy.document().resources.clone();
+        for n in [1, 2, 3] {
+            let job = JobResourceLimits {
+                max_processes: Some(n),
+                ..Default::default()
+            };
+            assert!(CgroupResourceLimits::for_job(&profile, job, false).is_ok());
+            assert_eq!(
+                CgroupResourceLimits::for_job(&profile, job, true).is_ok(),
+                n == 3
+            );
+        }
+        profile.pids_max = 2;
+        assert!(CgroupResourceLimits::for_job(&profile, Default::default(), true).is_err());
+    }
+
+    #[test]
+    fn subpage_request_names_the_job_field_and_minimum() {
+        let policy = hypershell_core::policy::PolicyDeclaration::parse(include_str!(
+            "../../../../profiles/default.toml"
+        ))
+        .unwrap();
+        let page = memory_page_size().unwrap();
+        let job = JobResourceLimits {
+            max_memory_bytes: Some(page - 1),
+            ..Default::default()
+        };
+        let error = CgroupResourceLimits::effective(&policy.document().resources, job, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max_memory_bytes"), "{error}");
+        assert!(error.contains(&format!("{page} bytes")), "{error}");
+    }
+
+    #[test]
+    fn job_limits_are_machine_relative_and_profile_bounded() {
+        let policy = hypershell_core::policy::PolicyDeclaration::parse(include_str!(
+            "../../../../profiles/default.toml"
+        ))
+        .unwrap();
+        let mut profile = policy.document().resources.clone();
+        profile.memory_max = 4 << 30;
+        profile.cpu_max = 6400;
+        profile.pids_max = 512;
+        let page = memory_page_size().unwrap();
+        let mut job = JobResourceLimits::default();
+        for n in [1, 2, 16, 64] {
+            let limits = CgroupResourceLimits::effective(&profile, job, n).unwrap();
+            assert_eq!(
+                (limits.cpu_quota_usec, limits.memory_max, limits.pids_max),
+                (50000 * n, 2 << 30, 128)
+            );
+        }
+        profile.cpu_max = 100;
+        profile.pids_max = 32;
+        profile.memory_max = page * 2;
+        let check = |j| CgroupResourceLimits::effective(&profile, j, 16);
+        assert_eq!(
+            check(job).unwrap(),
+            CgroupResourceLimits::for_policy(&profile).unwrap()
+        );
+        job.max_memory_bytes = Some(page + 1);
+        job.max_cpu_percent = Some(6);
+        job.max_processes = Some(32);
+        assert_eq!(check(job).unwrap().memory_max, page);
+        assert_eq!(check(job).unwrap().cpu_max, 96);
+        for bytes in [page - 1, page * 2 + 1] {
+            assert!(check(JobResourceLimits {
+                max_memory_bytes: Some(bytes),
+                ..job
+            })
+            .is_err());
+        }
+        assert!(check(JobResourceLimits {
+            max_processes: Some(33),
+            ..job
+        })
+        .is_err());
+        assert!(check(JobResourceLimits {
+            max_cpu_percent: Some(7),
+            ..job
+        })
+        .is_err());
+    }
     #[test]
     fn ordinary_filesystem_is_never_delegation() {
         assert_eq!(

@@ -25,6 +25,24 @@ pub(crate) struct TrialBinding {
     pub(crate) timeout_ms: Option<u64>,
     #[serde(default)]
     pub(crate) max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_cpu_percent: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_processes: Option<u64>,
+}
+impl TrialBinding {
+    pub(crate) fn resources(
+        &self,
+    ) -> io::Result<hypershell_core::execution::ResolvedResourceLimits> {
+        crate::job::resolve_limits(hypershell_core::execution::JobResourceLimits {
+            max_memory_bytes: self.max_memory_bytes,
+            max_cpu_percent: self.max_cpu_percent,
+            max_processes: self.max_processes,
+        })
+        .map_err(|_| invalid("invalid Legacy resource limits"))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -70,6 +88,7 @@ fn validate(intent: &RunIntent) -> io::Result<()> {
         return Err(invalid("Legacy argument limits exceeded"));
     }
     let binding = &intent.trial;
+    binding.resources()?;
     if [&binding.program, &binding.workspace]
         .into_iter()
         .any(|path| path.is_empty() || path.len() > 2048 || path.contains('\0'))
@@ -131,6 +150,9 @@ pub(crate) fn test_binding() -> TrialBinding {
         stdin_length: 0,
         timeout_ms: None,
         max_output_bytes: None,
+        max_memory_bytes: None,
+        max_cpu_percent: None,
+        max_processes: None,
     }
 }
 
@@ -157,6 +179,31 @@ mod tests {
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(payload.as_bytes());
         buf
+    }
+
+    #[test]
+    fn broker_defaults_and_rejections() {
+        let mut wire = serde_json::to_value(known()).unwrap();
+        for field in ["max_memory_bytes", "max_cpu_percent", "max_processes"] {
+            wire["trial"].as_object_mut().unwrap().remove(field);
+        }
+        let decoded = decode(&frame(&wire.to_string())).unwrap();
+        let limits = decoded.trial.resources().unwrap();
+        assert_eq!(limits.max_memory_bytes, 2 << 30);
+        assert_eq!(limits.max_cpu_percent, 50);
+        assert_eq!(limits.max_processes, 128);
+        for (key, value) in [
+            ("max_memory_bytes", 0),
+            ("max_memory_bytes", 1),
+            ("max_cpu_percent", 0),
+            ("max_cpu_percent", 101),
+            ("max_processes", 0),
+            ("max_processes", u32::MAX),
+        ] {
+            let mut invalid = wire.clone();
+            invalid["trial"][key] = value.into();
+            assert!(decode(&frame(&invalid.to_string())).is_err());
+        }
     }
 
     #[test]

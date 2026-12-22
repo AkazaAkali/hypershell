@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use hypershell_core::policy::DEFAULT_PROFILE;
 
-const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
+const USAGE: &str = "usage: hypershell run [--profile NAME_OR_PATH] [--stdin] [--cwd PATH] [--timeout-ms N] [--max-output-bytes N] [--max-memory-bytes N] [--max-cpu-percent N] [--max-processes N] [--drop-capability NAME] [--deny-syscall NAME] [--restrictions JSON] [context options] [--] CMD...\n\
                     \x20      hypershell learn --output DRAFT.toml [--timeout SECONDS] [--] CMD...\n\
                     \x20      hypershell check [--profile NAME_OR_PATH] [--audit-log PATH] [--json]\n\
                     \x20      hypershell check --probe-only [--json] [--audit-log PATH]\n\
@@ -295,6 +295,9 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--audit-log",
                 "--timeout-ms",
                 "--max-output-bytes",
+                "--max-memory-bytes",
+                "--max-cpu-percent",
+                "--max-processes",
                 "--restrictions",
                 "--drop-capability",
                 "--deny-syscall",
@@ -325,6 +328,15 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     options.timeout_ms = Some(positive_value(&mut flags)?);
                 } else if flag == "--max-output-bytes" && options.max_output_bytes.is_none() {
                     options.max_output_bytes = Some(positive_value(&mut flags)?);
+                } else if flag == "--max-memory-bytes"
+                    && options.resources.max_memory_bytes.is_none()
+                {
+                    options.resources.max_memory_bytes = Some(positive_value(&mut flags)?);
+                } else if flag == "--max-cpu-percent" && options.resources.max_cpu_percent.is_none()
+                {
+                    options.resources.max_cpu_percent = Some(positive_value(&mut flags)?);
+                } else if flag == "--max-processes" && options.resources.max_processes.is_none() {
+                    options.resources.max_processes = Some(positive_value(&mut flags)?);
                 } else if flag == "--restrictions" && restrictions.is_none() {
                     let raw = value(&mut flags)?;
                     restrictions = Some(
@@ -346,6 +358,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     context_flag(flag, &mut flags, &mut options)?;
                 }
             }
+            options.resources.validate().map_err(|e| e.to_string())?;
             if let Some(mut restrictions) = restrictions {
                 restrictions
                     .capability_drop
@@ -886,8 +899,10 @@ const RUN_HELP: &str = concat!(
     "      --timeout-ms N           Set a per-job deadline in milliseconds.\n",
     "                               It cannot exceed the profile wall_time.\n",
     "                               Omit to inherit the profile deadline.\n",
-    "      --max-output-bytes N     Budget for captured stdout and stderr; output\n",
-    "                               is truncated when exceeded\n",
+    "      --max-output-bytes N     Combined stdout/stderr budget. Exceeding it ends the job.\n",
+    "      --max-memory-bytes N     Memory budget (default 2 GiB)\n",
+    "      --max-cpu-percent N      Whole-machine CPU share (1-100, default 50)\n",
+    "      --max-processes N        Process budget (default 128)\n",
     "      --drop-capability NAME   Drop a capability beyond the policy (repeatable)\n",
     "      --deny-syscall NAME      Deny a syscall beyond the policy (repeatable)\n",
     "      --restrictions JSON      Job-local changes: filesystem (narrowing,\n",
@@ -993,3 +1008,33 @@ const SERVE_HELP: &str = concat!(
     "trusted host should specify --credential-endpoint (Linux absolute Unix\n",
     "socket path or Windows local adv- pipe). See docs/protocol.md.\n",
 );
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn invalid_run_limits() {
+        for flag in ["--max-memory-bytes", "--max-cpu-percent", "--max-processes"] {
+            for bad in ["-1", "0", "abc"] {
+                assert!(parse(&["run".into(), flag.into(), bad.into(), "cmd".into()]).is_err());
+            }
+            assert!(parse(&["run".into(), flag.into()]).is_err());
+            assert!(parse(&[
+                "run".into(),
+                flag.into(),
+                "1".into(),
+                flag.into(),
+                "2".into(),
+                "cmd".into()
+            ])
+            .is_err());
+        }
+        assert!(parse(&[
+            "run".into(),
+            "--max-cpu-percent".into(),
+            "101".into(),
+            "cmd".into()
+        ])
+        .is_err());
+    }
+}

@@ -74,6 +74,7 @@ pub struct Options {
     pub restrictions: JobRestrictions,
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<u64>,
+    pub resources: hypershell_core::execution::JobResourceLimits,
 }
 
 #[derive(Debug)]

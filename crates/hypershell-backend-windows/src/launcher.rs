@@ -62,10 +62,9 @@ pub(crate) fn start(job: &Job, payload: Vec<u8>, stdin: &Option<Vec<u8>>) -> io:
 
 // The helper's stdout can buffer partial lines. Forward each read before
 // blocking for more input so callers can react to prompts without a newline.
-fn relay(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
-    let mut buffer = [0; 8192];
+fn relay(mut input: impl Read, mut output: impl Write, buffer: &mut [u8]) -> io::Result<()> {
     loop {
-        let n = match input.read(&mut buffer) {
+        let n = match input.read(buffer) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -94,6 +93,8 @@ pub fn run_helper() -> io::Result<()> {
     input.read_exact(&mut data)?;
     let request: LaunchRequest = serde_json::from_slice(&data)?;
     let mut payload = Vec::new();
+    // Python jobs prepend a length and serialized task to the caller's
+    // stdin. This internal bound covers the combined launcher payload.
     const INPUT_MAX: u64 = 10 * 1024 * 1024;
     input.take(INPUT_MAX + 1).read_to_end(&mut payload)?;
     if payload.len() as u64 > INPUT_MAX {
@@ -102,6 +103,37 @@ pub fn run_helper() -> io::Result<()> {
             "MXC stdin is too large",
         ));
     }
+    // Reserve relay threads and initialize stdio before workload commits
+    // can exhaust the shared Job Object memory budget.
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    let (in_tx, in_rx) = std::sync::mpsc::sync_channel(1);
+    let mut out_buffer = vec![0; 8192];
+    let mut err_buffer = vec![0; 8192];
+    let output = io::stdout();
+    let error = io::stderr();
+    let out_thread = thread::Builder::new().spawn(move || {
+        relay(
+            out_rx.recv().map_err(io::Error::other)?,
+            output,
+            &mut out_buffer,
+        )
+    })?;
+    let err_thread = thread::Builder::new().spawn(move || {
+        relay(
+            err_rx.recv().map_err(io::Error::other)?,
+            error,
+            &mut err_buffer,
+        )
+    })?;
+    fn write_input(mut pipe: impl Write, data: &[u8]) {
+        let _ = pipe.write_all(data);
+    }
+    thread::Builder::new().spawn(move || {
+        if let Ok(pipe) = in_rx.recv() {
+            write_input(pipe, &payload)
+        }
+    })?;
     let mut child = match spawn(&request) {
         Ok(child) => child,
         Err(error) => {
@@ -124,16 +156,19 @@ pub fn run_helper() -> io::Result<()> {
         output.write_all(&child.id().to_le_bytes())?;
         output.flush()?;
     }
-    let stdout = thread::spawn(move || relay(stdout, io::stdout()));
-    let stderr = thread::spawn(move || relay(stderr, io::stderr()));
-    if let Some(mut pipe) = child.take_stdin() {
-        thread::spawn(move || {
-            let _ = pipe.write_all(&payload);
-        });
+    out_tx
+        .send(stdout)
+        .map_err(|_| io::Error::other("stdout relay closed"))?;
+    err_tx
+        .send(stderr)
+        .map_err(|_| io::Error::other("stderr relay closed"))?;
+    if let Some(pipe) = child.take_stdin() {
+        let _ = in_tx.send(pipe);
     }
+    drop(in_tx);
     let outcome = child.wait()?;
     drop(child);
-    for stream in [stdout, stderr] {
+    for stream in [out_thread, err_thread] {
         stream
             .join()
             .map_err(|_| io::Error::other("MXC output relay panicked"))??;
@@ -169,7 +204,7 @@ mod tests {
 
         let mut sink = Sink::default();
         let input = b"first".as_slice().chain(b"\x00\xff".as_slice());
-        relay(input, &mut sink).unwrap();
+        relay(input, &mut sink, &mut [0; 8192]).unwrap();
         assert_eq!(sink.bytes, b"first\x00\xff");
         assert_eq!(sink.flushed, [5, 7]);
     }

@@ -42,6 +42,7 @@ const STREAM: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TrialLimits {
+    resources: hypershell_core::execution::JobResourceLimits,
     wall: Option<Duration>,
     output: usize,
 }
@@ -53,6 +54,7 @@ impl TrialLimits {
         output: Option<u64>,
     ) -> Self {
         Self {
+            resources: Default::default(),
             wall: policy_ms
                 .map(Duration::from_millis)
                 .into_iter()
@@ -193,13 +195,20 @@ pub(crate) fn request(
         registration: ID.to_owned(),
         generation: GENERATION,
         args: args.iter().map(|s| string(s)).collect::<io::Result<_>>()?,
-        trial: crate::legacy_run_request::TrialBinding {
-            program: string(program)?,
-            workspace: string(workspace.as_os_str())?,
-            document_hash: document_hash.to_owned(),
-            stdin_length: u32::try_from(input.len()).map_err(io::Error::other)?,
-            timeout_ms: limits.wall.map(|wall| wall.as_millis() as u64),
-            max_output_bytes: Some(limits.output as u64),
+        trial: {
+            let resources =
+                crate::job::resolve_limits(limits.resources).map_err(io::Error::other)?;
+            crate::legacy_run_request::TrialBinding {
+                max_memory_bytes: Some(resources.max_memory_bytes),
+                max_cpu_percent: Some(resources.max_cpu_percent),
+                max_processes: Some(resources.max_processes.into()),
+                program: string(program)?,
+                workspace: string(workspace.as_os_str())?,
+                document_hash: document_hash.to_owned(),
+                stdin_length: u32::try_from(input.len()).map_err(io::Error::other)?,
+                timeout_ms: limits.wall.map(|wall| wall.as_millis() as u64),
+                max_output_bytes: Some(limits.output as u64),
+            }
         },
     };
     let mut observed_pid = None;
@@ -276,6 +285,7 @@ impl TrialPrepared {
     ) -> Result<Self, hypershell_core::execution::ExecutionError> {
         use hypershell_core::backend::PreparationReport;
         use hypershell_core::execution::{CleanupScope, ExecutionError};
+        let resources = crate::job::resolve_limits(job.resources)?;
         crate::legacy_registration::profile_for_hash(job.snapshot.document_hash())
             .map_err(|error| ExecutionError::Rejected(error.to_string()))?;
         if job.snapshot.declaration().runtime.backend != "windows.legacy"
@@ -347,12 +357,12 @@ impl TrialPrepared {
                 cleanup_scope: CleanupScope::ProcessTree,
                 controls: crate::backend::legacy_controls(true),
                 details: crate::backend::legacy_boundary_details(serde_json::json!({
-                    "resource_budget": {"wall_time_ms": wall_time_ms},
+                    "resource_budget": {"resources": resources, "wall_time_ms": wall_time_ms},
                 })),
             },
             effective: crate::backend::legacy_boundary_details(serde_json::json!({
                 "direct_network": "deny",
-                "wall_time_ms": wall_time_ms,
+                "resources": resources, "wall_time_ms": wall_time_ms,
                 "live_checks_at_launch": true,
             })),
         })
@@ -368,6 +378,10 @@ impl TrialPrepared {
     {
         use hypershell_core::{backend::TaskOutcome, execution::TerminationReason};
         let start = std::time::Instant::now();
+        let limits = TrialLimits {
+            resources: self.job.resources,
+            ..limits
+        };
         let outcome = crate::legacy_service::run_legacy_trial(
             self.job.snapshot.document_hash(),
             self.job.snapshot.workspace_root(),
@@ -869,7 +883,7 @@ impl<'a> TrialCoordinator<'a> {
         let words = random_cap()?;
         let [a, b, c, d] = words;
         let leaf = format!("task-{a:08x}{b:08x}{c:08x}{d:08x}");
-        let job = crate::job::Job::new()?;
+        let job = crate::job::Job::with_limits(binding.resources()?, 0)?;
         let queue_duration = self.enter(peer, &receipt, &profile, || {
             stopped() || !connection.idle_client_alive()
         })?;

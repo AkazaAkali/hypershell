@@ -807,9 +807,16 @@ printf '%s' "$TMPDIR" > scratch-record
     for (name, expected) in [
         ("memory.max", "536870912"),
         ("memory.swap.max", "0"),
-        ("memory.oom.group", "1"),
+        ("memory.oom.group", "0"),
         ("pids.max", "32"),
-        ("cpu.max", "100000 100000"),
+        (
+            "cpu.max",
+            if unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } == 1 {
+                "50000 100000"
+            } else {
+                "100000 100000"
+            },
+        ),
     ] {
         let value = fs::read_to_string(cgroup.join(name)).unwrap();
         assert_eq!(value.trim(), expected, "{name}");

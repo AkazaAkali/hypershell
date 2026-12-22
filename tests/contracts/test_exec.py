@@ -460,11 +460,22 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
     def test_running_job_reads_back_real_cgroup_limits_and_removes_its_leaf(self):
         client = self.client()
         self.require_execution(client)
-        source = self.resource_source(memory_max="64MiB", swap_max="0B", pids_max=16,
-                                      cpu_max="50%", wall_time="unlimited")
+        online = os.sysconf("SC_NPROCESSORS_ONLN")
+        source = self.resource_source(memory_max="128MiB", swap_max="0B", pids_max=32,
+                                      cpu_max=f"{online * 20}%", wall_time="unlimited")
         policy = self.register(client, source=source)
-        started = self.start(client, policy, LONG_COMMAND)
+        code = """import os, time
+shm = os.statvfs('/dev/shm')
+with open('size', 'w') as marker:
+    marker.write(str(shm.f_frsize * shm.f_blocks))
+os.rename('size', 'ready')
+time.sleep(30)
+"""
+        started = self.start(client, policy, [PYTHON, "-I", "-S", "-c", code],
+                             max_memory_bytes=48 * 1024 * 1024 + 1,
+                             max_cpu_percent=10, max_processes=16)
         self.ready()
+        self.assertEqual((self.workspace / "ready").read_text(), str(48 * 1024 * 1024))
         self.assertIsNone(started["enforcement"]["details"]["resource_budget"]["wall_time_ms"])
         deadline = time.monotonic() + 2
         pid = None
@@ -477,20 +488,38 @@ print(state[0].effective, state[0].permitted, state[0].inheritable,
         self.assertEqual(len(membership), 1, membership)
         self.assertTrue(membership[0].startswith("0::/"), membership)
         cgroup = Path("/sys/fs/cgroup") / membership[0].removeprefix("0::/")
-        self.assertEqual((cgroup / "memory.max").read_text().strip(), str(64 * 1024 * 1024))
+        self.assertEqual((cgroup / "memory.max").read_text().strip(), str(48 * 1024 * 1024))
         self.assertEqual((cgroup / "memory.swap.max").read_text().strip(), "0")
         self.assertEqual((cgroup / "pids.max").read_text().strip(), "16")
         quota, period = map(int, (cgroup / "cpu.max").read_text().split())
-        self.assertEqual(quota * 100, period * 50)
+        self.assertEqual(quota * 100, period * online * 10)
         limits = started["enforcement"]["details"]["cgroup_limits"]
         self.assertEqual(limits, {
-            "memory_max": 64 * 1024 * 1024, "swap_max": 0, "pids_max": 16,
-            "cpu_max": 50, "cpu_quota_usec": quota, "cpu_period_usec": period,
+            "memory_max": 48 * 1024 * 1024, "swap_max": 0, "pids_max": 16,
+            "cpu_max": online * 10, "cpu_quota_usec": quota, "cpu_period_usec": period,
         })
         client.request("job.kill", job_id=started["job_id"])
         self.assertEqual(self.done(client, started)["reason"]["kind"], "killed")
         self.assertFalse(cgroup.exists())
         self.assert_released()
+
+    @unittest.skipIf(MAC, "Linux external mode")
+    def test_external_rejects_job_limits(self):
+        source = re.sub(r"\[resources\].*?\[execution\]", """[resources]
+mode = "external"
+wall_time = "unlimited"
+stdout_max = "1MiB"
+stderr_max = "1MiB"
+open_files_max = 256
+
+[execution]""", self.source, flags=re.S)
+        for option in ("--max-memory-bytes", "--max-cpu-percent", "--max-processes"):
+            args = self.cli_args(["/usr/bin/touch", "unexpected"], source=source)
+            args[args.index("--"):args.index("--")] = [option, "1"]
+            result = subprocess.run(args, env=self.cli_env(), capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 126, result.stderr)
+            self.assertIn(b"external resources", result.stderr)
+            self.assertFalse((self.workspace / "unexpected").exists())
 
     def test_policy_fd_ceiling_applies_to_commands_and_python_workers(self):
         client = self.client()
@@ -528,12 +557,16 @@ finally:
         page = os.sysconf("SC_PAGESIZE")
         largest_aligned = ((1 << 64) - 1) // page * page
         marker = self.workspace / "must-not-run"
-        for field, value in (("memory_max", f"{largest_aligned}B"), ("pids_max", (1 << 63) - 1)):
+        for field, value, requested, error in (
+            ("memory_max", f"{largest_aligned}B", {"max_memory_bytes": largest_aligned}, r"memory[_.]max"),
+            ("pids_max", (1 << 63) - 1, {"max_processes": 2**32 - 1}, "max_processes"),
+        ):
             with self.subTest(field=field):
                 policy = self.register(client, source=self.resource_source(**{field: value}))
                 with self.assertRaises(HypershellError) as caught:
-                    client.request("job.run", **self.reference(policy), argv=["/bin/touch", str(marker)])
-                self.assertRegex(str(caught.exception), field.replace("_", r"[_.]"))
+                    client.request("job.run", **self.reference(policy), argv=["/bin/touch", str(marker)],
+                                   **requested)
+                self.assertRegex(str(caught.exception), error)
                 self.assertEqual(caught.exception.details["document_hash"], policy["document_hash"])
                 self.assertIsNone(caught.exception.details["policy_hash"])
                 self.assertFalse(marker.exists())
