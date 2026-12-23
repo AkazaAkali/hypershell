@@ -176,7 +176,9 @@ impl DimensionMatcher for IpMatcher {
             return false; // 防御性：非法 CIDR（注入口已拒——不可达路径）。
         };
         // 任一解析 IP 落入网段即命中。
-        req.target_ips.iter().any(|ip| ip_in_network(ip, &network))
+        req.target_ips
+            .iter()
+            .any(|ip| ip_matches_network(ip, &network))
     }
 }
 
@@ -238,6 +240,20 @@ fn ip_in_network(ip: &std::net::IpAddr, network: &CidrNetwork) -> bool {
         u128::MAX << (128 - network.prefix)
     };
     (addr & mask) == (network.addr & mask)
+}
+
+/// 命中判断同时覆盖 IPv4-mapped IPv6：`::ffff:a.b.c.d` 实际路由到 IPv4 目标，
+/// 因此也不能绕过针对 `a.b.c.d` 的拒绝网段。
+fn ip_matches_network(ip: &std::net::IpAddr, network: &CidrNetwork) -> bool {
+    if ip_in_network(ip, network) {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| ip_in_network(&std::net::IpAddr::V4(v4), network)),
+        std::net::IpAddr::V4(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -484,5 +500,17 @@ mod tests {
         // 非法模式防御性不命中（注入口已拒——不可达路径）。
         assert!(!m.matches(&req_net(&ips, 443), Some("10.0.0.0/33")));
         assert!(!m.matches(&req_net(&ips, 443), Some("not-an-ip")));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_targets_also_match_ipv4_networks() {
+        let m = IpMatcher;
+        let mapped = [ip("::ffff:169.254.169.254")];
+        // The mapped form reaches the IPv4 destination, so an IPv4 deny must
+        // also cover the IPv4-mapped IPv6 representation.
+        assert!(m.matches(&req_net(&mapped, 443), Some("169.254.169.254/32")));
+        assert!(m.matches(&req_net(&mapped, 443), Some("169.254.0.0/16")));
+        assert!(m.matches(&req_net(&mapped, 443), Some("::ffff:0:0/96")));
+        assert!(!m.matches(&req_net(&mapped, 443), Some("10.0.0.0/8")));
     }
 }
