@@ -226,7 +226,7 @@ Linux 允许在授权列表中声明末组件为符号链接的路径。链接�
 
 ### 设备视图
 
-Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。六份内置 Linux profile 使用 `allow`，这六份 profile 的附加设备列表均为空。
+Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。七份内置 Linux profile 使用 `allow`，这七份 profile 的附加设备列表均为空。
 
 | 模式 | Linux 行为 |
 |---|---|
