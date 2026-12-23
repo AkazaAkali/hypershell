@@ -301,49 +301,50 @@ fn receive_descriptor(control: &OwnedFd) -> io::Result<OwnedFd> {
             return Err(error);
         }
     };
-    if received != 1 || data != [MESSAGE_BYTE] || message.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid proxy listener handoff",
-        ));
-    }
-
-    let mut descriptors = Vec::new();
+    let mut descriptors: Vec<OwnedFd> = Vec::new();
     let mut unexpected_message = false;
+    let mut malformed_message = false;
     let mut cursor = unsafe { libc::CMSG_FIRSTHDR(&message) };
     while !cursor.is_null() {
         let header = unsafe { &*cursor };
         if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_RIGHTS {
             let base = unsafe { libc::CMSG_LEN(0) } as usize;
             let record = header.cmsg_len as usize;
-            if record < base || (record - base) % size_of::<RawFd>() != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "proxy handoff descriptor record is malformed",
-                ));
-            }
-            let bytes = unsafe { libc::CMSG_DATA(cursor) } as *const RawFd;
-            for index in 0..(record - base) / size_of::<RawFd>() {
-                descriptors.push(unsafe { *bytes.add(index) });
+            if record < base {
+                malformed_message = true;
+            } else {
+                let bytes = unsafe { libc::CMSG_DATA(cursor) } as *const RawFd;
+                let count = (record - base) / size_of::<RawFd>();
+                for index in 0..count {
+                    descriptors.push(unsafe { OwnedFd::from_raw_fd(*bytes.add(index)) });
+                }
+                if (record - base) % size_of::<RawFd>() != 0 {
+                    malformed_message = true;
+                }
             }
         } else {
             unexpected_message = true;
         }
         cursor = unsafe { libc::CMSG_NXTHDR(&message, cursor) };
     }
-    if unexpected_message || descriptors.len() != 1 {
-        for descriptor in descriptors {
-            unsafe {
-                libc::close(descriptor);
-            }
-        }
+    if received != 1 || data != [MESSAGE_BYTE] || message.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid proxy listener handoff",
+        ));
+    }
+    if unexpected_message || malformed_message || descriptors.len() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "proxy handoff requires exactly one SCM_RIGHTS listener and no other ancillary data",
         ));
     }
-    let descriptor = descriptors[0];
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    descriptors.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy handoff descriptor missing",
+        )
+    })
 }
 
 fn validate_tcp_listener(listener: &TcpListener) -> io::Result<()> {
@@ -437,7 +438,11 @@ pub(crate) unsafe fn send_listener_descriptor(
     control_fd: RawFd,
     listener: RawFd,
 ) -> Result<(), i32> {
-    let byte = [MESSAGE_BYTE];
+    unsafe { send_descriptor(control_fd, listener, MESSAGE_BYTE) }
+}
+
+unsafe fn send_descriptor(control_fd: RawFd, listener: RawFd, message_byte: u8) -> Result<(), i32> {
+    let byte = [message_byte];
     let mut iov = libc::iovec {
         iov_base: byte.as_ptr().cast_mut().cast(),
         iov_len: 1,
@@ -542,7 +547,42 @@ fn last_errno() -> i32 {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn invalid_handoff_closes_received_descriptor() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "hypershell-scm-leak-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        let identity = (metadata.dev(), metadata.ino());
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        unsafe {
+            send_descriptor(sender.as_raw_fd(), file.as_raw_fd(), b'2').unwrap();
+        }
+        drop(sender);
+        drop(file);
+        let receiver: OwnedFd = receiver.into();
+        let error = receive_descriptor(&receiver).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        let leaked = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let metadata = std::fs::metadata(entry.path()).ok()?;
+                (metadata.dev() == identity.0 && metadata.ino() == identity.1)
+                    .then_some(entry.path())
+            })
+            .count();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(leaked, 0, "received descriptor was not closed");
+    }
 
     #[test]
     fn listener_descriptor_handoff_preserves_socket() {
