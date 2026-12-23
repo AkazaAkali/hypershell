@@ -375,6 +375,12 @@ pub struct Audit {
     pub redact_secrets: bool,
 }
 
+impl Audit {
+    pub fn should_record_denied(&self) -> bool {
+        self.enabled && self.record_denied
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Updates {
     pub static_change: String,

@@ -207,6 +207,27 @@ impl Abi {
     }
 }
 
+/// Stable rule names shared with the preparation report. Only the original
+/// filter decides whether any of these syscalls is actually denied.
+pub(crate) fn audited_rules() -> impl Iterator<Item = (u32, &'static str, &'static str)> {
+    let abi = Abi::native();
+    CONDITIONAL_RULES
+        .iter()
+        .filter(|(rule, _)| {
+            matches!(
+                *rule,
+                "noninteractive" | "signal_target" | "sched_self_only" | "socket_family_type"
+            )
+        })
+        .flat_map(|&(rule, names)| names.iter().map(move |&name| (name, rule)))
+        .chain([
+            ("setsid", "session_control"),
+            ("tkill", "fixed_deny"),
+            ("pidfd_send_signal", "fixed_deny"),
+        ])
+        .filter_map(move |(name, rule)| Some((abi?.number(name)?, name, rule)))
+}
+
 pub fn is_known_syscall(name: &str) -> bool {
     [Abi::X86_64, Abi::Aarch64]
         .iter()

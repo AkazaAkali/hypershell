@@ -272,7 +272,7 @@ pub(crate) fn receive_listener(control: &OwnedFd, expected_port: u16) -> io::Res
     Ok(listener)
 }
 
-fn receive_descriptor(control: &OwnedFd) -> io::Result<OwnedFd> {
+pub(crate) fn receive_descriptor(control: &OwnedFd) -> io::Result<OwnedFd> {
     let mut data = [0_u8; 1];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr().cast(),

@@ -333,6 +333,12 @@ fn run_plan_inner(
     if let Some(proxy_parent) = &proxy_parent {
         parent_close.push(proxy_parent.as_raw_fd());
     }
+    let handoff = super::denial_audit::Handoff::prepare(plan);
+    if let Some(handoff) = &handoff {
+        parent_close.push(handoff.parent.as_raw_fd());
+    }
+    // Retain the listener until after the child guard has reaped the tree.
+    let mut listener = None;
     parent_close.extend(output.parent_fds());
     let mut signal_mask = SignalMask::block_all()?;
     let cgroup_before_fork = plan.cgroup.is_some()
@@ -360,6 +366,9 @@ fn run_plan_inner(
         ingress_control: ingress_child.as_ref().map(AsRawFd::as_raw_fd),
         proxy_control: proxy_child.as_ref().map(AsRawFd::as_raw_fd),
         landlock_fd: plan.landlock_fd.as_ref().map(AsRawFd::as_raw_fd),
+        denial_channel: handoff
+            .as_ref()
+            .map(|h| (h.child.as_raw_fd(), h.filter.as_slice())),
         seccomp: &plan.seccomp,
         stdio: output.child_fds(),
         terminal: plan.terminal.is_some(),
@@ -396,6 +405,7 @@ fn run_plan_inner(
     drop(go_child);
     drop(proxy_child.take());
     drop(ingress_child);
+    let mut denial_rx = handoff.map(|h| h.parent);
     if plan.inject_failure == Some(Stage::CgroupAttach) {
         return finish_setup(
             &mut child,
@@ -554,6 +564,24 @@ fn run_plan_inner(
             }
         }
         if ready && proxy_received && !go_sent {
+            if let Some(channel) = denial_rx.take() {
+                match super::denial_audit::Listener::start(channel, plan) {
+                    Ok(active) => listener = active,
+                    Err(error) => {
+                        plan.denials
+                            .as_ref()
+                            .unwrap()
+                            .unavailable(error.to_string());
+                        return finish_setup(
+                            &mut child,
+                            plan,
+                            used_clone3,
+                            Stage::Seccomp,
+                            error.raw_os_error().unwrap_or(libc::EIO),
+                        );
+                    }
+                }
+            }
             if let (Some(fd), Some(history)) = (ingress_parent.take(), plan.ingress.clone()) {
                 _ingress_guard = Some(crate::network_bridge::ingress::start(
                     fd, child.pid, history,
@@ -648,6 +676,10 @@ fn run_plan_inner(
             .chain(child.pidfd.iter().map(AsRawFd::as_raw_fd)),
     );
     loop {
+        if listener.as_mut().is_some_and(|audit| !audit.healthy()) {
+            child.kill_and_wait()?;
+            return Ok(outcome(&child, plan, used_clone3, LaunchReason::Killed));
+        }
         output.pump()?;
         for signal in control.take_signals() {
             let foreground = plan
@@ -1207,7 +1239,7 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     socketpair_type(libc::SOCK_STREAM)
 }
-fn socketpair_type(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn socketpair_type(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     if unsafe {
         libc::socketpair(

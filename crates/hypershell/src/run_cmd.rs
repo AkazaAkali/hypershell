@@ -404,6 +404,8 @@ pub fn run(
     };
     let result = InterruptibleWriter::new(libc::STDOUT_FILENO).and_then(|mut output| {
         let mut audit = Audit::new(audit_log)?;
+        #[cfg(target_os = "linux")]
+        audit.configure_notify(audit_log, options.no_seccomp_notify);
         run_inner(
             selector,
             options,
@@ -502,7 +504,12 @@ fn run_inner(
     } else {
         None
     };
-    let (runtime, _, observation) = crate::platform::runtime_for(&snapshot)?;
+    #[cfg(target_os = "linux")]
+    let runtime =
+        crate::platform::runtime_with_observer(&snapshot, audit.denial_observer(&snapshot))?;
+    #[cfg(not(target_os = "linux"))]
+    let runtime = crate::platform::runtime_for(&snapshot)?;
+    let (runtime, _, observation) = runtime;
     if let Some(status) = interrupt_status() {
         return Ok(status);
     }
@@ -536,13 +543,7 @@ fn run_job(
     let prepared = match runtime.prepare(&job) {
         Ok(prepared) => prepared,
         Err(error) => {
-            audit.policy(
-                "run",
-                &job.snapshot,
-                observation,
-                None,
-                Some(&error.to_string()),
-            )?;
+            audit.policy("run", &job.snapshot, observation, None, Some(&error))?;
             return execution_failure(error_output, &error);
         }
     };
@@ -576,6 +577,7 @@ fn run_job(
     let policy_hash = prepared.policy_hash().to_owned();
     let resource_setup = prepared.enforcement_report().resource_setup_after_exec();
     let mut forwarding = ForwardingGuard::new();
+    let timeout = prepared.effective_timeout();
     let handle = match runtime.execute(prepared) {
         Ok(handle) => handle,
         Err(error) => return execution_failure(error_output, &error),
@@ -661,7 +663,7 @@ fn run_job(
     forwarding.finish();
     output.allow_signal_replay();
     error_output.allow_signal_replay();
-    audit.exited(&job.snapshot, &result)?;
+    audit.exited(&job.snapshot, &result, timeout)?;
     if result.enforcement_installed {
         if let Some(warnings) =
             result.enforcement.details["filesystem_devices"]["warnings"].as_array()

@@ -41,6 +41,18 @@ Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数�
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
 | `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
+| `audit.enabled` | `true`、`false` | 必填 |
+| `audit.record_denied` | `true`、`false` | 必填 |
+
+Linux 上使用 `run --audit-log PATH` 将主审计写入 `PATH`。当 `audit.enabled` 和 `audit.record_denied` 都为 `true` 时，HyperShell 默认尝试启用 Seccomp Notify。启用后，首次记录[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)时会在主日志同目录新建 `diagnostics.jsonl`。仅设置这两个字段不会创建日志文件。
+
+> **任务中断风险**
+>
+> 启用 Seccomp Notify 后，若监听线程异常退出，或有请求等待应答且监听线程约 250 毫秒没有进展，HyperShell 会终止并回收当前任务。
+>
+> 内核不支持完整的信号保护时，定时信号可能打断等待，程序收到的错误码可能从 `EPERM` 变为 `EINTR`，操作仍被阻止。
+>
+> 如需保留主审计并由内核直接拒绝调用，启动时加 `--no-seccomp-notify`。此时不记录这些调用的拒绝明细。
 
 ## 命令权限
 

@@ -1,5 +1,8 @@
 //! CLI transport for the shared JSONL format. Only the main thread writes.
 
+#[cfg(target_os = "linux")]
+mod denials;
+use serde_json::{json, Value};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -9,7 +12,7 @@ use std::{
 use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
     backend::{BackendProbe, PreparationReport},
-    execution::{JobId, JobResult, TerminationReason},
+    execution::{ExecutionError, JobId, JobResult, TerminationReason},
     policy::{ExpansionEntry, PolicySnapshot},
 };
 
@@ -41,6 +44,8 @@ pub(crate) struct Audit {
     file: Option<File>,
     offset: usize,
     failed: bool,
+    #[cfg(target_os = "linux")]
+    denials: Option<denials::Session>,
 }
 
 impl Audit {
@@ -51,6 +56,8 @@ impl Audit {
             file,
             offset: 0,
             failed: false,
+            #[cfg(target_os = "linux")]
+            denials: None,
         })
     }
 
@@ -72,6 +79,15 @@ impl Audit {
             return Err(io::Error::other(
                 "audit sink failed or has a pending record",
             ));
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(event, AuditEvent::SandboxStarted) {
+            if let Some(session) = &self.denials {
+                let detail = json!({"seccomp_notify":session.status()});
+                return self
+                    .encoder
+                    .record(context.with_audit_detail(Some(&detail)), event);
+            }
         }
         self.encoder.record(context, event)
     }
@@ -141,19 +157,43 @@ impl Audit {
         snapshot: &PolicySnapshot,
         probe: &BackendProbe,
         prepared: Option<Prepared<'_>>,
-        error: Option<&str>,
+        error: Option<&ExecutionError>,
     ) -> io::Result<()> {
+        if self.file.is_none() {
+            return Ok(());
+        }
         let mut context = Context::policy(scope, snapshot);
         if let Some((_, hash, id, _)) = prepared {
             context = context.with_policy_hash(hash).with_job(id, None);
+            #[cfg(target_os = "linux")]
+            if let Some(session) = &mut self.denials {
+                session.start(id, hash);
+            }
         }
         self.record(context, AuditEvent::ProbeResult { probe })?;
         // Only a prepared plan applies additions, and only those it kept.
         if let Some((_, _, _, Some(entries))) = prepared {
             self.record(context, AuditEvent::ExpansionApplied { entries })?;
         }
+        let audit = &snapshot.declaration().audit;
+        let detail = match error {
+            Some(ExecutionError::CommandPermissionDenied { rule_index })
+                if audit.should_record_denied() =>
+            {
+                Some(
+                    json!({"decision":"entry_denied","source":if rule_index.is_some() {"exec_rules.denylist"} else {"exec_rules.default"},"rule_index":rule_index}),
+                )
+            }
+            Some(ExecutionError::CommandPermissionDenied { .. }) => None,
+            Some(ExecutionError::Io(e)) => {
+                Some(json!({"decision":"preparation_failed","errno":e.raw_os_error()}))
+            }
+            Some(_) => Some(json!({"decision":"preparation_failed"})),
+            None => prepared.map(|(report, _, _, _)| preparation_detail(&report.details)),
+        };
+        let message = error.map(ToString::to_string);
         self.record(
-            context,
+            context.with_audit_detail(detail.as_ref()),
             AuditEvent::PolicyApplied {
                 preparation: prepared.map(|(report, _, _, _)| report),
                 limits: snapshot.limits(),
@@ -161,7 +201,7 @@ impl Audit {
                 execution_policy_compiled: prepared.is_some(),
                 enforcement_installed: false,
                 workload_executed: false,
-                error,
+                error: message.as_deref(),
             },
         )
     }
@@ -170,39 +210,48 @@ impl Audit {
         &mut self,
         snapshot: &PolicySnapshot,
         result: &JobResult,
+        timeout: Option<std::time::Duration>,
     ) -> io::Result<()> {
+        if self.file.is_none() {
+            return Ok(());
+        }
         let context = || {
             Context::policy("run", snapshot)
                 .with_policy_hash(&result.profile_hash)
                 .with_job(result.id, result.pid)
         };
-        for (resource, hit, limit, observed) in [
-            (
-                Resource::Timeout,
-                matches!(result.reason, TerminationReason::Timeout),
-                snapshot.limits().timeout_ms(),
-                None,
-            ),
-            (
-                Resource::Output,
-                matches!(result.reason, TerminationReason::OutputLimit),
-                Some(output_limit_hit(snapshot, result)),
-                Some((result.stdout.len() + result.stderr.len()) as u64),
-            ),
-        ] {
-            if hit {
-                self.record(
-                    context(),
-                    AuditEvent::ResourceLimit {
-                        resource,
-                        limit,
-                        observed,
-                    },
-                )?;
-            }
+        if matches!(result.reason, TerminationReason::Timeout) {
+            self.record(
+                context(),
+                AuditEvent::ResourceLimit {
+                    resource: Resource::Timeout,
+                    limit: timeout.map(|t| t.as_millis() as u64),
+                    observed: None,
+                },
+            )?;
+        }
+        if matches!(result.reason, TerminationReason::OutputLimit) {
+            let (limit, source) = output_limit_hit(snapshot, result);
+            self.record(
+                context().with_audit_detail(Some(&json!({"source":source}))),
+                AuditEvent::ResourceLimit {
+                    resource: Resource::Output,
+                    limit: Some(limit),
+                    observed: Some((result.stdout.len() + result.stderr.len()) as u64),
+                },
+            )?;
+        }
+        let mut detail = json!({"preparation_ms":result.preparation_duration.as_millis(),"queue_ms":result.queue_duration.as_millis(),
+            "workload_executed":result.workload_executed,"cleanup": result.cleanup});
+        if let Some(stats) = &result.cgroup_stats {
+            detail["cgroup_stats"] = stats.clone();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &mut self.denials {
+            detail["seccomp_notify"] = session.finish();
         }
         self.record(
-            context(),
+            context().with_audit_detail(Some(&detail)),
             AuditEvent::SandboxExited {
                 reason: &result.reason,
                 exit_code: result.exit_code,
@@ -213,35 +262,46 @@ impl Audit {
     }
 }
 
+fn preparation_detail(d: &Value) -> Value {
+    let mut detail = json!({"decision":"prepared"});
+    if let Some(isolation) = d.get("filesystem_isolation") {
+        let count = |v: &Value| v.as_array().map(Vec::len);
+        detail["filesystem"] = json!({
+            "isolation": isolation,
+            "directory_grants": count(&d["directory_grants"]),
+            "aliases": count(&d["filesystem_aliases"]),
+            "masked": count(&d["filesystem_deny"]["masked"]),
+            "ignored_missing": count(&d["filesystem_deny"]["ignored_missing"]),
+            "skipped_missing": count(&d["filesystem_read_only_if_exists"]["skipped_missing"]),
+        });
+    }
+    detail
+}
+
 /// The output constraint that actually fired, for the `ResourceLimit` event.
 /// A per-stream policy ceiling (`resources.stdout_max`/`stderr_max`) can be
 /// tighter than the job-level `max_output_bytes`; reporting the job aggregate
 /// while enforcing a stream ceiling misstates the observed behavior. Falls
 /// back to the job limit when no captured length provably reached a ceiling
 /// (the payload was killed mid-flight before the pipes drained).
-fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> u64 {
+fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> (u64, Option<&'static str>) {
     let resources = &snapshot.declaration().resources;
     let stdout = result.stdout.len() as u64;
     let stderr = result.stderr.len() as u64;
-    [
-        (
-            resources.stdout_max != 0 && stdout >= resources.stdout_max,
-            resources.stdout_max,
-        ),
-        (
-            resources.stderr_max != 0 && stderr >= resources.stderr_max,
-            resources.stderr_max,
-        ),
-        (
-            stdout + stderr >= result.max_output_bytes,
-            result.max_output_bytes,
-        ),
+    let mut hits = [
+        ("stdout", stdout, resources.stdout_max),
+        ("stderr", stderr, resources.stderr_max),
+        ("aggregate", stdout + stderr, result.max_output_bytes),
     ]
     .into_iter()
-    .filter(|(hit, _)| *hit)
-    .map(|(_, limit)| limit)
-    .min()
-    .unwrap_or(result.max_output_bytes)
+    .filter(|&(_, bytes, bound)| bound > 0 && bytes >= bound);
+    let Some((source, _, limit)) = hits.next() else {
+        return (result.max_output_bytes, None);
+    };
+    match hits.map(|(_, _, limit)| limit).min() {
+        Some(other) => (limit.min(other), None),
+        None => (limit, Some(source)),
+    }
 }
 
 #[cfg(unix)]

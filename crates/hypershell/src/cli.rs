@@ -300,7 +300,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--deny-syscall",
                 "--workspace",
             ];
-            let (options_end, payload_start) = payload_boundary(flags, RUN_VALUED, &["--stdin"])?;
+            let (options_end, payload_start) =
+                payload_boundary(flags, RUN_VALUED, &["--stdin", "--no-seccomp-notify"])?;
             let argv = flags[payload_start..].to_vec();
             if argv.first().is_none_or(|program| program.is_empty()) {
                 return Err("run requires a nonempty executable".into());
@@ -321,6 +322,11 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     cwd = Some(value(&mut flags)?.into());
                 } else if flag == "--audit-log" && audit_log.is_none() {
                     audit_log = Some(value(&mut flags)?.into());
+                } else if cfg!(target_os = "linux")
+                    && flag == "--no-seccomp-notify"
+                    && !options.no_seccomp_notify
+                {
+                    options.no_seccomp_notify = true;
                 } else if flag == "--timeout-ms" && options.timeout_ms.is_none() {
                     options.timeout_ms = Some(positive_value(&mut flags)?);
                 } else if flag == "--max-output-bytes" && options.max_output_bytes.is_none() {
@@ -655,6 +661,21 @@ fn main() -> ExitCode {
 mod cli_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notify_opt_out_is_run_only_and_stops_at_the_payload() {
+        let flag = "--no-seccomp-notify";
+        let Command::Run { options, argv, .. } =
+            parse(&tokens(&["run", flag, "--", "/bin/true", flag])).unwrap()
+        else {
+            panic!("expected run")
+        };
+        assert!(options.no_seccomp_notify);
+        assert_eq!(argv, tokens(&["/bin/true", flag]));
+        assert!(parse(&tokens(&["run", flag, flag, "/bin/true"])).is_err());
+        assert!(parse(&tokens(&["check", flag])).is_err());
+    }
+
     fn tokens(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
@@ -895,6 +916,7 @@ const RUN_HELP: &str = concat!(
     "                               the caller approved), capability_drop,\n",
     "                               additional_deny\n",
     "      --audit-log PATH         Enable JSONL audit logging to PATH\n",
+    "      --no-seccomp-notify      Use kernel-only denials (Linux run)\n",
     "\n",
     "Exit codes:\n",
     "  0      the payload exited successfully\n",

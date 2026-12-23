@@ -27,10 +27,18 @@ pub fn learn(
 
 #[cfg(target_os = "linux")]
 fn native() -> io::Result<Arc<dyn Backend>> {
-    use hypershell_backend_linux::LinuxBackend;
-    LinuxBackend::new()
-        .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
-        .map_err(io::Error::other)
+    linux_backend(None)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_backend(
+    observer: Option<Arc<dyn hypershell_backend_linux::DenialObserver>>,
+) -> io::Result<Arc<dyn Backend>> {
+    let mut backend = hypershell_backend_linux::LinuxBackend::new().map_err(io::Error::other)?;
+    if let Some(observer) = observer {
+        backend = backend.with_denial_audit(observer);
+    }
+    Ok(Arc::new(backend))
 }
 
 #[cfg(target_os = "macos")]
@@ -63,23 +71,31 @@ pub fn probe() -> io::Result<(BackendDescriptor, BackendProbe)> {
 pub fn runtime_for(
     snapshot: &hypershell_core::policy::PolicySnapshot,
 ) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
-    runtime_with_policy(Some(snapshot))
+    runtime_with_policy(Some(snapshot), native()?)
 }
 
 pub fn runtime() -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
-    runtime_with_policy(None)
+    runtime_with_policy(None, native()?)
+}
+
+#[cfg(target_os = "linux")]
+pub fn runtime_with_observer(
+    snapshot: &hypershell_core::policy::PolicySnapshot,
+    observer: Option<Arc<dyn hypershell_backend_linux::DenialObserver>>,
+) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
+    runtime_with_policy(Some(snapshot), linux_backend(observer)?)
 }
 
 fn runtime_with_policy(
     snapshot: Option<&hypershell_core::policy::PolicySnapshot>,
+    backend: Arc<dyn Backend>,
 ) -> io::Result<(Runtime, BackendDescriptor, BackendProbe)> {
-    let backend = native()?;
     #[cfg(windows)]
     let (backends, observation) = {
         let legacy: Arc<dyn Backend> = Arc::new(hypershell_backend_windows::WindowsLegacyBackend);
-        let observation = if snapshot.is_some_and(|policy| {
-            policy.declaration().runtime.backend == legacy.descriptor().id
-        }) {
+        let observation = if snapshot
+            .is_some_and(|policy| policy.declaration().runtime.backend == legacy.descriptor().id)
+        {
             Arc::clone(&legacy)
         } else {
             Arc::clone(&backend)
@@ -90,11 +106,17 @@ fn runtime_with_policy(
     let (backends, observation) = (vec![Arc::clone(&backend)], backend);
     let descriptor = observation.descriptor();
     let probe = match snapshot {
-        Some(policy) => observation.probe_for_policy(policy).map_err(io::Error::other)?,
+        Some(policy) => observation
+            .probe_for_policy(policy)
+            .map_err(io::Error::other)?,
         None => probe_native(observation.as_ref())?,
     };
     let registry = BackendRegistry::new(backends).map_err(io::Error::other)?;
-    Ok((Runtime::new(registry).map_err(io::Error::other)?, descriptor, probe))
+    Ok((
+        Runtime::new(registry).map_err(io::Error::other)?,
+        descriptor,
+        probe,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -141,7 +163,10 @@ pub fn handle_native_helper() -> Option<io::Result<()>> {
             &std::env::args_os().skip(2).collect::<Vec<_>>(),
         ));
     }
-    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("__legacy-service")]) {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("__legacy-service")])
+    {
         return Some(hypershell_backend_windows::run_service_dispatcher());
     }
     (std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--__hypershell-mxc")))

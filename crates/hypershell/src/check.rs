@@ -81,7 +81,7 @@ fn check_inner(
         Err(ExecutionError::InspectionCleanup(error)) => return Err(error),
         Err(error) => {
             let message = error.to_string();
-            audit.policy("policy_check", &snapshot, &probe, None, Some(&message))?;
+            audit.policy("policy_check", &snapshot, &probe, None, Some(&error))?;
             (
                 None,
                 None,

@@ -390,6 +390,25 @@ fn build_with_plan(
     program
 }
 
+/// Route only EPERM returns through a common tail. Reload nr because
+/// argument predicates leave an argument in the accumulator. All jumps in
+/// the original filter keep their offsets, including the ABI kill guards.
+pub(super) fn with_denial_audit(program: &[libc::sock_filter]) -> Vec<libc::sock_filter> {
+    let mut audited = program.to_vec();
+    let tail = program.len();
+    for (index, op) in audited.iter_mut().enumerate() {
+        if op.code == RETURN && op.k == DENY {
+            *op = instruction(JUMP, 0, 0, (tail - index - 1) as u32);
+        }
+    }
+    audited.push(instruction(LOAD, 0, 0, 0));
+    for (number, _, _) in crate::syscalls::audited_rules() {
+        deny_syscall(&mut audited, number, libc::SECCOMP_RET_USER_NOTIF);
+    }
+    audited.push(instruction(RETURN, 0, 0, DENY));
+    audited
+}
+
 /// Append explicitly selected socket restrictions after the existing denials.
 pub(super) fn socket_rules(
     program: &mut Vec<libc::sock_filter>,
@@ -621,6 +640,39 @@ mod tests {
 
     fn action(program: &[libc::sock_filter], number: libc::c_long, args: [u64; 6]) -> u32 {
         evaluate(program, AUDIT_ARCH_NATIVE, number as u32, args)
+    }
+
+    #[test]
+    fn audit_tail_preserves_non_selected_actions_and_allows() {
+        for net in [NetMode::None, NetMode::Proxy, NetMode::Host] {
+            let original = build(net, UnixMode::Deny, 2, 1234);
+            let audited = with_denial_audit(&original);
+            let selected: std::collections::BTreeSet<_> =
+                crate::syscalls::audited_rules().map(|r| r.0).collect();
+            assert_eq!(selected.len(), 17);
+            for nr in (0..550).chain([u32::MAX, 0x40000001]) {
+                for args in [
+                    [0; 6],
+                    [u64::MAX; 6],
+                    [1234, 1, 0, 0, 0, 0],
+                    [2, 3, 1, 0, 0, 0],
+                    [1, 1, 0, 0, 0, 0],
+                ] {
+                    let expected = evaluate(&original, AUDIT_ARCH_NATIVE, nr, args);
+                    let expected = if expected == DENY && selected.contains(&nr) {
+                        libc::SECCOMP_RET_USER_NOTIF
+                    } else {
+                        expected
+                    };
+                    assert_eq!(
+                        evaluate(&audited, AUDIT_ARCH_NATIVE, nr, args),
+                        expected,
+                        "nr={nr} args={args:?}"
+                    );
+                    assert_eq!(evaluate(&audited, 0, nr, args), KILL);
+                }
+            }
+        }
     }
 
     #[test]

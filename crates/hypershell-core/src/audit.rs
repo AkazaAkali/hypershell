@@ -31,6 +31,8 @@ pub struct Context<'a> {
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resource_setup: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit_detail: Option<&'a serde_json::Value>,
 }
 
 impl<'a> Context<'a> {
@@ -44,6 +46,7 @@ impl<'a> Context<'a> {
             job_id: None,
             pid: None,
             resource_setup: None,
+            audit_detail: None,
         }
     }
 
@@ -63,6 +66,12 @@ impl<'a> Context<'a> {
 
     pub fn with_resource_setup(mut self, details: Option<&'a serde_json::Value>) -> Self {
         self.resource_setup = details;
+        self
+    }
+
+    /// Optional metadata never displaces the original bounded record.
+    pub fn with_audit_detail(mut self, detail: Option<&'a serde_json::Value>) -> Self {
+        self.audit_detail = detail;
         self
     }
 
@@ -184,7 +193,7 @@ impl<W: Write> JsonlSink<W> {
             .map_err(io::Error::other)?
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        let record = Record {
+        let mut record = Record {
             schema: 1,
             timestamp_ms,
             runtime_pid: std::process::id(),
@@ -212,7 +221,16 @@ impl<W: Write> JsonlSink<W> {
             }
         }
         let mut line = Line(Vec::new());
-        serde_json::to_writer(&mut line, &record).map_err(|error| {
+        let mut result = serde_json::to_writer(&mut line, &record);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.io_error_kind() == Some(io::ErrorKind::InvalidData))
+            && record.context.audit_detail.take().is_some()
+        {
+            line.0.clear();
+            result = serde_json::to_writer(&mut line, &record);
+        }
+        result.map_err(|error| {
             io::Error::new(
                 error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
                 error,
@@ -455,6 +473,23 @@ mod tests {
             .is_err());
         assert_eq!(sink.writer.bytes.len(), bytes);
         assert_eq!(sink.writer.flushes, 1);
+    }
+
+    #[test]
+    fn oversized_optional_detail_preserves_the_original_event() {
+        let mut sink = JsonlSink::new(Vec::new());
+        let detail = serde_json::json!({"extra":"x".repeat(MAX_RECORD_BYTES)});
+        sink.record(
+            Context::new("run").with_audit_detail(Some(&detail)),
+            AuditEvent::SandboxStarted,
+        )
+        .unwrap();
+        sink.record(Context::new("run"), AuditEvent::SandboxStarted)
+            .unwrap();
+        let records = lines(&sink.into_inner());
+        assert_eq!(records[0]["event"], "SandboxStarted");
+        assert!(records[0].get("audit_detail").is_none());
+        assert_eq!(records[1]["sequence"], 2);
     }
 
     #[test]
