@@ -44,13 +44,12 @@ if (-not $Version) {
 $versionNumber = $Version.TrimStart('v')
 Note "installing release $Version"
 
-# Gate on the OS architecture, not the process bitness: a 32-bit PowerShell
-# console on x64 Windows can still install the x64 artifacts, but ARM64
-# Windows cannot (the packages are x64-only). OSArchitecture is the real OS
-# identity regardless of process bitness or emulation.
-$osArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-if ($osArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
-    Fail "this installer targets x64 Windows (OS architecture: $osArchitecture)"
+# Query the native processor through WMI (Architecture 9 = x64, 12 = ARM64).
+# This works across process bitness and avoids PSReadLine's overlapping
+# RuntimeInformation type in interactive Windows PowerShell 5.1.
+$processor = Get-CimInstance -ClassName Win32_Processor -Property Architecture | Select-Object -First 1
+if (-not [System.Environment]::Is64BitOperatingSystem -or $processor.Architecture -ne 9) {
+    Fail "this installer targets x64 Windows (processor architecture: $($processor.Architecture), 64-bit OS: $([System.Environment]::Is64BitOperatingSystem))"
 }
 if (-not [System.Environment]::Is64BitProcess) {
     Note "running in 32-bit PowerShell; the artifacts are x64"
