@@ -10,15 +10,15 @@ use std::{
     process::ExitCode,
     ptr,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
-    Globalization::{CP_OEMCP, MultiByteToWideChar},
-    System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetConsoleMode, SetConsoleCtrlHandler},
+    Globalization::{MultiByteToWideChar, CP_OEMCP},
+    System::Console::{GetConsoleMode, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT},
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -183,7 +183,7 @@ pub fn run(
         let prepared = match runtime.prepare(&job) {
             Ok(prepared) => prepared,
             Err(error) => {
-                audit.policy("run", &job.snapshot, &probe, None, Some(&error.to_string()))?;
+                audit.policy("run", &job.snapshot, &probe, None, Some(&error))?;
                 run_diagnostics::write_execution_failure(&mut io::stderr().lock(), &error)?;
                 return Ok(ExitCode::from(error.exit_code() as u8));
             }
@@ -214,6 +214,7 @@ pub fn run(
                 let _ = writeln!(stderr, "hypershell: warning: {warning}");
             }
         }
+        let timeout = prepared.effective_timeout();
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
         let mut cancellation_requested = false;
         let result = loop {
@@ -228,7 +229,7 @@ pub fn run(
                 outcome => break outcome.map_err(io::Error::other)?,
             }
         };
-        audit.exited(&job.snapshot, &result)?;
+        audit.exited(&job.snapshot, &result, timeout)?;
         write_workload_output(io::stdout().lock(), &result.stdout)?;
         write_workload_output(io::stderr().lock(), &result.stderr)?;
         run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
@@ -261,7 +262,11 @@ mod tests {
 // process exit status has a zero low byte (for example, 0xffff0000).
 fn cli_exit_status(status: i32) -> u8 {
     let code = status as u8;
-    if status != 0 && code == 0 { 1 } else { code }
+    if status != 0 && code == 0 {
+        1
+    } else {
+        code
+    }
 }
 
 #[cfg(test)]

@@ -311,6 +311,11 @@ pub struct PreparedJob {
 }
 
 impl PreparedJob {
+    /// Effective timeout after applying the policy and job budgets.
+    pub fn effective_timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     pub fn id(&self) -> JobId {
         self.id
     }

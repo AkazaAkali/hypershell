@@ -14,3 +14,4 @@ use hypershell_core::policy;
 mod adapter;
 mod kernel_compat;
 pub use adapter::LinuxBackend;
+pub use enforcement::denial_audit::{DenialEvent, DenialObserver, ReplyStatus};

@@ -73,6 +73,7 @@ pub struct Options {
     pub workspace: Option<PathBuf>,
     pub restrictions: JobRestrictions,
     pub timeout_ms: Option<u64>,
+    pub no_seccomp_notify: bool,
     pub max_output_bytes: Option<u64>,
 }
 

@@ -8,6 +8,7 @@ mod cgroup;
 mod child;
 mod command;
 mod control;
+pub(crate) mod denial_audit;
 mod input;
 pub use command::LaunchSpec;
 pub(crate) use input::sealed_bytes;

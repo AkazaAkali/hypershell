@@ -37,6 +37,7 @@ pub(super) struct ChildView<'a> {
     pub ingress_control: Option<RawFd>,
     pub proxy_control: Option<RawFd>,
     pub landlock_fd: Option<RawFd>,
+    pub denial_channel: Option<(RawFd, &'a [libc::sock_filter])>,
     pub seccomp: &'a [libc::sock_filter],
     pub stdio: Option<[RawFd; 3]>,
     pub terminal: bool,
@@ -388,7 +389,33 @@ pub(super) unsafe fn run(
                             len: view.seccomp.len() as u16,
                             filter: view.seccomp.as_ptr().cast_mut(),
                         };
-                        // MVP installs no listener: supervision is not implemented.
+                        if let Some((channel, audited)) = view.denial_channel {
+                            let image = libc::sock_fprog {
+                                len: audited.len() as u16,
+                                filter: audited.as_ptr().cast_mut(),
+                            };
+                            let listener = install_listener(&image);
+                            if listener >= 0 {
+                                let fd = listener as RawFd;
+                                if let Err(error) =
+                                    crate::network_bridge::send_listener_descriptor(channel, fd)
+                                {
+                                    fail(fds.error_write, stage, error);
+                                }
+                                if libc::close(fd) < 0 || libc::close(channel) < 0 {
+                                    fail(fds.error_write, stage, errno());
+                                }
+                                continue;
+                            }
+                            // No filter installed. Report the failed attempt, then
+                            // require the original kernel-only program before Ready.
+                            let reason = errno();
+                            if libc::write(channel, (&reason as *const i32).cast(), 4) != 4
+                                || libc::close(channel) < 0
+                            {
+                                fail(fds.error_write, stage, errno());
+                            }
+                        }
                         if libc::syscall(
                             libc::SYS_seccomp,
                             SECCOMP_SET_MODE_FILTER,
@@ -450,6 +477,28 @@ pub(super) unsafe fn run(
         }
         fail(fds.error_write, Stage::Protocol, libc::EIO);
     }
+}
+
+// Probe flags rather than kernel versions, including on vendor backports.
+// Only EINVAL (unsupported flags) permits another installation attempt.
+unsafe fn install_listener(program: &libc::sock_fprog) -> libc::c_long {
+    // Linux 7.4 UAPI, not yet defined by the pinned libc crate.
+    const RESTART_BEFORE_RECV: libc::c_ulong = 1 << 6;
+    const WAIT: libc::c_ulong = libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+    for flags in [RESTART_BEFORE_RECV | WAIT, WAIT, 0] {
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | flags,
+                program as *const libc::sock_fprog,
+            )
+        };
+        if fd >= 0 || flags == 0 || unsafe { errno() } != libc::EINVAL {
+            return fd;
+        }
+    }
+    -1
 }
 
 /// Launch a #! script through its shebang interpreter, as an explicit policy

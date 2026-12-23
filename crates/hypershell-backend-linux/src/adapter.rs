@@ -29,6 +29,7 @@ static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 pub struct LinuxBackend {
     probe: ProbeReport,
     launcher: Arc<Launcher>,
+    denials: std::sync::Mutex<Option<Arc<dyn crate::DenialObserver>>>,
     _proxy_process_lease: ProxyProcessLease,
 }
 
@@ -42,12 +43,20 @@ impl LinuxBackend {
         Ok(Self {
             probe,
             launcher,
+            denials: Default::default(),
             _proxy_process_lease,
         })
     }
 }
 
 impl LinuxBackend {
+    /// Attach only to the next prepared job. A reusable backend must never
+    /// deliver a later job's decisions to a previous audit destination.
+    pub fn with_denial_audit(mut self, recorder: Arc<dyn crate::DenialObserver>) -> Self {
+        self.denials = std::sync::Mutex::new(Some(recorder));
+        self
+    }
+
     fn validate_job(job: &JobSpec) -> Result<(), ExecutionError> {
         if job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
@@ -216,7 +225,7 @@ impl Backend for LinuxBackend {
             Some(python) => plan.with_worker_packet(python).map_err(backend_error)?,
             None => plan,
         };
-        let plan = plan
+        let mut plan = plan
             .compile_enforcement(&self.probe)
             .map_err(backend_error)?;
         if job.interactive_stdio && plan.inherits_procfs() {
@@ -235,6 +244,19 @@ impl Backend for LinuxBackend {
             controls,
             details,
         };
+        if let Some(audit) = self.denials.lock().ok().and_then(|mut slot| slot.take()) {
+            let policy = &job.snapshot.declaration().audit;
+            if !policy.should_record_denied() {
+                audit.unavailable("disabled by audit policy".into());
+            } else if !self.probe.listener_ok {
+                audit.unavailable(format!(
+                    "NEW_LISTENER unavailable: {:?}",
+                    self.probe.listener_errno
+                ));
+            } else {
+                plan.denials = Some(audit);
+            }
+        }
         Ok(Box::new(LinuxTask {
             launcher: Arc::clone(&self.launcher),
             plan,
@@ -418,6 +440,7 @@ mod tests {
                 let backend = LinuxBackend {
                     probe: probe.clone(),
                     launcher: Arc::clone(&launcher),
+                    denials: Default::default(),
                     _proxy_process_lease: ProxyProcessLease::acquire(),
                 };
                 let required = backend.probe().unwrap();

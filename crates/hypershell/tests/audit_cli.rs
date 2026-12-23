@@ -25,9 +25,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn kernel() -> Option<&'static ProbeReport> {
+fn probe() -> &'static ProbeReport {
     static PROBE: OnceLock<ProbeReport> = OnceLock::new();
-    let probe = PROBE.get_or_init(|| capabilities::probe().expect("probe audit test kernel"));
+    PROBE.get_or_init(|| capabilities::probe().expect("probe audit test kernel"))
+}
+
+fn kernel() -> Option<&'static ProbeReport> {
+    let probe = probe();
     assert!(
         std::env::var_os("HYPERSHELL_REQUIRE_AUDIT_CGROUP").is_none()
             || (probe.namespace_ok && probe.nnp_ok && probe.seccomp_ok && probe.cgroup_writable),
@@ -79,6 +83,35 @@ impl Fixture {
         self.limits.set((timeout, max_output_bytes));
         let source = include_str!("../../../profiles/python-code.toml");
         fs::write(&self.profile, source).unwrap();
+    }
+
+    // External resource management does not require writable cgroup delegation.
+    fn external(stderr_max: &str, require_notify: bool) -> Option<Self> {
+        let p = probe();
+        if unsafe { libc::geteuid() } == 0
+            || !(p.namespace_ok && p.nnp_ok && p.seccomp_ok)
+            || (require_notify && !p.listener_ok)
+        {
+            assert!(
+                std::env::var_os("HYPERSHELL_REQUIRE_KERNEL_TESTS").is_none(),
+                "missing prerequisites for external audit (require_notify={require_notify}): {p:?}"
+            );
+            eprintln!("SKIP external audit: requires non-root, isolation and seccomp (require_notify={require_notify}): {p:?}");
+            return None;
+        }
+        let fixture = Self::new();
+        let base = include_str!("../../../profiles/python-code.toml");
+        let start = base.find("[resources]").unwrap();
+        let end = start + base[start..].find("[execution]").unwrap();
+        fs::write(
+            &fixture.profile,
+            format!(
+                "{}[resources]\nmode = \"external\"\nwall_time = \"unlimited\"\nstdout_max = \"0B\"\nstderr_max = {stderr_max:?}\n\n{}",
+                &base[..start], &base[end..]
+            ),
+        )
+        .unwrap();
+        Some(fixture)
     }
 
     fn command(&self, subcommand: &str) -> Command {
@@ -208,6 +241,243 @@ fn launch_evidence(events: &[Value]) {
     assert!(!started["job_id"].is_null());
     assert_eq!(started["job_id"], exited["job_id"]);
     assert!(started["pid"].as_u64().is_some_and(|value| value > 0));
+}
+
+// A workload may handle EPERM and exit successfully. Check both sides of that boundary.
+fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
+    let script = r#"
+import os
+try:
+    os.setpgid(0, 0)
+except PermissionError as error:
+    print(error.errno)
+"#;
+    let mut command = fixture.run();
+    command
+        .args(flags)
+        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+    let output = bounded_output(command);
+    code(&output, 0);
+    assert_eq!(output.stdout, format!("{}\n", libc::EPERM).as_bytes());
+    let events = fixture.events();
+    launch_evidence(&events);
+    let exit = named(&events, "SandboxExited");
+    assert_eq!(exit["exit_code"], 0);
+    fixture.cleaned();
+    exit.clone()
+}
+
+#[test]
+fn denial_audit_keeps_policy_evidence_without_creating_an_empty_log() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let mut command = fixture.run();
+    command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", "pass"]);
+    code(&bounded_output(command), 0);
+    let events = fixture.events();
+    let policy = named(&events, "PolicyApplied");
+    let report = &policy["preparation"]["details"];
+    let detail = &policy["audit_detail"];
+    let summary = &detail["filesystem"];
+    assert_eq!(detail["decision"], "prepared");
+    assert_eq!(summary["isolation"], report["filesystem_isolation"]);
+    assert_eq!(
+        summary["directory_grants"],
+        report["directory_grants"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        summary["masked"],
+        report["filesystem_deny"]["masked"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    for key in ["landlock_enabled", "observed_abi", "enforced_abi"] {
+        assert!(!report[key].is_null(), "{key}");
+        assert!(summary.get(key).is_none(), "{key}");
+    }
+    assert!(detail.get("session").is_none());
+    let stats = &named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["active"], true);
+    assert_eq!(stats["sent"], 0);
+    assert!(stats["error"].is_null());
+    assert!(!fixture.root.join("diagnostics.jsonl").exists());
+    fixture.cleaned();
+}
+
+#[test]
+fn denial_audit_requires_both_policy_flags() {
+    for flag in ["enabled", "record_denied"] {
+        let Some(fixture) = Fixture::external("1MiB", false) else {
+            return;
+        };
+        let mut profile = fs::read_to_string(&fixture.profile)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        profile["audit"][flag] = toml_edit::value(false);
+        fs::write(&fixture.profile, profile.to_string()).unwrap();
+        let exit = run_denial(&fixture, &[]);
+        let stats = &exit["audit_detail"]["seccomp_notify"];
+        assert_eq!(stats["active"], false, "{flag}");
+        assert_eq!(stats["error"], "disabled by audit policy");
+        assert!(!fixture.root.join("diagnostics.jsonl").exists());
+    }
+}
+
+#[test]
+fn denial_audit_correlates_a_handled_rejection_with_the_job() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let exit = run_denial(&fixture, &[]);
+    let stats = &exit["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["requested"], true);
+    assert_eq!(stats["active"], true, "{stats}");
+    assert_eq!(stats["sent"], 1);
+    assert_eq!(stats["written"], 1);
+    assert_eq!(stats["unwritten"], 0);
+    assert!(stats["error"].is_null());
+    let path = fixture.root.join("diagnostics.jsonl");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let records = parse(&fs::read(path).unwrap());
+    let decision = named(&records, "decision");
+    assert_eq!(decision["source"], "syscall-denials");
+    assert_eq!(decision["sequence"], 1);
+    for key in ["runtime_pid", "job_id", "policy_hash"] {
+        assert_eq!(decision[key], exit[key], "{key}");
+    }
+    let data = &decision["data"];
+    assert!(data["tid"].as_u64().is_some_and(|tid| tid > 0));
+    assert_eq!(data["mechanism"], "seccomp");
+    assert_eq!(data["syscall"], "setpgid");
+    assert_eq!(data["target"], serde_json::json!({"pid": 0, "pgid": 0}));
+    assert!(data["process_name"].is_string());
+    assert_eq!(data["target_process_name"], data["process_name"]);
+    assert_eq!(data["rule"], "noninteractive");
+    assert_eq!(data["errno"], libc::EPERM);
+    assert_eq!(data["reply_status"], "sent");
+    assert_eq!(data["count"], 1);
+}
+
+#[test]
+fn denial_audit_distinguishes_caller_target_and_group() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let script = r#"
+import errno, os, subprocess
+with subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE) as child:
+    try:
+        for operation in (lambda: os.setpgid(child.pid, 0), lambda: os.kill(0, 0)):
+            try:
+                operation()
+            except PermissionError as error:
+                assert error.errno == errno.EPERM
+            else:
+                raise AssertionError('unexpectedly allowed')
+        print(child.pid)
+    finally:
+        child.communicate(b'done\n')
+"#;
+    let mut command = fixture.run();
+    command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+    let output = bounded_output(command);
+    code(&output, 0);
+    let child: u32 = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let records = parse(&fs::read(fixture.root.join("diagnostics.jsonl")).unwrap());
+    let data = |name: &str| {
+        &records
+            .iter()
+            .find(|r| r["data"]["syscall"] == name)
+            .unwrap()["data"]
+    };
+    let target = data("setpgid");
+    assert_eq!(target["target"]["pid"], child);
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let name = target["target_process_name"]
+        .as_str()
+        .expect("target process");
+    assert!(
+        name == "sh" || name == shell.file_name().unwrap(),
+        "{target}"
+    );
+    assert_ne!(target["process_name"], name);
+    assert!(data("kill").get("target_process_name").is_none());
+    fixture.cleaned();
+}
+
+#[test]
+fn denial_audit_with_restartable_timer_signals_preserves_eperm() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    // Older kernels depend on SA_RESTART while the notification is queued.
+    let script = r#"
+import errno, os, signal
+signal.signal(signal.SIGALRM, lambda *_: None)
+signal.siginterrupt(signal.SIGALRM, False)
+signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)
+try:
+    for _ in range(256):
+        try:
+            os.setpgid(0, 0)
+        except PermissionError as error:
+            assert error.errno == errno.EPERM
+        else:
+            raise AssertionError("setpgid unexpectedly allowed")
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+"#;
+    let mut command = fixture.run();
+    command.args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+    code(&bounded_output(command), 0);
+    let events = fixture.events();
+    let stats = &named(&events, "SandboxExited")["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["active"], true, "{stats}");
+    // A restarted syscall can produce more than one notification.
+    assert!(stats["sent"].as_u64().unwrap() >= 256, "{stats}");
+    assert_eq!(stats["sent"], stats["written"]);
+    assert_eq!(stats["failed"], 0);
+    fixture.cleaned();
+}
+
+#[test]
+fn denial_audit_opt_out_keeps_kernel_denial_and_main_audit() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
+    let exit = run_denial(&fixture, &["--no-seccomp-notify"]);
+    let stats = &exit["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["requested"], false);
+    assert_eq!(stats["active"], false);
+    assert_eq!(stats["sent"], 0);
+    assert!(!fixture.root.join("diagnostics.jsonl").exists());
+}
+
+#[test]
+fn denial_audit_reports_unwritten_events_without_overwriting_existing_file() {
+    let Some(fixture) = Fixture::external("1MiB", true) else {
+        return;
+    };
+    let path = fixture.root.join("diagnostics.jsonl");
+    fs::write(&path, b"previous run\n").unwrap();
+    let exit = run_denial(&fixture, &[]);
+    let stats = &exit["audit_detail"]["seccomp_notify"];
+    assert_eq!(stats["active"], true, "{stats}");
+    assert_eq!(stats["sent"], 1);
+    assert_eq!(stats["written"], 0);
+    assert_eq!(stats["unwritten"], 1);
+    assert!(stats["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(fs::read(path).unwrap(), b"previous run\n");
 }
 
 #[test]
@@ -429,25 +699,15 @@ fn timeout_and_output_budget_emit_real_resource_limit_evidence() {
 
 #[test]
 fn disabled_stream_limits_do_not_override_audit_output_budget() {
-    let Some(_) = kernel() else { return };
     for (stderr_max, script, expected_limit) in [
         ("0B", "printf '%2500s' x; printf '%2500s' x >&2", Some(4096)),
         ("1KiB", "printf '%1500s' x >&2", Some(1024)),
         ("0B", "printf 'out'; printf 'err' >&2", None),
     ] {
-        let fixture = Fixture::new();
-        fixture.profile(5000, 4096);
-        let base = include_str!("../../../profiles/python-code.toml");
-        let start = base.find("[resources]").unwrap();
-        let end = start + base[start..].find("[execution]").unwrap();
-        fs::write(
-            &fixture.profile,
-            format!(
-                "{}[resources]\nmode = \"external\"\nwall_time = \"unlimited\"\nstdout_max = \"0B\"\nstderr_max = {stderr_max:?}\n\n{}",
-                &base[..start], &base[end..]
-            ),
-        )
-        .unwrap();
+        let Some(fixture) = Fixture::external(stderr_max, false) else {
+            return;
+        };
+        fixture.limits.set((5000, 4096));
         let output = fixture.shell(script).output().unwrap();
         let events = fixture.events();
         launch_evidence(&events);

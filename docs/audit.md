@@ -66,6 +66,41 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。不提供 supervisor 的 SyscallDenied、broker 的 NestedBrokerRequest 或 Landlock ABI7 audit 扩展。
 
+## Linux 运行时拒绝审计
+
+`run --audit-log PATH` 在 profile 的 `audit.enabled` 和 `audit.record_denied` 同时开启时，记录入口命令被拒的规则来源，并默认尝试使用 Seccomp Notify。关闭任一项后，主日志仍记录任务状态和入口错误，`error` 字段可能包含规则来源及下标。此时不再通过 `audit_detail` 附加结构化的入口拒绝详情，也不启用 Seccomp Notify 监听器。未开启主审计、仅做 `check` 或策略不兼容时，不启用监听器。启动前无法安装监听器时，仍须成功安装原过滤器。
+
+> **启用前请注意任务中断风险。** Seccomp Notify 是 Linux 的系统调用通知机制。命中下表中指定拒绝规则时，内核暂停发起调用的线程，等待 HyperShell 的 `hs-denials` 监听线程应答 `EPERM`。切换到 Notify 后，监听器交接失败会阻止任务启动。运行中监听线程异常退出，或有待应答请求且约 250 毫秒没有处理进展时，HyperShell 会终止并回收当前任务。250 毫秒是故障检测窗口，任务退出还需要时间。
+
+**定时信号可能改变错误码。** 例如，程序只捕获 `PermissionError` 时，定时信号打断等待可能使它收到 `InterruptedError` 并退出。操作仍被阻止。HyperShell 在安装时探测内核能力，优先同时使用 `RESTART_BEFORE_RECV`（通知被接收前重启被打断的调用）和 `WAIT_KILLABLE_RECV`（接收后等待应答时忽略非致命信号）。仅支持后者或两者都不支持时，程序仍可能收到 `EINTR`。HyperShell 不修改程序的信号处理方式。
+
+启动时加 `--no-seccomp-notify` 可保留主审计和原有内核直接拒绝，但不再生成这些调用的拒绝明细。运行中无法切换。
+
+主日志仍使用上述六类事件。可选的 `audit_detail` 补充入口拒绝来源和规则下标（从零开始）、文件授权摘要、输出超限来源、准备和排队耗时及清理结果。输出限制同时命中多个边界时，来源可为空。若附加字段导致单行超限，优先写原事件。`SandboxStarted` 和 `SandboxExited` 的 `audit_detail.seccomp_notify` 给出请求和生效状态，后者还给出结束时的计数和异常。
+
+在 `PolicyApplied` 中，`audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `preparation.details.process_cleanup.session`。
+
+以下操作仅在原过滤器已判定返回 `EPERM` 时才交给监听器。允许规则、其它错误码和终止动作保持原样。
+
+| 类别 | 系统调用 |
+|---|---|
+| 会话与进程组 | setsid、setpgid |
+| 信号 | kill、tkill、tgkill、rt_sigqueueinfo、rt_tgsigqueueinfo、pidfd_send_signal |
+| 调度与限制 | sched_setparam、sched_setscheduler、sched_setaffinity、sched_setattr、prlimit64、setpriority、ioprio_set |
+| 套接字 | socket、socketpair |
+
+每次启动使用独立、受信且载荷不可写的日志目录。写入线程收到首条明细时，才在主日志旁以 0600 新建 `diagnostics.jsonl`。没有明细时不创建空文件，已有同名文件不追加也不覆盖。通过 `runtime_pid`、`job_id`、`policy_hash` 关联两路，序号分别计算。`decision` 的 `data` 记录 TID、可取得的 PID 和进程名、入口、系统调用、规则类别、目标参数和应答结果。进程名可能缺失或被进程自行更改。仅 `reply_status=sent` 表示内核接受了拒绝应答，不能由此推断程序如何处理该错误。
+
+`process_name` 是发起方名称，`target_process_name` 是可选的目标程序名。例如 Python 对 Bash 子进程调用 `setpgid` 被拒时，前者可为 `python3`，后者为 `bash`，`target.pid` 仍保留调用方传入的值。
+
+- `setsid`、`setpgid(0, …)` 等按调用语义指向自身时，复用发起方名称。
+- 指定正 PID 或 TID 时，监听线程在应答前从调用方的进程视图读取目标可执行文件名，以区分同一 PID 在 `exec` 前后的程序。即使重复记录被归并，每次这类拒绝仍会多一次 `readlink`。名称仅用于诊断，不参与策略判断。
+- 目标是进程组、用户、文件描述符或套接字时，省略该字段。读取失败时也省略，不用外层同号 PID 代替。
+
+首次命中立即入队。每 5 秒按线程、可取得的发起方和目标程序名、调用和目标归并，重复项的 `count` 只含新增次数。每个窗口保留 256 组，额外目标只计入 `overflow`，它已包含在 `sent` 和相应的 `count` 中。每次应答后立即计数，即使汇总尚未写入。退出时核对 `sent`、`written`、`unwritten`，另查 `cancelled`、`failed` 和 `error`。队列上限 512 条，明细文件上限 32 MiB。明细写入受阻时允许丢失并报告，主审计失败处理不变。汇总可减少写入量，无法省去每次拒绝的通知成本。
+
+外层拦截、文件挂载拒绝、未选中的系统调用及网关连接决策均不在该明细的覆盖范围。
+
 ## 受管代理结果
 
 Rust 代理的透传事件以 `method="CONNECT"` 和空 `url_path` 表示隧道。策略拒绝时，`target_ip` 在解析成功后记录解析地址；握手检查失败时记录策略允许的候选地址；成功连接后记录实际对端。允许事件的状态码为 200，受 `audit.record_allowed` 控制。拒绝事件的 `status_code` 为 0，不能用它推断客户端收到的 HTTP 状态。
