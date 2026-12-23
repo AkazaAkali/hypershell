@@ -5,7 +5,10 @@ const DOCUMENT_DOMAIN: &[u8] = b"hypershell/document_hash/v1";
 
 /// Hashes a complete declaration with the v1 document purpose prefix.
 pub fn document_hash(document: &PolicyDocumentV1) -> Result<String, serde_json::Error> {
-    let projection = serde_json::to_value(document)?;
+    let mut projection = serde_json::to_value(document)?;
+    // Preserve the v1 digest of unchanged declarations. This retired default
+    // is hash input only. New authorizations are hashed in allow_from_default.
+    projection["syscalls"]["session_control"] = Value::Bool(false);
     Ok(hash_document_projection(&projection))
 }
 

@@ -14,6 +14,7 @@ const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 
 pub(super) struct ChildFds<'a> {
+    pub supervisor: Option<(RawFd, &'a mut [libc::sock_filter])>,
     pub error_write: RawFd,
     pub ready_write: RawFd,
     pub go_read: RawFd,
@@ -41,6 +42,7 @@ pub(super) struct ChildView<'a> {
     pub seccomp: &'a [libc::sock_filter],
     pub stdio: Option<[RawFd; 3]>,
     pub terminal: bool,
+    pub private_session: bool,
     #[cfg(test)]
     pub test_unconfined: bool,
     pub inject_failure: Option<Stage>,
@@ -79,7 +81,7 @@ const SETUP_ORDER: [Stage; 17] = [
 /// All catchable kernel signals must have been blocked before the clone/fork.
 pub(super) unsafe fn run(
     view: &ChildView<'_>,
-    fds: ChildFds<'_>,
+    mut fds: ChildFds<'_>,
     parent_pid: libc::pid_t,
     parent_tid: libc::pid_t,
 ) -> ! {
@@ -143,7 +145,7 @@ pub(super) unsafe fn run(
                     }
                 }
                 Stage::ProcessGroup => {
-                    let result = if view.terminal {
+                    let result = if view.private_session {
                         libc::syscall(libc::SYS_setsid)
                     } else {
                         libc::syscall(libc::SYS_setpgid, 0, 0)
@@ -315,6 +317,15 @@ pub(super) unsafe fn run(
                         1 => {}
                         result if result < 0 => fail(fds.error_write, stage, errno()),
                         _ => fail(fds.error_write, stage, libc::EPERM),
+                    }
+                    if let Some((channel, guard)) = fds.supervisor.take() {
+                        let owner = libc::getpid();
+                        if let Err(error) = super::supervisor::enter(channel, parent_pid) {
+                            fail(fds.error_write, stage, error);
+                        }
+                        if let Err(error) = super::seccomp::bind_supervisor(guard, owner) {
+                            fail(fds.error_write, Stage::Seccomp, error);
+                        }
                     }
                 }
                 Stage::Landlock => {

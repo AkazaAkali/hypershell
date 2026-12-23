@@ -226,13 +226,8 @@ impl Backend for LinuxBackend {
             None => plan,
         };
         let mut plan = plan
-            .compile_enforcement(&self.probe)
+            .compile_for_stdio(&self.probe, job.interactive_stdio)
             .map_err(backend_error)?;
-        if job.interactive_stdio && plan.inherits_procfs() {
-            return Err(ExecutionError::Unsupported(
-                "inherited procfs requires noninteractive fixed-process-group cleanup".into(),
-            ));
-        }
         let controls: BTreeMap<_, _> = self.probe_for_policy(&job.snapshot)?.controls;
         let mut details = json!(plan.enforcement_report());
         if job.python.is_some() {

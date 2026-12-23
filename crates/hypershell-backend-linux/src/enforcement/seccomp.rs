@@ -146,11 +146,56 @@ pub(super) fn compile(
     }
 }
 
-/// Extend the same parent-compiled filter to protect the trusted template.
-/// The clone must not signal its unconfined parent. Resource controls already
-/// allow only the calling task, covering every Runtime and template thread.
-#[cfg(test)]
-fn protect_process(program: &mut Vec<libc::sock_filter>, pid: u32) -> Result<(), LaunchError> {
+// The supervisor PID only exists after clone. Build its short signal guard
+// in the parent, then bind the four argument comparisons in the child's copy.
+pub(super) fn supervisor_guard(action: Action) -> Result<Vec<libc::sock_filter>, LaunchError> {
+    let mut guard = vec![instruction(LOAD, 0, 0, 0), instruction(RETURN, 0, 0, ALLOW)];
+    protect_process(&mut guard, i32::MAX as u32, deny_action(action))?;
+    Ok(guard)
+}
+
+pub(super) fn bind_supervisor(guard: &mut [libc::sock_filter], pid: i32) -> Result<(), i32> {
+    let mut bound = 0;
+    for op in guard
+        .iter_mut()
+        .filter(|op| op.code == EQUAL && op.k == i32::MAX as u32)
+    {
+        op.k = pid as u32;
+        bound += 1;
+    }
+    if bound != 4 || pid <= 1 {
+        return Err(libc::EINVAL);
+    }
+    let program = libc::sock_fprog {
+        len: guard.len() as u16,
+        filter: guard.as_mut_ptr(),
+    };
+    if unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            0,
+            &program,
+        )
+    } < 0
+    {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    Ok(())
+}
+
+fn deny_action(action: Action) -> u32 {
+    match action {
+        Action::Errno => DENY,
+        Action::KillProcess => KILL,
+    }
+}
+
+fn protect_process(
+    program: &mut Vec<libc::sock_filter>,
+    pid: u32,
+    ordinary_action: u32,
+) -> Result<(), LaunchError> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(LaunchError::InvalidPlan(
             "invalid protected template PID".into(),
@@ -164,14 +209,6 @@ fn protect_process(program: &mut Vec<libc::sock_filter>, pid: u32) -> Result<(),
             "invalid compiled filter terminator".into(),
         ));
     }
-    // The ordinary EPERM action occurs only in errno plans and every valid
-    // plan has unconditional ordinary denies. Guard and compatibility returns
-    // use different encodings and cannot influence the decision.
-    let ordinary_action = if program.iter().any(|op| op.code == RETURN && op.k == DENY) {
-        DENY
-    } else {
-        KILL
-    };
     program.truncate(program.len() - 1);
     let first = program.len();
     for number in [
@@ -216,14 +253,8 @@ fn build_with_plan(
     deny_unknown_syscalls(&mut program, abi);
 
     let mut ordinary_denials = plan.denied_numbers(abi);
-    // An interactive payload already belongs to a private session. Kernel
-    // setpgid checks prevent joining any group outside that session; setsid
-    // stays forbidden, so foreground/background job control cannot escape —
-    // unless the policy declares [syscalls] session_control for a payload
-    // that supervises services in their own sessions (denied_numbers lifts
-    // the unconditional rule; pid namespaces and the cgroup still bound the
-    // descendants).
-    if !interactive {
+    // Only a leased terminal implicitly grants job control. Job restrictions win.
+    if !plan.session_allowed("setpgid", interactive) {
         ordinary_denials.insert(libc::SYS_setpgid as u32);
     }
     if needs_truncate_compensation {
@@ -381,11 +412,7 @@ fn build_with_plan(
     {
         deny_syscall(&mut program, number, NO_SYSCALL);
     }
-    let ordinary_action = match plan.action() {
-        Action::Errno => DENY,
-        Action::KillProcess => KILL,
-    };
-    encode_ordinary_action(&mut program, ordinary_action);
+    encode_ordinary_action(&mut program, deny_action(plan.action()));
     program.push(instruction(RETURN, 0, 0, ALLOW));
     program
 }
@@ -769,7 +796,10 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(compile(&original), compile(&explicit));
-        assert_eq!(original.rules_digest(), explicit.rules_digest());
+        assert_eq!(
+            original.effective_digest(false),
+            explicit.effective_digest(false)
+        );
     }
 
     #[test]
@@ -916,7 +946,7 @@ mod tests {
     #[test]
     fn clone_filter_protects_template_and_runtime_with_high_word_aliases() {
         let mut program = build(NetMode::None, UnixMode::Deny, 3, 4242);
-        protect_process(&mut program, 4343).unwrap();
+        protect_process(&mut program, 4343, DENY).unwrap();
         for target in [4242, 4343] {
             for high in [0, 1, u32::MAX] {
                 let args = [(u64::from(high) << 32) | target, 1, 0, 0, 0, 0];
@@ -937,7 +967,7 @@ mod tests {
         );
         assert_eq!(action(&program, libc::SYS_write, [0; 6]), ALLOW);
         assert!(program.len() < 4096);
-        assert!(protect_process(&mut program, 0).is_err());
+        assert!(protect_process(&mut program, 0, DENY).is_err());
     }
 
     #[test]
@@ -1394,7 +1424,7 @@ mod tests {
                     );
                 }
             }
-            protect_process(&mut program, 4343).unwrap();
+            protect_process(&mut program, 4343, expected).unwrap();
             assert_eq!(
                 action(&program, libc::SYS_kill, [4343, 0, 0, 0, 0, 0]),
                 expected
@@ -1574,9 +1604,77 @@ mod tests {
     }
 
     #[test]
-    fn session_control_lifts_the_unconditional_setsid_denial() {
+    fn effective_rules_follow_session_permissions() {
+        for preset in [Preset::AgentDefault, Preset::CodeExecution] {
+            for (kind, denied) in [(Action::Errno, DENY), (Action::KillProcess, KILL)] {
+                let mut digests = std::collections::BTreeSet::new();
+                for names in [
+                    vec![],
+                    vec!["setsid"],
+                    vec!["setpgid"],
+                    vec!["setsid", "setpgid"],
+                ] {
+                    let mut plan = SyscallPlan::new(preset, kind, Default::default());
+                    plan.set_linux_policy(&hypershell_policy::v1::LinuxSyscallPolicy {
+                        allow_from_default: names.iter().map(|s| (*s).to_owned()).collect(),
+                    })
+                    .unwrap();
+                    assert!(digests.insert(plan.effective_digest(false)));
+                    assert_ne!(plan.effective_digest(false), plan.effective_digest(true));
+                    for narrowed in [false, true] {
+                        if narrowed {
+                            plan.apply_job_additional_deny(
+                                &["setsid".into(), "setpgid".into()].into(),
+                            );
+                        }
+                        for interactive in [false, true] {
+                            let program = build_with_plan(
+                                NetMode::Host,
+                                UnixMode::Deny,
+                                false,
+                                4242,
+                                4243,
+                                interactive,
+                                &plan,
+                            );
+                            let report = plan.report_for_stdio(interactive);
+                            assert_eq!(
+                                report["effective_rules_digest"],
+                                plan.effective_digest(interactive)
+                            );
+                            for (name, nr) in
+                                [("setsid", libc::SYS_setsid), ("setpgid", libc::SYS_setpgid)]
+                            {
+                                let allowed = !narrowed
+                                    && (names.contains(&name)
+                                        || (interactive && name == "setpgid"));
+                                assert_eq!(
+                                    action(&program, nr, [0; 6]),
+                                    if allowed { ALLOW } else { denied }
+                                );
+                                assert_eq!(
+                                    report["rules"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .any(|r| r["name"] == name && r["action"] == "ALLOWED"),
+                                    allowed
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setsid_exception_preserves_other_boundary_rules() {
         let mut plan = SyscallPlan::default();
-        plan.set_session_control(true);
+        plan.set_linux_policy(&hypershell_policy::v1::LinuxSyscallPolicy {
+            allow_from_default: vec!["setsid".into()],
+        })
+        .unwrap();
         let program = build_with_plan(
             NetMode::Host,
             UnixMode::Deny,

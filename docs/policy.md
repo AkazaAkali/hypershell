@@ -15,7 +15,7 @@
 | `network.ingress_default` | 默认为 `deny`。Linux 与 Windows MXC 可设为 `allow`，分别开放宿主回环 TCP 和私有网络入站，出站规则不变。其他后端及 `auto` 拒绝 allow。Linux 需私有 PID 命名空间。MXC 代理必须显式设置 allow。有效策略见 `network_ingress` 和 MXC 的 `mxc_ingress`。共享网关被攻破可影响同一控制器下的所有代理任务。 |
 | `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。Windows MXC 默认 profile 离线，省略网络声明时开放宿主网络，非空白名单使用 PSEC 与共享网关的任务专用端口。透传要求全部为 `l4` 且 HTTP 规则为空。只有 linux.process 可选 mitmdump 或允许 Unix socket 客户端，其他后端要求 `proxy_backend = "rust"`、`unix_socket_clients = "deny"`。macOS 公共出站白名单仍未实现 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
-| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
+| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。非交互任务默认拒绝 `setsid` 和 `setpgid`。使用 `allow_from_default` 分别授权，其他限制继续生效。 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
 | `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
 | `backend.microvm` | 可省略。目前仅做声明校验 |
@@ -175,7 +175,7 @@ hostname = "agent-runner"
 
 `process_view = "inherit"` 让任务沿用外层 PID namespace 中的进程编号和视图。HyperShell 仍创建独立的用户和挂载 namespace。任务需要通过 `ps` 查询外层进程时，可在 `filesystem.read_only` 中授权 `/proc`。
 
-使用 `resources.mode = "external"` 且继承 PID 视图时，固定进程组清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)并关闭 `session_control`。将下例的隔离、只读授权和系统调用字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
+使用 `resources.mode = "external"` 且继承 PID 视图时，任务清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)。将下例的隔离和只读授权字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
 
 ```toml
 [isolation]
@@ -184,8 +184,6 @@ process_view = "inherit"
 [filesystem]
 read_only = ["/proc", "/usr", "/lib", "/bin", "/etc/ld.so.cache"]
 
-[syscalls]
-session_control = false
 
 [resources]
 mode = "external"
@@ -194,7 +192,7 @@ stdout_max = "1MiB"
 stderr_max = "1MiB"
 ```
 
-运行时核验 `/proc` 对应启动器的 PID namespace，固定来源，保留原有屏蔽挂载并递归设为只读。外层允许公开的进程编号和状态等信息仍可见。读取具体进程文件由内核按访问者和目标进程的权限核验。任务沿用启动器的会话并使用固定进程组。部署要求见[任务生命周期](lifecycle.md#准备启动和回收)。
+运行时核验 `/proc` 对应启动器的 PID namespace，固定来源，保留原有屏蔽挂载并递归设为只读。外层允许公开的进程编号和状态等信息仍可见。读取具体进程文件由内核按访问者和目标进程的权限核验。默认沿用启动器的会话并使用固定进程组。若显式授权会话或进程组变更，任务会使用独立监督进程。部署要求见[任务生命周期](lifecycle.md#准备启动和回收)。
 
 ## 任务绑定与收紧
 

@@ -85,7 +85,7 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 个性化副本以同名遮蔽内置模板；`profile list` 可见两者来源。
 
-**罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] session_control = true` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
+**罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] allow_from_default = ["setsid"]` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
 
 ### 沙箱保证的边界
 

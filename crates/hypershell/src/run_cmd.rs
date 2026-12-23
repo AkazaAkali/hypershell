@@ -584,11 +584,12 @@ fn run_job(
     };
     let mut deadline = None;
     let mut cancellation_requested = false;
+    let mut terminal_error = None;
     let mut started = false;
     let mut terminal_io = if interactive {
         TerminalIo::start()
     } else {
-        TerminalIo::disabled()
+        TerminalIo::default()
     };
     let result = loop {
         // started_pid is published only after the successful exec handshake.
@@ -609,8 +610,13 @@ fn run_job(
         // Pump unconditionally: the pump itself attaches the terminal handle
         // once the worker publishes it (is_live gates nothing here — gating
         // on it would never let the first attach happen).
-        if interactive {
-            terminal_io.pump(&handle, output)?;
+        if interactive && terminal_error.is_none() {
+            if let Err(error) = terminal_io.pump(&handle, output) {
+                // A closed outer TTY can fail the mirror while the shell is
+                // still reacting to HUP. Finish cleanup and the exit audit.
+                terminal_error = Some(error);
+                deadline.get_or_insert_with(|| Instant::now() + SIGNAL_GRACE);
+            }
         }
         let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
         for (bit, signal) in [
@@ -664,6 +670,9 @@ fn run_job(
     output.allow_signal_replay();
     error_output.allow_signal_replay();
     audit.exited(&job.snapshot, &result, timeout)?;
+    if let Some(error) = terminal_error {
+        return interrupt_status().ok_or(error);
+    }
     if result.enforcement_installed {
         if let Some(warnings) =
             result.enforcement.details["filesystem_devices"]["warnings"].as_array()
@@ -791,36 +800,24 @@ fn read_bounded_stdin() -> io::Result<Vec<u8>> {
 }
 
 /// Caller-side half of an interactive terminal job. While the job runs the
-/// caller's tty is switched to cbreak (unbuffered keys, no echo, signals
-/// intact), keyboard bytes are forwarded into the job's PTY, mirrored
+/// caller's tty forwards keyboard bytes into the job's PTY, mirrored
 /// output is written through, and the window size follows the caller's.
 const PENDING_INPUT_CAP: usize = hypershell_core::protocol::MAX_JOB_STDIN_BYTES;
 
+#[derive(Default)]
 struct TerminalIo {
     handle: Option<std::sync::Arc<dyn JobTerminal>>,
-    _tty: Option<TtyGuard>,
+    tty: Option<TtyGuard>,
     source: Option<StdinSource>,
     pending: Vec<u8>,
     window: (u16, u16),
 }
 
 impl TerminalIo {
-    fn disabled() -> Self {
-        Self {
-            handle: None,
-            _tty: None,
-            source: None,
-            pending: Vec::new(),
-            window: (0, 0),
-        }
-    }
     fn start() -> Self {
         Self {
-            handle: None,
-            _tty: TtyGuard::claim(libc::STDIN_FILENO),
             source: StdinSource::open(),
-            pending: Vec::new(),
-            window: (0, 0),
+            ..Self::default()
         }
     }
     fn is_live(&self) -> bool {
@@ -830,6 +827,10 @@ impl TerminalIo {
         if self.handle.is_none() {
             self.handle = handle.terminal();
             if self.handle.is_some() {
+                // Only take over keys when input can reach a real job PTY.
+                if self.source.is_some() {
+                    self.tty = TtyGuard::claim(libc::STDIN_FILENO);
+                }
                 self.refresh_window();
             }
         }
@@ -917,8 +918,7 @@ impl TerminalIo {
     }
 }
 
-/// Cbreak mode for the caller's tty: unbuffered keys without echo, signals
-/// left enabled so Ctrl-C keeps its launcher cancellation semantics.
+/// Restore the caller's terminal after forwarding keys to the private PTY.
 struct TtyGuard {
     fd: libc::c_int,
     saved: libc::termios,
@@ -937,8 +937,13 @@ impl TtyGuard {
             // would turn Enter into LF, which raw-mode TUIs do not bind as
             // submit), output stays byte-exact (OPOST/ONLCR would double
             // the CR of every mirrored TUI newline), and ^S/^Q reach the
-            // payload instead of pausing the caller's tty. ISIG stays on:
-            // Ctrl-C keeps its launcher cancellation semantics.
+            // payload instead of pausing the caller's tty. Let the private
+            // foreground group handle Ctrl-C and Ctrl-Z, not the launcher.
+            #[cfg(target_os = "linux")]
+            {
+                cbreak.c_cc[libc::VINTR] = libc::_POSIX_VDISABLE;
+                cbreak.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+            }
             cbreak.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR | libc::IXON);
             cbreak.c_oflag &= !libc::OPOST;
             cbreak.c_cc[libc::VMIN as usize] = 1;
