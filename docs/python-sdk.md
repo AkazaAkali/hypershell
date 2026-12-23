@@ -176,3 +176,8 @@ with Sandbox(profile="windows-network-proxy") as sandbox:
     result = sandbox.run([r"C:\Windows\System32\curl.exe", "-fsS", "https://example.com/"])
     print(result.exit_code)
 ```
+
+
+## 每次调用的资源限额
+
+例如 `sandbox.run(["echo", "ok"], max_memory_bytes=536870912, max_cpu_percent=1, max_processes=32)`。start 和 Executor 也支持这些参数。内存为正整数字节，CPU 为整机的 1–100%，进程数为 1–4294967294，默认分别为 2 GiB、50%、128。平台差异和配置上限见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

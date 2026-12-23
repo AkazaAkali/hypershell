@@ -58,11 +58,20 @@ def test_schema_fields_and_required_keys_match_serde(contract):
     assert any(run.get("credential_env") == "API_TOKEN" and "credential_ref" in run for run in job_runs)
     assert any("stream_output" not in run for run in job_runs)
     assert any(run.get("stream_output") is True for run in job_runs)
+    for key, maximum in (("max_memory_bytes", 2**64 - 1), ("max_cpu_percent", 100),
+                         ("max_processes", 2**32 - 2)):
+        assert any(key in run for run in job_runs)
+        assert any(key not in run for run in job_runs)
+        prop, nullable = definitions["job.run"]["properties"][key]["anyOf"]
+        assert nullable == {"type": "null"}
+        assert prop["type"] == "integer"
+        assert (prop["minimum"], prop["maximum"]) == (1, maximum)
     for sample in contract["requests"]:
         definition = definitions[sample["value"]["type"]]
         properties = set(definition["properties"])
         if sample["value"]["type"] == "job.run":
-            for key in ("stream_output", "credential_ref", "credential_env"):
+            for key in ("stream_output", "credential_ref", "credential_env",
+                        "max_memory_bytes", "max_cpu_percent", "max_processes"):
                 if key not in sample["value"]:
                     properties.remove(key)
         assert properties == set(sample["value"])

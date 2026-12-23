@@ -45,3 +45,8 @@ localhost_tcp_connect_ports = [8080]
 macOS 启动器支持捕获输出的新进程。Python Executor 的 Worker/Pool、交互式 PTY 和切换到其他 UID/GID 需要扩展启动器与任务生命周期管理。
 
 发布物需另外验证安装后的原生二进制和 SDK。构建与测试入口见[部署说明](deployment.md#native-macos-build)。
+
+
+## 每次调用的资源限额
+
+显式请求内存、CPU 或进程数限制会在启动前被拒绝（126）。省略时保持原行为。见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

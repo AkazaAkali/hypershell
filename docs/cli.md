@@ -81,3 +81,8 @@ hypershell run --profile windows-tool-execution --workspace 'C:\work' -- $powers
 ## Windows 网络 profile
 
 `hypershell profile init windows-network-proxy` 导出仅允许 example.com HTTPS 透传的模板。部署前修改 hosts 和 ports。`windows-network-host` 开放宿主网络。默认的 `windows-tool-execution` 保持离线。
+
+
+## 每次调用的资源限额
+
+例如 `hypershell run --max-memory-bytes 536870912 --max-cpu-percent 1 --max-processes 32 -- echo ok`。内存为正整数字节，CPU 为整机的 1–100%，进程数为 1–4294967294，默认分别为 2 GiB、50%、128。平台差异和配置上限见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

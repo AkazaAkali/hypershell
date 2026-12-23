@@ -36,6 +36,57 @@ use std::{
 /// output limit. Explicit smaller policy/job budgets take precedence.
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CPU_PERCENT: u64 = 50;
+pub const DEFAULT_MAX_PROCESSES: u64 = 128;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JobResourceLimits {
+    pub max_memory_bytes: Option<u64>,
+    pub max_cpu_percent: Option<u64>,
+    pub max_processes: Option<u64>,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct ResolvedResourceLimits {
+    pub max_memory_bytes: u64,
+    pub max_cpu_percent: u64,
+    pub max_processes: u32,
+}
+impl JobResourceLimits {
+    pub fn validate(self) -> Result<(), ExecutionError> {
+        if self.max_memory_bytes == Some(0) {
+            return Err(ExecutionError::Rejected(
+                "max_memory_bytes must be positive".into(),
+            ));
+        }
+        if self
+            .max_cpu_percent
+            .is_some_and(|v| !(1..=100).contains(&v))
+        {
+            return Err(ExecutionError::Rejected(
+                "max_cpu_percent must be 1..=100".into(),
+            ));
+        }
+        if self
+            .max_processes
+            .is_some_and(|v| v == 0 || v >= u32::MAX as u64)
+        {
+            return Err(ExecutionError::Rejected(
+                "max_processes must be 1..=4294967294".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn resolve(self) -> Result<ResolvedResourceLimits, ExecutionError> {
+        self.validate()?;
+        Ok(ResolvedResourceLimits {
+            max_memory_bytes: self.max_memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES),
+            max_cpu_percent: self.max_cpu_percent.unwrap_or(DEFAULT_MAX_CPU_PERCENT),
+            max_processes: self.max_processes.unwrap_or(DEFAULT_MAX_PROCESSES) as u32,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JobSpec {
     pub snapshot: Arc<PolicySnapshot>,
@@ -46,6 +97,7 @@ pub struct JobSpec {
     pub timeout: Option<Duration>,
     /// `None` inherits the policy limit or the capture safety budget.
     pub max_output_bytes: Option<u64>,
+    pub resources: JobResourceLimits,
     /// Allow non-consuming reads of captured output before completion.
     pub stream_output: bool,
     pub python: Option<PythonJob>,
@@ -73,6 +125,7 @@ impl JobSpec {
             env: BTreeMap::new(),
             timeout: None,
             max_output_bytes: None,
+            resources: Default::default(),
             stream_output: false,
             python: None,
             pool: None,
@@ -604,6 +657,7 @@ impl Runtime {
         purpose: PreparationPurpose,
         accepted: Instant,
     ) -> Result<Admission<'_>, ExecutionError> {
+        job.resources.validate()?;
         if job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
                 "reusable worker pools are deferred".into(),
@@ -970,5 +1024,31 @@ mod tests {
         ] {
             assert_eq!(reason.lifecycle_exit_code(), 125, "{reason:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn defaults_and_validation() {
+        let mut j = JobResourceLimits::default();
+        let r = j.resolve().unwrap();
+        assert_eq!(
+            (r.max_memory_bytes, r.max_cpu_percent, r.max_processes),
+            (2 << 30, 50, 128)
+        );
+        for v in [0, 1, 100, 101] {
+            j.max_cpu_percent = Some(v);
+            assert_eq!(j.validate().is_ok(), matches!(v, 1 | 100));
+        }
+        j.max_cpu_percent = None;
+        for v in [0, u32::MAX as u64] {
+            j.max_processes = Some(v);
+            assert!(j.validate().is_err());
+        }
+        j.max_processes = None;
+        j.max_memory_bytes = Some(0);
+        assert!(j.validate().is_err());
     }
 }

@@ -3,7 +3,8 @@
 use crate::{
     capabilities::{self, NetMode, ProbeReport},
     enforcement::{
-        LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec, Launcher, Stage,
+        CgroupResourceLimits, LaunchControl, LaunchError, LaunchPlan, LaunchReason, LaunchSpec,
+        Launcher, Stage,
     },
 };
 use hypershell_core::{
@@ -57,13 +58,20 @@ impl LinuxBackend {
         self
     }
 
-    fn validate_job(job: &JobSpec) -> Result<(), ExecutionError> {
+    fn validate_job(job: &JobSpec) -> Result<Option<CgroupResourceLimits>, ExecutionError> {
         if job.pool.is_some() {
             return Err(ExecutionError::Unsupported(
                 "reusable Python pools and warm templates are deferred".into(),
             ));
         }
-        Ok(())
+        CgroupResourceLimits::for_job(
+            &job.snapshot.declaration().resources,
+            job.resources,
+            job.snapshot
+                .task_policy()
+                .is_some_and(|task| task.pid_private),
+        )
+        .map_err(backend_error)
     }
 
     fn probe_options(&self, external_resources: bool) -> Result<BackendProbe, ExecutionError> {
@@ -183,17 +191,19 @@ impl Backend for LinuxBackend {
         // The grant cannot set PATH. Reuse candidate construction on a
         // disposable spec without probing executables or starting a proxy.
         let mut spec = LaunchSpec::new(job.argv.clone());
+        spec.resources = job.resources;
         spec.cwd = job.cwd.clone();
         spec.prepare_task_command(task).map_err(backend_error)?;
         Ok(())
     }
 
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
-        Self::validate_job(job)?;
+        let cgroup_limits = Self::validate_job(job)?;
         let mut spec = match &job.python {
             Some(python) => crate::worker::launch_spec(python).map_err(backend_error)?,
             None => LaunchSpec::new(job.argv.clone()),
         };
+        spec.resources = job.resources;
         spec.cwd = job.cwd.clone();
         spec.env = job.env.clone();
         spec.stdin = job.stdin.clone();
@@ -220,7 +230,8 @@ impl Backend for LinuxBackend {
             }
             spec.managed_network = Some(managed);
         }
-        let plan = LaunchPlan::prepare(Arc::clone(&job.snapshot), spec).map_err(backend_error)?;
+        let plan = LaunchPlan::prepare_with_limits(Arc::clone(&job.snapshot), spec, cgroup_limits)
+            .map_err(backend_error)?;
         let plan = match &job.python {
             Some(python) => plan.with_worker_packet(python).map_err(backend_error)?,
             None => plan,
@@ -416,6 +427,43 @@ fn network_error(error: hypershell_gateway::managed_proxy::NetworkError) -> Exec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_limits_are_rejected_before_proxy_allocation() {
+        use hypershell_core::policy::{CompileContext, PolicyCompiler};
+
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let context = CompileContext {
+            workspace: root.clone(),
+            job_scratch: root,
+            agent_root: Default::default(),
+            uid: unsafe { libc::geteuid() },
+        };
+        let snapshot = PolicyCompiler::new(None)
+            .compile_source(
+                "proxy-limits",
+                include_str!("../../../tests/linux-network-proxy-local.toml"),
+                &context,
+                None,
+            )
+            .unwrap();
+        assert!(!snapshot
+            .declaration()
+            .network
+            .as_ref()
+            .unwrap()
+            .is_offline());
+        let backend = LinuxBackend::new().unwrap();
+        let mut job = JobSpec::new(Arc::new(snapshot), ["/bin/true"]);
+        job.resources.max_memory_bytes = Some(1);
+        // A proxy container ID is allocated immediately before proxy setup.
+        let next_id = NEXT_JOB_ID.load(Ordering::Relaxed);
+        assert!(
+            matches!(backend.prepare(&job), Err(ExecutionError::Rejected(message))
+            if message.contains("max_memory_bytes"))
+        );
+        assert_eq!(NEXT_JOB_ID.load(Ordering::Relaxed), next_id);
+    }
 
     #[test]
     fn probe_resource_mode_preserves_observations_and_required_controls() {

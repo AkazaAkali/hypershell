@@ -37,6 +37,13 @@ class SeatbeltTests(unittest.TestCase):
             timeout=10,
         )
 
+    def test_explicit_job_limits_are_unsupported(self):
+        for flag in ("--max-memory-bytes", "--max-cpu-percent", "--max-processes"):
+            with self.subTest(flag=flag):
+                result = self.cli("run", flag, "1", "--", "/usr/bin/touch", "unexpected")
+                self.assertEqual(result.returncode, 126, result.stderr)
+                self.assertFalse((self.root / "unexpected").exists())
+
     def profile(self):
         # Required controls and explicit field semantics are separate gates.
         # Use a valid declaration with no required-controls override to prove

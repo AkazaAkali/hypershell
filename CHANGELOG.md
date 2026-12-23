@@ -4,6 +4,10 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Added per-call --max-memory-bytes, --max-cpu-percent and --max-processes and corresponding SDK and job.run fields. Windows now defaults to 2 GiB, 50% of machine CPU and 128 processes. Reinstall Legacy with the matching release because older brokers reject these fields.
+- Linux required mode with `devices_default = "allow"` now mounts `/dev/shm` as a separate tmpfs sized to the effective job memory limit. This affects bundled Linux profiles using required mode.
+- Linux required cgroups now use the stricter of each profile limit and default when omitted. Explicit values may use the full profile allowance. OOM kills no longer target the whole group. Only a main command killed by SIGKILL with a recorded OOM kill reports Oom. Linux external mode and macOS reject explicit limits.
+
 - Linux, Windows and macOS profiles now accept `wall_time = "unlimited"`. Both Linux resource modes support it. Compatible profiles with `runtime.backend = "auto"` also accept it. Replace `wall_time = "0s"` in existing Linux `external` profiles before upgrading. Zero durations now fail validation. The bundled Linux `agent-base`, `hermes`, `jiuwenswarm` and `openclaw` profiles no longer set a runtime deadline. Per-job timeouts and output limits still apply.
 - Windows MXC now enforces the bundled profiles' 120-second deadline even when no Job timeout is specified. A timeout during execution returns 124. Requesting a longer Job timeout returns 126 before launch. Use a custom profile with a longer `wall_time` or `"unlimited"` for longer jobs.
 - Windows Legacy requires a matching installer registration. The 572-second workspace admission limit still applies to unlimited registrations. Queue rejections now report the reason and time spent waiting, and an active job in another workspace no longer causes a spurious cleanup failure for a timed-out waiter.

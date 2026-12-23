@@ -317,3 +317,28 @@ fn removed_approval_messages_are_unknown() {
     let approve = json!({"id": 2, "type": "job.approve", "approval_id": "x"});
     assert!(serde_json::from_value::<Request>(approve).is_err());
 }
+
+#[test]
+fn invalid_resources_never_reach_prepare() {
+    let fixture = Fixture::new(true);
+    let (instance, generation) = fixture.register();
+    for (name, value) in [
+        ("max_memory_bytes", 0),
+        ("max_cpu_percent", 0),
+        ("max_cpu_percent", 101),
+        ("max_processes", 0),
+    ] {
+        let mut request = json!({"type":"job.run","instance_id":instance,"generation":generation,"argv":["/bin/true"]});
+        request[name] = json!(value);
+        fixture.send(request);
+        assert_eq!(fixture.prepared(), 0);
+    }
+    for (i, percent) in [None, Some(1), Some(100)].into_iter().enumerate() {
+        let mut request = json!({"type":"job.run","instance_id":instance,"generation":generation,"argv":["/bin/true"]});
+        if let Some(value) = percent {
+            request["max_cpu_percent"] = json!(value);
+        }
+        fixture.send(request);
+        assert_eq!(fixture.prepared(), i + 1);
+    }
+}

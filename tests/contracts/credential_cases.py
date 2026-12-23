@@ -79,6 +79,8 @@ class CredentialCases:
                         dict(env={"API_TOKEN": "conflict"}),
                         dict(env={"api_token": "conflict"}),
                         dict(credential_env="PATH"), dict(timeout_ms=0),
+                        dict(max_cpu_percent=101), dict(max_processes=0), dict(max_memory_bytes=0),
+                        dict(max_memory_bytes=1),
                         dict(argv=[""]), dict(argv=["/bin/sh", "\0"])):
             with self.subTest(changes=changes):
                 self.assertEqual(self.ask("job.run", **dict(self.job, **changes))["type"], "error")

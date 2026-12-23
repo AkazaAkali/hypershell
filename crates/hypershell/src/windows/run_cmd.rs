@@ -161,6 +161,7 @@ pub fn run(
     };
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
+    job.resources = options.resources;
     job.max_output_bytes = options.max_output_bytes;
     if stdin {
         const LIMIT: usize = 1024 * 1024;

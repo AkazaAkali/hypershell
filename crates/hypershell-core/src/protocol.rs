@@ -91,12 +91,12 @@ pub struct Request {
 // Each request declares its wire name and whether it is implemented/advertised.
 // Adding a variant also requires a handler through Controller's exhaustive match.
 macro_rules! messages {
-    ($($variant:ident($wire:literal, $advertised:literal) { $($fields:tt)* }),* $(,)?) => {
+    ($($variant:ident($wire:literal, $advertised:literal) $body:tt),* $(,)?) => {
         /// Client input, never a trusted compiled policy or execution plan.
         #[derive(Clone, Debug, Deserialize, Serialize)]
         #[serde(tag = "type", deny_unknown_fields)]
         pub enum Message {
-            $(#[serde(rename = $wire)] $variant { $($fields)* }),*
+            $(#[serde(rename = $wire)] $variant $body),*
         }
         impl Message {
             const METHODS: &'static [(&'static str, bool)] = &[$(($wire, $advertised)),*];
@@ -116,6 +116,59 @@ fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<s
     Box::<str>::deserialize(d).map(Some)
 }
 
+/// Boxed as a unit so small requests such as job.output stay compact.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRun {
+    pub instance_id: String,
+    pub generation: u64,
+    #[serde(default)]
+    pub restrictions: crate::policy::JobRestrictions,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub credential_ref: Option<Box<str>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub credential_env: Option<Box<str>>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub call: Option<String>,
+    #[serde(default)]
+    pub args: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_percent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_processes: Option<u64>,
+    // Older proto=3 services reject unknown fields, even when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_output: bool,
+    #[serde(default)]
+    pub stdin: Option<String>,
+}
+
 messages! {
     Hello("hello", false) { proto: u32 },
     PolicyRegister("policy.register", true) {
@@ -129,42 +182,7 @@ messages! {
         agent_root: Option<PathBuf>,
     },
     PolicyForget("policy.forget", true) { instance_id: String, generation: u64 },
-    JobRun("job.run", true) {
-        instance_id: String,
-        generation: u64,
-        #[serde(default)]
-        // Keep large job.run payloads out of each short job.output request.
-        restrictions: Box<crate::policy::JobRestrictions>,
-        #[serde(default)]
-        argv: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_string")]
-        credential_ref: Option<Box<str>>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_string")]
-        credential_env: Option<Box<str>>,
-        #[serde(default)]
-        code: Option<String>,
-        #[serde(default)]
-        path: Option<PathBuf>,
-        #[serde(default)]
-        call: Option<String>,
-        #[serde(default)]
-        args: Option<Box<serde_json::Map<String, serde_json::Value>>>,
-        #[serde(default)]
-        pool: Option<String>,
-        #[serde(default)]
-        cwd: Option<PathBuf>,
-        #[serde(default)]
-        env: Option<Box<BTreeMap<String, String>>>,
-        #[serde(default)]
-        timeout_ms: Option<u64>,
-        #[serde(default)]
-        max_output_bytes: Option<u64>,
-        // Older proto=3 services reject unknown fields, even when false.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        stream_output: bool,
-        #[serde(default)]
-        stdin: Option<String>,
-    },
+    JobRun("job.run", true) (Box<JobRun>),
     JobOutput("job.output", true) {
         job_id: String,
         #[serde(default)]
@@ -485,7 +503,7 @@ mod tests {
             json!({"type":"policy.register"}),
             json!({"type":"policy.forget","instance_id":"instance","generation":2}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"]}),
-            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"],"stream_output":true}),
+            json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/echo","ok"],"stream_output":true,"max_memory_bytes":4096,"max_cpu_percent":100,"max_processes":1}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],
                 "credential_ref":"sk-tool-0123456789abcdef0123456789abcdef"}),
             json!({"type":"job.run","instance_id":"instance","generation":2,"argv":["/bin/true"],
@@ -516,7 +534,14 @@ mod tests {
             assert_eq!(output["type"], input["type"]);
             assert_eq!(output["id"], 9);
             if input["type"] == "job.run" {
-                for field in ["stream_output", "credential_ref", "credential_env"] {
+                for field in [
+                    "stream_output",
+                    "credential_ref",
+                    "credential_env",
+                    "max_memory_bytes",
+                    "max_cpu_percent",
+                    "max_processes",
+                ] {
                     assert_eq!(output.get(field), input.get(field));
                 }
             }
@@ -526,17 +551,17 @@ mod tests {
             "env":{"LANG":"C"},"cwd":"/tmp","timeout_ms":4,"max_output_bytes":5,"stdin":"aGk="
         }))
         .unwrap();
-        let Message::JobRun {
+        let Message::JobRun(job) = request.message else {
+            panic!("unexpected request variant");
+        };
+        let JobRun {
             env,
             cwd,
             timeout_ms,
             max_output_bytes,
             stdin,
             ..
-        } = request.message
-        else {
-            panic!("unexpected request variant");
-        };
+        } = *job;
         assert_eq!(env.unwrap()["LANG"], "C");
         assert_eq!(cwd.unwrap(), PathBuf::from("/tmp"));
         assert_eq!(timeout_ms, Some(4));

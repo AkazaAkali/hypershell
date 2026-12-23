@@ -13,7 +13,7 @@ use crate::{
         PolicyDeclaration, PolicyError, DEFAULT_PROFILE,
     },
     protocol::{
-        write_frame, Message, Request, Response, MAX_JOB_OUTPUT_BYTES, MAX_JOB_STDIN_BYTES,
+        write_frame, JobRun, Message, Request, Response, MAX_JOB_OUTPUT_BYTES, MAX_JOB_STDIN_BYTES,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -73,6 +73,7 @@ struct RunRequest {
     stdin: Option<Vec<u8>>,
     timeout_ms: Option<u64>,
     max_output_bytes: Option<u64>,
+    resources: crate::execution::JobResourceLimits,
     stream_output: bool,
 }
 
@@ -159,53 +160,55 @@ impl Controller {
                 instance_id,
                 generation,
             } => self.forget_policy(id, &instance_id, generation),
-            Message::JobRun {
-                instance_id,
-                generation,
-                restrictions,
-                argv,
-                credential_ref,
-                credential_env,
-                code,
-                path,
-                call,
-                args,
-                pool,
-                cwd,
-                env,
-                stdin,
-                timeout_ms,
-                max_output_bytes,
-                stream_output,
-            } => {
+            Message::JobRun(job) => {
+                let JobRun {
+                    instance_id,
+                    generation,
+                    restrictions,
+                    argv,
+                    credential_ref,
+                    credential_env,
+                    code,
+                    path,
+                    call,
+                    args,
+                    pool,
+                    cwd,
+                    env,
+                    stdin,
+                    timeout_ms,
+                    max_output_bytes,
+                    max_memory_bytes,
+                    max_cpu_percent,
+                    max_processes,
+                    stream_output,
+                } = *job;
                 let stdin = match decode_stdin(stdin) {
                     Ok(stdin) => stdin,
                     Err(message) => return invalid(id, &message),
                 };
-                match python_job(
-                    &argv,
-                    code,
-                    path,
-                    call,
-                    args.map(|args| *args),
-                    pool.as_deref(),
-                ) {
+                match python_job(&argv, code, path, call, args, pool.as_deref()) {
                     Ok(python) => self.run(
                         id,
                         RunRequest {
                             instance_id,
                             generation,
-                            restrictions: *restrictions,
+                            restrictions,
                             argv,
                             credential_ref,
                             credential_env,
                             python,
                             pool,
                             cwd,
-                            env: env.map(|entries| *entries),
+                            env,
                             stdin,
                             timeout_ms,
                             max_output_bytes,
+                            resources: crate::execution::JobResourceLimits {
+                                max_memory_bytes,
+                                max_cpu_percent,
+                                max_processes,
+                            },
                             stream_output,
                         },
                     ),
@@ -335,6 +338,7 @@ impl Controller {
         spec.pool = request.pool;
         spec.stdin = request.stdin;
         spec.timeout = request.timeout_ms.map(Duration::from_millis);
+        spec.resources = request.resources;
         spec.max_output_bytes = Some(max_output_bytes);
         spec.stream_output = request.stream_output;
         if let Some(reference) = request.credential_ref.as_deref() {

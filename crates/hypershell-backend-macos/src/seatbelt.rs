@@ -73,6 +73,11 @@ pub(super) struct LaunchPlan {
 
 impl LaunchPlan {
     pub(super) fn prepare(job: &JobSpec, launcher: Arc<Launcher>) -> Result<Self, ExecutionError> {
+        if job.resources != Default::default() {
+            return Err(ExecutionError::Unsupported(
+                "Seatbelt cannot enforce per-job resource limits".into(),
+            ));
+        }
         let snapshot = &job.snapshot;
         let document = snapshot.declaration();
         // The v1 isolation fields are explicit requirements, including when

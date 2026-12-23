@@ -715,8 +715,133 @@ assert requests.post(url,timeout=12).status_code==403
                 + "-Uri https://$targetHost/; exit 42 } catch {}\nexit 0", use_sdk, target)
 
 
+def verify_limit_reports(runtime, workspace, selector, shell):
+    from hypershell.client import Client
+
+    with Client(binary=runtime) as client:
+        policy = client.request("policy.register", profile=selector, workspace=str(workspace))
+        hashes = set()
+        defaults = dict(max_memory_bytes=2 << 30, max_cpu_percent=50, max_processes=128)
+        for overrides in ({}, {"max_processes": 1, "max_memory_bytes": (512 << 20) + 1}):
+            started = client.request(
+                "job.run", instance_id=policy["instance_id"], generation=policy["generation"],
+                argv=[*shell, "exit 0"], cwd=str(workspace), **overrides,
+            )
+            budget = started["enforcement"]["details"]["resource_budget"]
+            expected = {**defaults, **overrides}
+            if overrides:
+                expected["max_memory_bytes"] = 512 << 20
+            if budget["resources"] != expected:
+                raise RuntimeError(f"unexpected Windows limits {budget}")
+            hashes.add(started["policy_hash"])
+            if wait_job(client, started["job_id"]).exit_code:
+                raise RuntimeError("limited job failed")
+        if len(hashes) != 2:
+            raise RuntimeError("policy hash omitted resource limits")
+
+
+def verify_resource_limits(cli, workspace, shell):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(script, *options):
+        result = subprocess.run(
+            [*cli, *options, "--", *shell, "$ErrorActionPreference='Stop';" + script],
+            cwd=workspace, capture_output=True, timeout=90,
+        )
+        if result.returncode:
+            raise RuntimeError(f"resource test failed ({result.returncode}) {result.stderr!r}")
+        return result.stdout.strip()
+
+    memory = """
+    $m = [Runtime.InteropServices.Marshal]
+    $first = $m::AllocHGlobal(240MB)
+    try { $extra = $m::AllocHGlobal(320MB); exit 21 }
+    catch [OutOfMemoryException] { [Console]::Write('x' * 65536) }
+    $m::FreeHGlobal($first)
+    $again = $m::AllocHGlobal(240MB)
+    $m::FreeHGlobal($again)
+    """
+    if run(memory, "--max-memory-bytes", str((512 << 20) + 1)) != b"x" * 65536:
+        raise RuntimeError("incomplete relay after memory exhaustion")
+
+    # The two allocations each fit alone. Hold the child's commit until
+    # the parent confirms the aggregate cap, then reclaim its memory.
+    aggregate = r"""
+    $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\powershell.exe",
+        '-NoProfile -Command $a=[Runtime.InteropServices.Marshal]::AllocHGlobal(280MB); [Console]::WriteLine(1); [Console]::ReadLine()')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::Start($info)
+    if ($child.StandardOutput.ReadLine() -ne '1') { exit 24 }
+    $m = [Runtime.InteropServices.Marshal]
+    try { $a = $m::AllocHGlobal(280MB); exit 25 }
+    catch [OutOfMemoryException] { if ($child.HasExited) { exit 26 } }
+    $child.StandardInput.Close()
+    $child.WaitForExit()
+    if ($child.ExitCode) { exit 27 }
+    $a = $m::AllocHGlobal(280MB)
+    $m::FreeHGlobal($a)
+    """
+    run(aggregate, "--max-memory-bytes", str(512 << 20))
+
+    processes = """
+    function Start-ChildProcess {
+        $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME\\powershell.exe",
+            '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 2')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        [Diagnostics.Process]::Start($info)
+    }
+    $p = Start-ChildProcess
+    try { $q = Start-ChildProcess; if ($q) { exit 22 } }
+    catch [System.Management.Automation.MethodInvocationException] {}
+    $p.WaitForExit()
+    if ($p.ExitCode) { exit 23 }
+    $q = Start-ChildProcess
+    $q.WaitForExit()
+    exit $q.ExitCode
+    """
+    with ThreadPoolExecutor(2) as pool:
+        limited = pool.submit(run, processes, "--max-processes", "2")
+        single = pool.submit(run, "Write-Output single", "--max-processes", "1")
+        limited.result()
+        if single.result() != b"single":
+            raise RuntimeError("one-process job failed")
+
+    # One PowerShell runspace per logical processor. Measure process CPU,
+    # excluding startup, and normalize by wall time and machine size.
+    busy = """
+    $n = [Environment]::ProcessorCount
+    $workers = 1..$n | ForEach-Object {
+        $w = [PowerShell]::Create()
+        [void]$w.AddScript('while ($true) { [Threading.Thread]::SpinWait(10000) }')
+        [void]$w.BeginInvoke()
+        $w
+    }
+    Start-Sleep -Seconds 1
+    $p = [Diagnostics.Process]::GetCurrentProcess()
+    $start = $p.TotalProcessorTime
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 5
+    $used = ($p.TotalProcessorTime - $start).TotalSeconds
+    $share = 100 * $used / $clock.Elapsed.TotalSeconds / $n
+    foreach ($w in $workers) { $w.Stop(); $w.Dispose() }
+    [Console]::Write([int]$share)
+    """
+    for percent in (10, 50, None):
+        options = [] if percent is None else ["--max-cpu-percent", str(percent)]
+        observed = int(run(busy, *options))
+        expected = percent or 50
+        if not expected * 0.6 <= observed <= expected * 1.25 + 2:
+            raise RuntimeError(f"CPU {observed}% outside tolerance for {expected}%")
+    print("PASS: Windows per-job resource limits")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resource-limits", action="store_true", help="test workload resource limits")
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--profile", help="run every common case explicitly with this profile")
     parser.add_argument("--powershell", type=Path,
@@ -795,6 +920,10 @@ def main() -> int:
         if baseline.returncode != 19:
             parser.exit(2, "UNVERIFIED: host fixture must be readable from the same cwd\n")
         cli = [str(runtime), "run", "--workspace", str(workspace)]
+        if args.resource_limits:
+            verify_resource_limits([*cli, *explicit], workspace, shell)
+            if args.sdk and not profile.is_file():
+                verify_limit_reports(runtime, workspace, selector, shell)
         for mode, profile_args in variants:
             (workspace / "result.txt").unlink()
             sandbox = subprocess.run(

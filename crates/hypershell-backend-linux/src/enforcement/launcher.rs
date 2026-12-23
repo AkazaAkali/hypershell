@@ -226,12 +226,12 @@ fn run_plan(
         if let Ok(outcome) = &mut result {
             outcome.cgroup_stats = Some(events);
             if events.memory_oom_kill > 0
-                && !matches!(
+                && matches!(
                     outcome.reason,
-                    LaunchReason::TimedOut
-                        | LaunchReason::OutputLimit
-                        | LaunchReason::Killed
-                        | LaunchReason::Revoked
+                    LaunchReason::Signaled {
+                        signal: libc::SIGKILL,
+                        ..
+                    }
                 )
             {
                 outcome.reason = LaunchReason::Oom;

@@ -117,6 +117,7 @@ def _timeout_ms(value):
 
 
 def _job_fields(*, cwd=None, env=None, timeout=None, max_output_bytes=None,
+                max_memory_bytes=None, max_cpu_percent=None, max_processes=None,
                 filesystem=None, capability_drop=None, additional_deny=None, stdin=None):
     timeout_ms = _timeout_ms(timeout)
     if max_output_bytes is not None:
@@ -146,6 +147,15 @@ def _job_fields(*, cwd=None, env=None, timeout=None, max_output_bytes=None,
         fields["restrictions"] = restrictions
     if timeout_ms is not None:
         fields["timeout_ms"] = timeout_ms
+    for name, value, ceiling in (
+        ("max_memory_bytes", max_memory_bytes, U64_MAX),
+        ("max_cpu_percent", max_cpu_percent, 100),
+        ("max_processes", max_processes, 2**32 - 2),
+    ):
+        if value is not None:
+            if _positive(value, name) > ceiling:
+                raise ValueError(f"{name} cannot exceed {ceiling}")
+            fields[name] = value
     if max_output_bytes is not None:
         fields["max_output_bytes"] = max_output_bytes
     if stdin is not None:
@@ -245,11 +255,13 @@ class Sandbox:
         return self._start_job(_command_fields(argv, **options), stream_output=True)
 
     def run(self, argv, *, cwd=None, env=None, timeout=None, max_output_bytes=None,
+            max_memory_bytes=None, max_cpu_percent=None, max_processes=None,
             filesystem=None, capability_drop=None, additional_deny=None, stdin=None,
             on_output=None):
         """Wait for a command, optionally calling on_output(stream, data) as bytes arrive."""
         fields = _command_fields(
             argv, cwd=cwd, env=env, timeout=timeout, max_output_bytes=max_output_bytes,
+            max_memory_bytes=max_memory_bytes, max_cpu_percent=max_cpu_percent, max_processes=max_processes,
             filesystem=filesystem, capability_drop=capability_drop,
             additional_deny=additional_deny, stdin=stdin,
         )
