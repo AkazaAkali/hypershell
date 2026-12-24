@@ -11,7 +11,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Component, Path, Prefix},
+    path::{Component, Path, PathBuf, Prefix},
     ptr::{null, null_mut},
     time::Duration,
 };
@@ -30,8 +30,9 @@ use windows_sys::Win32::{
         Pipes::CreatePipe,
         Threading::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, QueryFullProcessImageNameW,
+            ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED,
             CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
             PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -74,9 +75,9 @@ pub(crate) fn private_environment(
 }
 
 /// Extend a private launch environment using the pinned Git installation and
-/// the exact pinned caller workspace from the trusted registration receipt.
+/// the caller workspace pinned for this job.
 #[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn add_registered_git_environment(
+pub(crate) fn add_git_environment(
     values: &mut Vec<(OsString, OsString)>,
     system_root: &Path,
     git_root: &Path,
@@ -234,6 +235,14 @@ pub(crate) struct StartedProcess {
 }
 
 impl StartedProcess {
+    #[cfg(test)]
+    pub(crate) fn from_test_child(child: &std::process::Child) -> io::Result<Self> {
+        Ok(Self {
+            process: child.as_handle().try_clone_to_owned()?,
+            pid: child.id(),
+        })
+    }
+
     pub(crate) fn id(&self) -> u32 {
         self.pid
     }
@@ -360,6 +369,7 @@ pub(crate) fn start(
                 "Windows did not enroll the suspended process in its Legacy Job",
             ));
         }
+        verify_suspended_image(process.as_handle(), launch.program)?;
         // SAFETY: newly created initial thread; membership was just verified.
         match unsafe { ResumeThread(thread.as_raw_handle()) } {
             1 => Ok(()),
@@ -380,6 +390,25 @@ pub(crate) fn start(
         process,
         pid: info.dwProcessId,
     })
+}
+
+fn verify_suspended_image(process: BorrowedHandle<'_>, expected: &Path) -> io::Result<()> {
+    let mut buffer = vec![0u16; 32768];
+    let mut size = buffer.len() as u32;
+    // SAFETY: process is the suspended child handle; buffer is writable.
+    if unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let actual = PathBuf::from(OsString::from_wide(&buffer[..size as usize]));
+    if !crate::legacy_file_plan::same_local_path(&actual, expected)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy suspended process image does not match the pinned executable",
+        ));
+    }
+    Ok(())
 }
 
 fn owned_handle(handle: HANDLE) -> Option<OwnedHandle> {
@@ -718,7 +747,7 @@ mod tests {
 
     #[cfg(feature = "legacy-dev-trial")]
     #[test]
-    fn registered_git_environment_scopes_the_exception_and_search_path() {
+    fn git_environment_scopes_the_exception_and_search_path() {
         let system = Path::new(r"C:\Windows");
         let git = Path::new(r"C:\Program Files\Git");
         let bash = git.join(r"usr\bin\bash.exe");
@@ -726,7 +755,7 @@ mod tests {
         let workspace = Path::new(r"\\?\C:\Projects\工作区;second=value");
         for program in [&bash, &git_program] {
             let mut pairs = private_environment(system, Path::new(r"C:\scratch")).unwrap();
-            add_registered_git_environment(&mut pairs, system, git, program, workspace).unwrap();
+            add_git_environment(&mut pairs, system, git, program, workspace).unwrap();
             let get = |key: &str| {
                 pairs
                     .iter()

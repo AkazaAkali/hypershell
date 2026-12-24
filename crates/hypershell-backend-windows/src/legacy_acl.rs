@@ -37,7 +37,8 @@ use windows_sys::Win32::{
     },
 };
 
-pub(crate) const MAX_TARGETS: usize = 64;
+pub(crate) const MAX_TARGETS: usize = 16_384;
+pub(crate) const ACL_BATCH: usize = 32;
 const DENY_SECURITY_CHANGE: u32 = WRITE_DAC | WRITE_OWNER;
 const DENY_ADMIN: u32 = DELETE | DENY_SECURITY_CHANGE;
 const DENY_MUTATION: u32 =
@@ -145,8 +146,7 @@ impl Sid {
     }
 }
 
-/// Journal wire modes. Mode zero is byte-for-byte compatible with prior
-/// SYSTEM-owned exact-file recovery records.
+/// ACL modes stored in each recovery segment.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum AclMode {

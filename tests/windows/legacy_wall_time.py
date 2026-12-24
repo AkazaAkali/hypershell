@@ -65,20 +65,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--workspace-parent", required=True, type=Path)
-    parser.add_argument("--registration", required=True, choices=("120s", "unlimited"))
+    parser.add_argument("--wall-time", required=True, choices=("120s", "unlimited"))
     parser.add_argument("--queue", action="store_true", help="also wait for the 572-second deadline")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O so all acceptance checks execute")
-    unlimited = args.registration == "unlimited"
+    unlimited = args.wall_time == "unlimited"
     if args.queue and not unlimited:
-        parser.error("--queue requires an unlimited registration")
+        parser.error("--queue requires an unlimited wall time")
     runtime = args.runtime.resolve(strict=True)
     profile = Path(__file__).resolve().parents[2] / "profiles/windows/legacy-tool-execution.toml"
     default = profile.read_text(encoding="utf-8")
     assert default.count('wall_time = "120s"') == 1
     extended = default.replace('wall_time = "120s"', 'wall_time = "unlimited"')
-    source, mismatch = (extended, default) if unlimited else (default, extended)
+    source, alternate = (extended, default) if unlimited else (default, extended)
     root = fixture_parent(args.workspace_parent.resolve(strict=True), "hs-legacy-wall-")
     try:
         workspace = root / "jobs"
@@ -87,10 +87,9 @@ def main():
             def run(script, **options):
                 return finish(client, start(client, workspace, source, script, **options))
 
-            wrong = start(client, workspace, mismatch, "Set-Content unexpected yes")
-            rejected = finish(client, wrong)
-            assert rejected.pid is None and not (workspace / "unexpected").exists(), rejected
-            assert "registration does not match the trusted policy" in rejected.reason["message"], rejected
+            # The same installation must accept either wall time without reconfiguration.
+            other = finish(client, start(client, workspace, alternate, "Write-Output alternate"))
+            assert other.ok and other.stdout.strip() == b"alternate", other
             timed = run("Start-Sleep -Seconds 30", timeout_ms=1000)
             assert timed.timed_out and timed.exit_code == 124, timed
             capped = run("[Console]::Write('x' * 4096)", max_output_bytes=128)
@@ -107,7 +106,7 @@ def main():
                 assert result.timed_out and result.exit_code == 124 and result.elapsed >= 120, result
         if args.queue:
             check_queue(runtime, root, source)
-        print(f"PASS: Legacy {args.registration} registration, queue test={args.queue}")
+        print(f"PASS: Legacy {args.wall_time} wall time, queue test={args.queue}")
     finally:
         shutil.rmtree(root)
 

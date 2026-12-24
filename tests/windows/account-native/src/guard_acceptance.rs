@@ -8,10 +8,9 @@ use crate::{
     legacy_launch::{self, Launch, WorkloadPipes},
     legacy_local_pipe::{HELLO, LocalPipe, listen_as_fixture_owner, query_fixture_status},
     legacy_network::RetainedFenceKeys,
-    legacy_registration::Registration,
     legacy_run_guard::{CaptureLimits, CapturedExit, LegacyRunGuard},
     legacy_run_record::{RunRecord, TrustedRunJournal},
-    legacy_run_request::{self, RunIntent},
+    legacy_run_request::{self, RunV2},
     legacy_test_account::DisposableAccount,
 };
 use std::{
@@ -329,12 +328,9 @@ fn run(root: &Path) -> io::Result<()> {
     let caller = DisposableAccount::create()?;
     let installed_runs = install_path.join("runs");
     let install = TrustedJournalDir::open_installation_root(&install_path)?;
-    let binding = InstallRecord {
-        account: account.name().into(),
-        account_sid: sid.clone(),
-        caller_sid: account_sid(&caller),
-        runs: inspect_dir(&installed_runs)?,
-    };
+    let binding = InstallRecord::fresh(
+        account.name().into(), sid.clone(), account_sid(&caller), inspect_dir(&installed_runs)?
+    )?;
     binding.persist(&install)?;
     assert!(binding.persist(&install).is_err());
     let approved = root.join("approved");
@@ -343,8 +339,8 @@ fn run(root: &Path) -> io::Result<()> {
     fs::rename(&workspace, &scoped_workspace)
         .map_err(|err| io::Error::other(format!("move disposable workspace into scope: {err}")))?;
     let workspace = scoped_workspace;
-    let registered_program = root.join("registered-payload.exe");
-    fs::copy(env::current_exe()?, &registered_program)?;
+    let payload_program = root.join("generic-payload.exe");
+    fs::copy(env::current_exe()?, &payload_program)?;
     let ownership = std::process::Command::new(windows.join("System32/icacls.exe"))
         .arg(&workspace)
         .args(["/setowner", &format!("*{}", binding.caller_sid)])
@@ -352,41 +348,23 @@ fn run(root: &Path) -> io::Result<()> {
     if !ownership.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&ownership.stderr).into_owned()));
     }
-    let hash = crate::legacy_registration::legacy_profile()?
-        .document_hash()
-        .to_owned();
-    let intent = RunIntent {
-        registration: "fixture".into(),
-        generation: 7,
-        trial: legacy_run_request::TrialBinding {
-            program: registered_program.to_str().unwrap().into(),
-            workspace: workspace.to_str().unwrap().into(),
-            document_hash: hash.clone(),
-            stdin_length: 0,
-            timeout_ms: None,
-            max_output_bytes: None,
-        },
+    let intent = RunV2 {
+        program: payload_program.to_str().unwrap().into(),
+        workspace: workspace.to_str().unwrap().into(),
         args: [
             "--ignored",
             "--exact",
-            "guard_acceptance::registered_payload",
+            "guard_acceptance::generic_payload",
             "--test-threads=1",
             "--nocapture",
         ]
         .into_iter()
         .map(String::from)
         .collect(),
+        ..legacy_run_request::test_request()
     };
-    Registration::scoped(
-        intent.registration.clone(),
-        intent.generation,
-        hash.clone(),
-        registered_program.clone(),
-        approved,
-    )?
-    .persist(&install)?;
     drop(install);
-    let mut controller = InstalledController::open_fixture_root(&install_path)?;
+    let controller = InstalledController::open_fixture_root(&install_path)?;
     assert!(InstalledController::open_fixture_root(&install_path).is_err());
     assert!(
         controller
@@ -420,29 +398,10 @@ fn run(root: &Path) -> io::Result<()> {
         "status is not a run frame"
     );
     drop(raw_greeting);
-    pipe.reset()?;
-    let stale = RunIntent {
-        generation: 6,
-        ..intent.clone()
-    };
-    let raw_stale = fixture_pipe_client(&caller, &legacy_run_request::encode(&stale)?)?;
-    let (stale_peer, stale_from_wire) = pipe.receive_run(Duration::from_secs(2))?;
-    assert!(
-        controller
-            .arm_registered(
-                &stale_peer,
-                &stale_from_wire,
-                &hash,
-                capability,
-                |_, _, _| { panic!("stale registration cannot authorize filesystem changes") }
-            )
-            .is_err()
-    );
-    drop(raw_stale);
     for (test, expected, limit) in [
-        ("guard_acceptance::registered_payload", CapturedExit::Exited(0), 8192),
+        ("guard_acceptance::generic_payload", CapturedExit::Exited(0), 8192),
         ("guard_acceptance::fixed_guard_live_payload", CapturedExit::Cancelled, 8192),
-        ("guard_acceptance::registered_payload", CapturedExit::OutputLimit, 8),
+        ("guard_acceptance::generic_payload", CapturedExit::OutputLimit, 8),
     ] {
         pipe.reset()?;
         let mut request = intent.clone();
@@ -450,39 +409,37 @@ fn run(root: &Path) -> io::Result<()> {
         let client = fixture_pipe_client(&caller, &legacy_run_request::encode(&request)?)?;
         let (peer, wire) = pipe.receive_run(Duration::from_secs(2))?;
         let success = expected == CapturedExit::Exited(0);
-        if success {
-            assert_eq!(wire, intent);
-            let profile = crate::legacy_registration::legacy_profile()?;
-            let receipt = controller.prepare_registered_intent(&peer, &wire, profile.document_hash())?;
-            let plan = receipt.plan_profile(&profile, controller.scratch_parent()?)?;
-            assert_eq!(receipt.program(), registered_program);
-            assert_eq!(plan.workspace, workspace);
-            assert_eq!(
-                plan.create_scratch.parent(),
-                Some(fs::canonicalize(&install_path)?.as_path())
-            );
-            assert!(!plan.create_scratch.exists(), "preflight cannot create scratch");
-            assert_eq!(fs::read_dir(&installed_runs)?.count(), 0);
-        }
+        assert_eq!(wire, request);
+        controller.verify_status_peer(&peer)?;
+        let image = crate::legacy_file_plan::pin_job_image(Path::new(&wire.program))?;
+        let root_pin = crate::legacy_file_plan::pin_job_workspace(
+            Path::new(&wire.workspace), caller.account_sid().try_into().unwrap()
+        )?;
+        assert_eq!(fs::read_dir(&installed_runs)?.count(), 0);
         fs::write(workspace.join("allowed.txt"), b"fixture")?;
         let token = controller.open_worker_primary(&peer)?;
-        let registered = controller.arm_registered(&peer, &wire, &hash, capability, |receipt, observed, words| {
-            assert_eq!(receipt.program(), &registered_program);
+        let guard = controller.arm_test_peer(peer.token(), capability, |observed, words| {
             assert_eq!(observed, account.account_sid());
             assert_eq!(words, capability);
-            acl_acceptance::plan(receipt.workspace(), &sid, &task_sid)
+            acl_acceptance::plan(&workspace, &sid, &task_sid)
         })?;
         let client = if success {
-            assert!(fs::rename(&registered_program, root.join("replacement.exe")).is_err());
+            assert!(fs::rename(&payload_program, root.join("replacement.exe")).is_err());
             None // Preserve the original closed-client success case.
         } else {
             Some(client)
         };
-        let captured = registered.capture(
+        let args: Vec<OsString> = wire.args.iter().map(OsString::from).collect();
+        let captured = guard.capture(
             token.as_handle(),
-            &environment,
-            OsStr::new(&desk),
-            REGISTERED_BYTES.to_vec(),
+            Launch {
+                program: &image.object.path,
+                cwd: &root_pin.object.path,
+                args: &args,
+                environment: &environment,
+                private_desktop: OsStr::new(&desk),
+            },
+            PAYLOAD_BYTES.to_vec(),
             CaptureLimits {
                 wall: Some(Duration::from_secs(10)),
                 stdout: 4096,
@@ -502,7 +459,7 @@ fn run(root: &Path) -> io::Result<()> {
         assert!(captured.stdout.len() + captured.stderr.len() <= limit);
         if success {
             assert_ne!(captured.pid, 0);
-            assert!(captured.stdout.windows(REGISTERED_BYTES.len()).any(|w| w == REGISTERED_BYTES));
+            assert!(captured.stdout.windows(PAYLOAD_BYTES.len()).any(|w| w == PAYLOAD_BYTES));
             assert!(String::from_utf8(captured.stderr).unwrap().contains("REGISTRATION-WITNESS"));
             assert_eq!(fs::read(workspace.join("allowed.txt"))?, b"fixtureguard-allowed");
         }
@@ -577,7 +534,7 @@ fn fixed_guard_payload() {
 }
 
 #[test]
-#[ignore = "fixed registered workspace witness launched only from the SCM trial"]
+#[ignore = "fixed workspace witness launched only from the SCM trial"]
 fn fixed_guard_tree_payload() {
     if Path::new("created.txt").exists() {
         assert_eq!(fs::read("created.txt").unwrap(), b"inside");
@@ -622,15 +579,15 @@ fn fixed_guard_live_payload() {
     std::thread::sleep(Duration::from_secs(30));
 }
 
-const REGISTERED_BYTES: &[u8] = &[0x00, 0xf1, 0x0a, 0x52, 0x88];
+const PAYLOAD_BYTES: &[u8] = &[0x00, 0xf1, 0x0a, 0x52, 0x88];
 
 #[test]
-#[ignore = "fixed registered payload launched only under the restricted VM fixture"]
-fn registered_payload() {
+#[ignore = "fixed payload launched only under the restricted VM fixture"]
+fn generic_payload() {
     use std::io::Write;
-    let mut received = [0; REGISTERED_BYTES.len()];
+    let mut received = [0; PAYLOAD_BYTES.len()];
     io::stdin().read_exact(&mut received).unwrap();
-    assert_eq!(&received, REGISTERED_BYTES);
+    assert_eq!(&received, PAYLOAD_BYTES);
     fixed_guard_payload();
     io::stdout().write_all(&received).unwrap();
     eprintln!("REGISTRATION-WITNESS");
@@ -744,30 +701,13 @@ fn scm_status_endpoint() {
             fs::create_dir(sibling.join("caller-owned"))?;
             Ok(())
         }).unwrap();
-        outside.extend([parent.clone(), sibling.join("caller-owned"), wrong]);
+        outside.extend([parent.clone(), wrong]);
         workspace
     });
-    if let (Some(work), Some(program)) = (&trial, &trial_program) {
-        Registration::scoped(
-            "internal-trial".into(),
-            1,
-            crate::legacy_registration::legacy_profile()
-                .unwrap()
-                .document_hash()
-                .into(),
-            program.clone(),
-            work.clone(),
-        )
-        .unwrap()
-        .persist(&install)
-        .unwrap();
-    }
-    InstallRecord {
-        account: worker.name().into(),
-        account_sid: account_sid(&worker),
-        caller_sid: account_sid(&caller),
-        runs: inspect_dir(&root.join("runs")).unwrap(),
-    }
+    InstallRecord::fresh(
+        worker.name().into(), account_sid(&worker), account_sid(&caller),
+        inspect_dir(&root.join("runs")).unwrap(),
+    ).unwrap()
     .persist(&install)
     .unwrap();
     drop(install);
@@ -931,12 +871,12 @@ fn scm_status_endpoint() {
                 assert!(stdout.is_empty());
                 assert!(!rejected.join("created.txt").exists());
             }
-            println!("SCOPE SCM+CLI PASSED: approved parent itself, outside sibling and wrong owner refused");
-            let (code, stdout, stderr) = exercise(&program.with_file_name("not-registered.exe"), false, &[])?;
+            println!("SCOPE SCM+CLI PASSED: workspaces owned by other identities refused");
+            let (code, stdout, stderr) = exercise(&program.with_file_name("missing-payload.exe"), false, &[])?;
             assert_eq!(
                 code,
                 125,
-                "wrong binary claim: {:?}",
+                "missing executable: {:?}",
                 String::from_utf8_lossy(&stderr)
             );
             assert!(stdout.is_empty());
@@ -991,7 +931,7 @@ fn scm_status_endpoint() {
                 assert_eq!(repeat, 0, "repeat stdin/stdout: {:?}", String::from_utf8_lossy(&diagnostic));
                 assert_eq!(fs::read(workspace.join("created.txt"))?, b"again");
                 assert_eq!(fs::read(workspace.join("created-dir/nested.txt"))?, b"nested-again");
-                println!("REPEATED SCM+CLI PASSED: same registered tree, task-owned outputs remain writable");
+                println!("REPEATED SCM+CLI PASSED: same workspace, task-owned outputs remain writable");
                 for entry in fs::read_dir(&root)? {
                     let name = entry?.file_name().to_string_lossy().into_owned();
                     assert!(name != "namespace-v1" && !name.starts_with("hypershell-"), "scratch state remained: {name}");
@@ -1046,11 +986,10 @@ fn scm_status_endpoint() {
 
 #[test]
 #[ignore = "requires a fresh SYSTEM-owned NTFS fixture; no user paths"]
-fn exact_registered_generation_policy_and_ntfs_identity() -> io::Result<()> {
+fn job_pins_paths_only_for_the_current_launch() -> io::Result<()> {
     let parent = PathBuf::from(
         env::var_os("HYPERSHELL_LEGACY_REG_FIXTURE").expect("fresh qualification fixture"),
     );
-    let root_path = parent.join("registration");
     let program = parent.join("fixture.exe");
     let approved = parent.join("approved");
     let workspace = approved.join("workspace");
@@ -1066,39 +1005,8 @@ fn exact_registered_generation_policy_and_ntfs_identity() -> io::Result<()> {
         return Err(io::Error::other(String::from_utf8_lossy(&owner.stderr).into_owned()));
     }
     fs::copy(env::current_exe()?, &program)?;
-    let root = TrustedJournalDir::open_installation_root(&root_path)?;
-    let hash = "48".repeat(32);
-    let intent = RunIntent {
-        registration: "fixture-1".into(),
-        generation: 42,
-        trial: legacy_run_request::TrialBinding {
-            program: program.to_str().unwrap().into(),
-            workspace: workspace.to_str().unwrap().into(),
-            document_hash: hash.clone(),
-            stdin_length: 0,
-            timeout_ms: None,
-            max_output_bytes: None,
-        },
-        args: vec!["arg".into()],
-    };
-    let record = Registration::scoped(
-        intent.registration.clone(),
-        intent.generation,
-        hash.clone(),
-        program.clone(),
-        approved.clone(),
-    )?;
-    let open = |intent: &RunIntent, hash: &str| crate::legacy_registration::RegisteredIntent::open_for_caller(&root, intent, hash, caller);
-    assert!(open(&intent, &hash).is_err());
-    record.persist(&root)?;
-    assert!(record.persist(&root).is_err());
-    let valid = open(&intent, &hash)?;
-    assert_eq!(valid.program(), &program);
-    assert_eq!(valid.workspace(), &workspace);
-    assert!(
-        open(&intent, &hash).is_err(),
-        "open receipt must pin the actual rule"
-    );
+    use crate::legacy_file_plan::{pin_job_image, pin_job_workspace};
+    let valid = (pin_job_image(&program)?, pin_job_workspace(&workspace, caller)?);
     let benign = std::process::Command::new(&program)
         .current_dir(&workspace)
         .args(["--list", "legacy_run_request::tests::"])
@@ -1118,44 +1026,11 @@ fn exact_registered_generation_policy_and_ntfs_identity() -> io::Result<()> {
     )?;
     fs::remove_file(allowed_child)?;
     drop(valid);
-    let stale = RunIntent {
-        generation: 41,
-        ..intent.clone()
-    };
-    let unknown = RunIntent {
-        registration: "unknown".into(),
-        ..intent.clone()
-    };
-    assert_eq!(
-        open(&stale, &hash)
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        open(&unknown, &hash)
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        open(&intent, &"49".repeat(32))
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    let old_workspace = parent.join("old-approved");
-    fs::rename(&approved, &old_workspace)?;
+    fs::rename(&approved, parent.join("old-approved"))?;
     fs::create_dir_all(&workspace)?;
-    assert!(open(&intent, &hash).is_err());
-    fs::remove_dir(&workspace)?;
-    fs::remove_dir(&approved)?;
-    fs::rename(&old_workspace, &approved)?;
+    assert!(pin_job_workspace(&workspace, caller).is_err());
     fs::rename(&program, parent.join("old.exe"))?;
-    fs::write(&program, b"same spelling, different file")?;
-    assert!(open(&intent, &hash).is_err());
+    fs::copy(env::current_exe()?, &program)?;
+    pin_job_image(&program)?;
     Ok(())
 }

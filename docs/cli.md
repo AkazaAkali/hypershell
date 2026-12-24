@@ -35,7 +35,7 @@ hypershell run --profile ./my-policy.toml --workspace "$work" \
   --timeout-ms 2000 --max-output-bytes 65536 -- python3 task.py
 ```
 
-`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem` 也可以携带 `add_read_only`、`add_read_write`，追加调用方已经批准的授权（见 [任务扩展](policy.md#任务扩展)），CLI 不会询问。启用审计时记录 `ExpansionApplied`。
+`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。Windows Legacy 默认按流交付 stdout 和 stderr。CLI 诊断写入 stderr，调用方通过退出码判断执行结果，自行解析应用的就绪消息。stdin 结束只表示输入结束，不会取消作业。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem` 也可以携带 `add_read_only`、`add_read_write`，追加调用方已经批准的授权（见 [任务扩展](policy.md#任务扩展)），CLI 不会询问。启用审计时记录 `ExpansionApplied`。
 
 Linux、Windows 和 macOS 上，`--timeout-ms N` 为本次任务设置正整数毫秒时限。策略设有时限时，`N` 不得超过该上限。使用 [`wall_time = "unlimited"`](resources.md#运行时长与常驻-agent) 且省略此选项时，任务没有执行截止时间。
 

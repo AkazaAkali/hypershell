@@ -223,6 +223,10 @@ pub trait Backend: Send + Sync {
     fn preflight_credentials(&self, _job: &JobSpec) -> Result<(), ExecutionError> {
         Err(ExecutionError::WrongBackend)
     }
+    /// Prepare diagnostics for a placeholder command. The runtime discards the plan.
+    fn prepare_inspection(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        self.prepare(job)
+    }
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError>;
 }
 
@@ -330,6 +334,8 @@ pub struct TaskControl {
     pid: AtomicU32,
     terminal: Mutex<Option<Arc<dyn JobTerminal>>>,
     pub(crate) output: Option<Box<crate::execution::LiveOutput>>,
+    #[cfg(windows)]
+    forwarded: std::sync::OnceLock<crate::execution::OutputUsage>,
 }
 
 impl fmt::Debug for TaskControl {
@@ -355,6 +361,8 @@ impl TaskControl {
             pid: AtomicU32::new(0),
             terminal: Mutex::new(None),
             output: None,
+            #[cfg(windows)]
+            forwarded: Default::default(),
         }
     }
 
@@ -364,6 +372,23 @@ impl TaskControl {
 
     pub fn output_limit(&self) -> usize {
         self.output_limit
+    }
+
+    /// Forward delivery has no retained bytes. Publish its final IPC offsets once.
+    #[cfg(windows)]
+    pub fn finish_forwarding(&self, usage: crate::execution::OutputUsage) {
+        let _ = self.forwarded.set(usage);
+    }
+
+    pub(crate) fn output_usage(&self, outcome: &TaskOutcome) -> crate::execution::OutputUsage {
+        #[cfg(windows)]
+        if let Some(usage) = self.forwarded.get() {
+            return *usage;
+        }
+        crate::execution::OutputUsage {
+            stdout: outcome.stdout.len() as u64,
+            stderr: outcome.stderr.len() as u64,
+        }
     }
 
     /// The caller asked for an interactive terminal job.

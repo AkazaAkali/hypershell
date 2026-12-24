@@ -12,7 +12,7 @@ use std::{
 use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
     backend::{BackendProbe, PreparationReport},
-    execution::{ExecutionError, JobId, JobResult, TerminationReason},
+    execution::{ExecutionError, JobId, JobResult, OutputUsage, TerminationReason},
     policy::{ExpansionEntry, PolicySnapshot},
 };
 
@@ -231,13 +231,19 @@ impl Audit {
             )?;
         }
         if matches!(result.reason, TerminationReason::OutputLimit) {
-            let (limit, source) = output_limit_hit(snapshot, result);
+            let resources = &snapshot.declaration().resources;
+            let (limit, source, observed) = output_limit_hit(
+                result.output_usage,
+                resources.stdout_max,
+                resources.stderr_max,
+                result.max_output_bytes,
+            );
             self.record(
                 context().with_audit_detail(Some(&json!({"source":source}))),
                 AuditEvent::ResourceLimit {
                     resource: Resource::Output,
                     limit: Some(limit),
-                    observed: Some((result.stdout.len() + result.stderr.len()) as u64),
+                    observed: Some(observed),
                 },
             )?;
         }
@@ -282,26 +288,44 @@ fn preparation_detail(d: &Value) -> Value {
 /// A per-stream policy ceiling (`resources.stdout_max`/`stderr_max`) can be
 /// tighter than the job-level `max_output_bytes`; reporting the job aggregate
 /// while enforcing a stream ceiling misstates the observed behavior. Falls
-/// back to the job limit when no captured length provably reached a ceiling
+/// back to the job limit when no measured length provably reached a ceiling
 /// (the payload was killed mid-flight before the pipes drained).
-fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> (u64, Option<&'static str>) {
-    let resources = &snapshot.declaration().resources;
-    let stdout = result.stdout.len() as u64;
-    let stderr = result.stderr.len() as u64;
+fn output_limit_hit(
+    usage: OutputUsage,
+    stdout_max: u64,
+    stderr_max: u64,
+    aggregate: u64,
+) -> (u64, Option<&'static str>, u64) {
+    let observed = usage.stdout.saturating_add(usage.stderr);
     let mut hits = [
-        ("stdout", stdout, resources.stdout_max),
-        ("stderr", stderr, resources.stderr_max),
-        ("aggregate", stdout + stderr, result.max_output_bytes),
+        ("stdout", usage.stdout, stdout_max),
+        ("stderr", usage.stderr, stderr_max),
+        ("aggregate", observed, aggregate),
     ]
     .into_iter()
     .filter(|&(_, bytes, bound)| bound > 0 && bytes >= bound);
     let Some((source, _, limit)) = hits.next() else {
-        return (result.max_output_bytes, None);
+        return (aggregate, None, observed);
     };
     match hits.map(|(_, _, limit)| limit).min() {
-        Some(other) => (limit.min(other), None),
-        None => (limit, Some(source)),
+        Some(other) => (limit.min(other), None, observed),
+        None => (limit, Some(source), observed),
     }
+}
+
+#[test]
+fn output_limit_uses_raw_counts_even_without_retained_output() {
+    let usage = OutputUsage {
+        stdout: 7,
+        stderr: 3,
+    };
+    assert_eq!(output_limit_hit(usage, 7, 8, 15), (7, Some("stdout"), 10));
+    assert_eq!(output_limit_hit(usage, 0, 3, 0), (3, Some("stderr"), 10));
+    assert_eq!(
+        output_limit_hit(usage, 0, 0, 10),
+        (10, Some("aggregate"), 10)
+    );
+    assert_eq!(output_limit_hit(usage, 7, 8, 10), (7, None, 10));
 }
 
 #[cfg(unix)]

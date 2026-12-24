@@ -6,11 +6,6 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')]
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$Sha256,
     [Parameter(Mandatory, ParameterSetName = 'Install')][ValidatePattern('^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$')][string]$CallerSid,
-    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$ProjectParent,
-    [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PowerShell,
-    [Parameter(ParameterSetName = 'Install')][string]$Python,
-    [Parameter(ParameterSetName = 'Install')][switch]$Git,
-    [Parameter(ParameterSetName = 'Install')][switch]$UnlimitedWallTime,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -54,16 +49,6 @@ function Resolve-DirectPath([string]$Path, [bool]$Directory) {
     return $value
 }
 
-function Resolve-TrustedImage([string]$Path, [string]$FileName) {
-    $value = Resolve-DirectPath $Path $false
-    $trusted = [Environment]::GetFolderPath('ProgramFiles') + '\'
-    if (![IO.Path]::GetFileName($value).Equals($FileName, 'OrdinalIgnoreCase') -or
-        !$value.StartsWith($trusted, 'OrdinalIgnoreCase')) {
-        throw "Install $FileName under the administrator-controlled Program Files directory."
-    }
-    return $value
-}
-
 function Invoke-Sc([string[]]$Arguments) {
     & $sc @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { throw ('Service Control Manager rejected: ' + $Arguments[0]) }
@@ -91,7 +76,7 @@ if ($Remove) {
     if ((Get-Acl -LiteralPath $root).Sddl -ne $protected) {
         throw 'Unexpected Legacy installation directory security.'
     }
-    $allowed = @('hypershell.exe', 'installation-v1', 'registration-v1', 'worker-dpapi-v1', 'runs')
+    $allowed = @('hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'runs')
     foreach ($entry in Get-ChildItem -LiteralPath $root -Force) {
         if ($entry.Name -notin $allowed -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Unexpected Legacy installation entry; refusing destructive cleanup.'
@@ -122,23 +107,6 @@ if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -Lite
 }
 $approved = [Security.Principal.SecurityIdentifier]::new($CallerSid)
 if (!$approved.IsAccountSid() -or $approved.Value -cne $CallerSid) { throw 'Expected the approved account SID.' }
-$workspace = Resolve-DirectPath $ProjectParent $true
-if ([IO.Path]::GetPathRoot($workspace) -ne [IO.Path]::GetPathRoot($parent)) {
-    throw 'Choose a project parent on the fixed NTFS volume that contains ProgramData.'
-}
-if ($workspace.TrimEnd('\') -eq [IO.Path]::GetPathRoot($workspace).TrimEnd('\')) {
-    throw 'Scope must be a dedicated project parent, not a drive root.'
-}
-$systemPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-$shell = Resolve-DirectPath $PowerShell $false
-if (!$shell.Equals((Resolve-DirectPath $systemPowerShell $false), 'OrdinalIgnoreCase')) {
-    $powerShellRoot = (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell') + '\'
-    if (!$shell.StartsWith($powerShellRoot, 'OrdinalIgnoreCase') -or
-        $shell.Substring($powerShellRoot.Length) -notmatch '^[^\\]+\\pwsh\.exe$') {
-        throw 'PowerShell must be the system image or a machine-wide install under Program Files.'
-    }
-}
-$pythonImage = if ($Python) { Resolve-TrustedImage $Python 'python.exe' } else { $null }
 $image = [IO.File]::ReadAllBytes((Resolve-DirectPath $Runtime $false))
 $hasher = [Security.Cryptography.SHA256]::Create()
 try {
@@ -170,13 +138,8 @@ try {
         -UserMayNotChangePassword -Description 'HyperShell dedicated Legacy worker'
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $worker
 
-    # Quote a short, fixed argument vector. Resolved paths reject quotes and
-    # are file or non-root directory operands, never executable commands.
-    $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value,
-             $approved.Value, $workspace.TrimEnd('\'), $shell)
-    if ($pythonImage) { $arg += $pythonImage }
-    if ($Git) { $arg += '--git' }
-    if ($UnlimitedWallTime) { $arg += '--unlimited-wall-time' }
+    # Quote a short, fixed argument vector. Resolved SIDs reject quotes.
+    $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value, $approved.Value)
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $exe
     $start.Arguments = ($arg | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -191,14 +154,14 @@ try {
         if (!$process.WaitForExit(15000)) {
             $process.Kill()
             $process.WaitForExit()
-            throw 'Legacy registration timed out.'
+            throw 'Legacy installation timed out.'
         }
         if ($process.ExitCode -ne 0) {
             $detail = $nativeError.GetAwaiter().GetResult().Trim()
-            if (!$detail) { $detail = '(no stderr from the registration process)' }
+            if (!$detail) { $detail = '(no stderr from the installation process)' }
             if ($detail.Length -gt 4096) { $detail = $detail.Substring(0, 4096) }
             $hex = $process.ExitCode.ToString('X8')
-            throw "Legacy registration failed (exit $($process.ExitCode), 0x$hex): $detail"
+            throw "Legacy installation failed (exit $($process.ExitCode), 0x$hex): $detail"
         }
     } finally { $process.Dispose() }
 
@@ -206,15 +169,9 @@ try {
         -DisplayName 'HyperShell Windows Legacy' -StartupType Manual)
     $serviceCreated = $true
     Start-Service -Name $name
-    if ($UnlimitedWallTime) {
-        Write-Output 'HyperShell Legacy installed. Use a copy of windows-legacy with only wall_time changed to "unlimited".'
-    } else {
-        Write-Output 'HyperShell Legacy installed. Use the explicit windows-legacy profile as the approved caller.'
-    }
-    Write-Output ("Registered worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
-    Write-Output ("Registered PowerShell: {0}" -f $shell)
+    Write-Output 'HyperShell Legacy installed. Use an explicit windows-legacy or custom Profile as the approved caller.'
+    Write-Output ("Installed worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
     Write-Warning 'Before running Legacy workloads, have the policy administrator verify that this worker SID has SeInteractiveLogonRight and is not covered by SeDenyInteractiveLogonRight in effective policy.'
-
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_
@@ -225,7 +182,7 @@ try {
     } else {
         if ($worker) { Remove-LocalUser -SID $worker.SID }
         if ($created -contains $root) {
-            foreach ($leaf in 'hypershell.exe', 'installation-v1', 'registration-v1', 'worker-dpapi-v1') {
+            foreach ($leaf in 'hypershell.exe', 'installation-v2', 'worker-dpapi-v1') {
                 $file = Join-Path $root $leaf
                 if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
             }
