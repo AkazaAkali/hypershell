@@ -54,6 +54,7 @@ else:
 "#;
     let plan = prepare_plan(
         &fixture,
+        false,
         uid,
         &probe,
         &[
@@ -115,6 +116,7 @@ print('allocation unexpectedly finished')
 "#;
     let plan = prepare_plan(
         &fixture,
+        false,
         uid,
         &probe,
         &[("memory_max", "\"32MiB\"")],
@@ -151,6 +153,7 @@ fn delegated_probe() -> Option<(u32, ProbeReport)> {
 
 fn prepare_plan(
     fixture: &Fixture,
+    separate: bool,
     uid: u32,
     probe: &ProbeReport,
     resource_fields: &[(&str, &str)],
@@ -179,6 +182,16 @@ fn prepare_plan(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let source = if separate {
+        source
+            .replace("process_view = \"private\"", "process_view = \"inherit\"")
+            .replace(
+                "allow_from_default = []",
+                "allow_from_default = ['setsid','setpgid']",
+            )
+    } else {
+        source
+    };
     let declaration = PolicyDeclaration::parse(&source).unwrap();
     let snapshot = PolicyCompiler::new(None)
         .prepare(
@@ -256,6 +269,7 @@ print('recovered')
         );
         let plan = prepare_plan(
             &fixture,
+            false,
             uid,
             &probe,
             &[("swap_max", "\"0B\"")],
@@ -286,5 +300,50 @@ print('recovered')
         );
         assert_eq!(result.stdout, b"recovered\n");
         assert!(result.cgroup_stats.unwrap().memory_oom_kill > 0);
+    }
+}
+
+#[test]
+fn delegated_cgroup_reaps_adopted_children_outside_the_original_group() {
+    let Some((uid, probe)) = delegated_probe() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let code = r#"import os, time
+for name in ("setsid", "setpgid"):
+    if os.fork() == 0:
+        if name == "setsid":
+            os.setsid()
+        else:
+            os.setpgid(0,0)
+        with open(name,'w') as f:
+            f.write(str(os.getpid()))
+        time.sleep(30)
+        os._exit(0)
+    while not os.path.exists(name) or not os.stat(name).st_size: time.sleep(.01)
+"#;
+    let plan = prepare_plan(&fixture, true, uid, &probe, &[], code, Default::default());
+    let outcome = Launcher::new()
+        .unwrap()
+        .execute_controlled(
+            plan,
+            Arc::new(LaunchControl::new(Some(Duration::from_secs(5)), None)),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome.reason,
+        LaunchReason::Exited { code: 0 },
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    for name in ["setsid", "setpgid"] {
+        let pid = fs::read_to_string(fixture.0.join("workspace").join(name))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "unreaped {name} child {pid}"
+        );
     }
 }

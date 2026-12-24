@@ -116,19 +116,55 @@ fn decode_legacy_output(bytes: &[u8], code_page: u32) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&wide[..written as usize]))
 }
 
-fn write_workload_output(mut output: impl Write + AsRawHandle, bytes: &[u8]) -> io::Result<()> {
-    let mut mode = 0;
-    // SAFETY: the stream supplies the handle and mode is a writable DWORD.
-    let console = unsafe { GetConsoleMode(output.as_raw_handle(), &mut mode) } != 0;
-    if console && std::str::from_utf8(bytes).is_err() {
-        // MXC workloads write to pipes without the parent console. Legacy tools such
-        // as cmd.exe can use the system OEM code page for this output.
-        let text = decode_legacy_output(bytes, CP_OEMCP)?;
-        output.write_all(text.as_bytes())?;
-    } else {
-        output.write_all(bytes)?;
+struct WorkloadOutput<W> {
+    writer: W,
+    console_code_page: Option<u32>,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> WorkloadOutput<W> {
+    fn new(writer: W) -> Self
+    where
+        W: AsRawHandle,
+    {
+        let mut mode = 0;
+        // SAFETY: the stream supplies the handle and mode is a writable DWORD.
+        let console = unsafe { GetConsoleMode(writer.as_raw_handle(), &mut mode) } != 0;
+        Self {
+            writer,
+            console_code_page: console.then_some(CP_OEMCP),
+            pending: Vec::new(),
+        }
     }
-    output.flush()
+
+    fn write(&mut self, bytes: &[u8], eof: bool) -> io::Result<()> {
+        if let Some(code_page) = self.console_code_page {
+            let mut joined = std::mem::take(&mut self.pending);
+            let bytes = if joined.is_empty() {
+                bytes
+            } else {
+                joined.extend_from_slice(bytes);
+                &joined
+            };
+            match std::str::from_utf8(bytes) {
+                Ok(_) => self.writer.write_all(bytes)?,
+                Err(error) if !eof && error.error_len().is_none() => {
+                    // A pipe read can split a UTF-8 scalar. Defer only its last 1–3 bytes.
+                    let (valid, tail) = bytes.split_at(error.valid_up_to());
+                    self.pending.extend_from_slice(tail);
+                    self.writer.write_all(valid)?;
+                }
+                Err(_) => {
+                    // Tools such as cmd.exe can write OEM bytes, including at EOF.
+                    let text = decode_legacy_output(bytes, code_page)?;
+                    self.writer.write_all(text.as_bytes())?;
+                }
+            }
+        } else {
+            self.writer.write_all(bytes)?;
+        }
+        self.writer.flush()
+    }
 }
 
 pub fn run(
@@ -163,6 +199,13 @@ pub fn run(
     job.timeout = options.timeout_ms.map(Duration::from_millis);
     job.resources = options.resources;
     job.max_output_bytes = options.max_output_bytes;
+    let output = if job.snapshot.backend() == "windows.legacy" {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        job.forward_output = Some(tx);
+        Some(rx)
+    } else {
+        None
+    };
     if stdin {
         const LIMIT: usize = 1024 * 1024;
         let mut bytes = Vec::new();
@@ -178,7 +221,7 @@ pub fn run(
         job.stdin = Some(bytes);
     }
     let mut signals = SignalHandlers::install()?;
-    let mut audit = Audit::new(audit_log)?;
+    let mut audit = Audit::for_policy(&job.snapshot, audit_log, true)?;
     let (runtime, _, probe) = platform::runtime_for(&job.snapshot)?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {
@@ -217,8 +260,23 @@ pub fn run(
         }
         let timeout = prepared.effective_timeout();
         let handle = runtime.execute(prepared).map_err(io::Error::other)?;
+        let mut stdout = WorkloadOutput::new(io::stdout());
+        let mut stderr = WorkloadOutput::new(io::stderr());
+        let mut drain = || -> io::Result<()> {
+            use hypershell_core::backend::OutputStream;
+            if let Some(rx) = &output {
+                for (stream, bytes) in rx.try_iter().take(64) {
+                    match stream {
+                        OutputStream::Stdout => stdout.write(&bytes, false)?,
+                        OutputStream::Stderr => stderr.write(&bytes, false)?,
+                    }
+                }
+            }
+            Ok(())
+        };
         let mut cancellation_requested = false;
         let result = loop {
+            drain()?;
             if !cancellation_requested && interrupted_signal() != 0 {
                 runtime
                     .terminate(handle.id(), TerminationReason::Killed)
@@ -231,8 +289,14 @@ pub fn run(
             }
         };
         audit.exited(&job.snapshot, &result, timeout)?;
-        write_workload_output(io::stdout().lock(), &result.stdout)?;
-        write_workload_output(io::stderr().lock(), &result.stderr)?;
+        if output.is_some() {
+            drain()?;
+            stdout.write(&[], true)?;
+            stderr.write(&[], true)?;
+        } else {
+            stdout.write(&result.stdout, true)?;
+            stderr.write(&result.stderr, true)?;
+        }
         run_diagnostics::write_termination(&mut io::stderr().lock(), &result)?;
         let code = if cancellation_requested {
             130
@@ -248,7 +312,90 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_legacy_output;
+    use super::{decode_legacy_output, WorkloadOutput};
+
+    fn console(code_page: u32) -> WorkloadOutput<Vec<u8>> {
+        WorkloadOutput {
+            writer: Vec::new(),
+            console_code_page: Some(code_page),
+            pending: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn streams_utf8_across_every_byte_boundary() {
+        let mut out = console(437);
+        let text = "前缀中文🙂\r\n";
+        for (i, byte) in text.as_bytes().iter().enumerate() {
+            out.write(&[*byte], false).unwrap();
+            let end = i + 1 - out.pending.len();
+            assert_eq!(out.writer, &text.as_bytes()[..end]);
+            assert_eq!(out.pending.is_empty(), text.is_char_boundary(i + 1));
+        }
+        out.write(&[], true).unwrap();
+        assert_eq!(out.writer, text.as_bytes());
+    }
+
+    #[test]
+    fn interleaved_streams_keep_separate_utf8_tails() {
+        let mut stdout = console(437);
+        let mut stderr = console(437);
+        let chinese = "中".as_bytes();
+        let emoji = "🙂".as_bytes();
+        stdout.write(b"out:\xe4", false).unwrap();
+        stderr.write(&emoji[..3], false).unwrap();
+        assert_eq!(stdout.writer, b"out:");
+        assert!(stderr.writer.is_empty());
+        stdout.write(&chinese[1..], false).unwrap();
+        stderr.write(&emoji[3..], false).unwrap();
+        assert_eq!(stdout.writer, "out:中".as_bytes());
+        assert_eq!(stderr.writer, emoji);
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back_to_oem_including_pending_bytes() {
+        let mut out = console(936);
+        out.write(b"\xd6", false).unwrap();
+        out.write(b"\xd0\xce\xc4", false).unwrap();
+        assert_eq!(out.writer, "中文".as_bytes());
+        assert!(out.pending.is_empty());
+        out.write("🙂".as_bytes(), false).unwrap();
+        assert_eq!(out.writer, "中文🙂".as_bytes());
+    }
+
+    #[test]
+    fn eof_decodes_incomplete_tail_as_oem_once() {
+        let mut out = console(437);
+        out.write(b"prefix:\xe4\xb8", false).unwrap();
+        assert_eq!(out.writer, b"prefix:");
+        out.write(&[], true).unwrap();
+        out.write(&[], true).unwrap();
+        let tail = decode_legacy_output(b"\xe4\xb8", 437).unwrap();
+        assert_eq!(out.writer, format!("prefix:{tail}").as_bytes());
+    }
+
+    #[test]
+    fn complete_output_uses_whole_buffer_oem_fallback() {
+        let mut out = console(437);
+        let bytes = b"\xc3\xa9\xe4";
+        out.write(bytes, true).unwrap();
+        let expected = decode_legacy_output(bytes, 437).unwrap();
+        assert_eq!(out.writer, expected.as_bytes());
+    }
+
+    #[test]
+    fn redirected_output_passes_binary_chunks_through_immediately() {
+        let mut out = WorkloadOutput {
+            writer: Vec::new(),
+            console_code_page: None,
+            pending: Vec::new(),
+        };
+        out.write(b"\0\xe4\xb8", false).unwrap();
+        assert_eq!(out.writer, b"\0\xe4\xb8");
+        out.write(b"\xad\xff\xf0", false).unwrap();
+        out.write(&[], true).unwrap();
+        assert_eq!(out.writer, b"\0\xe4\xb8\xad\xff\xf0");
+    }
 
     #[test]
     fn decodes_cp936_workload_output() {

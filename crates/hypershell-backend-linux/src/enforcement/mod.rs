@@ -21,6 +21,7 @@ mod plan;
 pub(crate) mod reaper;
 mod resource_budget;
 mod seccomp;
+mod supervisor;
 mod terminal;
 
 pub use cgroup::{CgroupEvents, CgroupResourceLimits};

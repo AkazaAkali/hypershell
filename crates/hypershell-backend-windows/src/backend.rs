@@ -81,14 +81,18 @@ impl Backend for WindowsLegacyBackend {
         }
     }
 
+    fn supports_output_streaming(&self) -> bool {
+        cfg!(feature = "legacy-dev-trial")
+    }
+
     fn probe(&self) -> Result<BackendProbe, ExecutionError> {
         #[cfg(feature = "legacy-dev-trial")]
-        let (ready, probe_error) = match crate::legacy_service::probe_scoped() {
+        let (ready, probe_error) = match crate::legacy_service::probe_infrastructure() {
             Ok(()) => (true, None),
             Err(error) => (
                 false,
                 Some(format!(
-                    "Legacy readiness probe: {:?}, OS status {:?}",
+                    "Legacy infrastructure probe: {:?}, OS status {:?}",
                     error.kind(),
                     error.raw_os_error()
                 )),
@@ -107,7 +111,7 @@ impl Backend for WindowsLegacyBackend {
             },
             details: legacy_boundary_details(json!({
                 "local_status_reachable": ready || crate::legacy_service::probe_status().is_ok(),
-                "scoped_registration_ready": ready,
+                "infrastructure_ready": ready,
                 "system_dns_policy": "inherit",
                 "system_dns_enforced": false,
                 "direct_network_available": ready,
@@ -117,31 +121,41 @@ impl Backend for WindowsLegacyBackend {
     }
 
     fn prepare(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
-        let policy = job.snapshot.declaration();
-        if policy.runtime.backend != WINDOWS_LEGACY_BACKEND
-            || !policy
-                .network
-                .as_ref()
-                .is_some_and(|network| network.is_legacy_direct_deny())
-        {
+        Self::prepare_legacy(job, false)
+    }
+
+    fn prepare_inspection(&self, job: &JobSpec) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        Self::prepare_legacy(job, true)
+    }
+}
+
+impl WindowsLegacyBackend {
+    fn prepare_legacy(
+        job: &JobSpec,
+        inspection: bool,
+    ) -> Result<Box<dyn PreparedTask>, ExecutionError> {
+        if job.snapshot.declaration().legacy_network().is_none() {
             return Err(ExecutionError::Unsupported(
-                "windows.legacy requires an explicit Legacy policy with inherited DNS and denied direct traffic".into(),
+                "windows.legacy requires an explicit Legacy policy with inherited DNS and enforceable static direct traffic".into(),
             ));
         }
         #[cfg(feature = "legacy-dev-trial")]
         {
-            crate::legacy_trial::TrialPrepared::prepare(job.clone())
+            crate::legacy_trial::TrialPrepared::prepare(job.clone(), inspection)
                 .map(|prepared| Box::new(prepared) as Box<dyn PreparedTask>)
         }
         #[cfg(not(feature = "legacy-dev-trial"))]
-        Err(ExecutionError::Unsupported(LEGACY_RUNTIME_BLOCKER.into()))
+        {
+            let _ = inspection;
+            Err(ExecutionError::Unsupported(LEGACY_RUNTIME_BLOCKER.into()))
+        }
     }
 }
 
 // Report the scoped grants separately from host permissions that the
 // compatibility profile does not override.
 pub(crate) fn legacy_boundary_details(mut details: serde_json::Value) -> serde_json::Value {
-    details["filesystem_scope"] = json!("installed_workspace");
+    details["filesystem_scope"] = json!("caller_workspace");
     details["global_reads"] = json!("host_acl");
     details["world_writable_writes"] = json!("host_acl");
     details["system_dns"] = json!("inherit");
@@ -178,13 +192,22 @@ mod legacy_tests {
     use hypershell_core::backend::BackendRegistry;
 
     #[test]
-    fn unqualified_legacy_never_becomes_a_launch_candidate() {
+    fn legacy_selection_requires_a_qualified_service() {
         let registry = BackendRegistry::new(vec![Arc::new(WindowsLegacyBackend)]).unwrap();
+        let report = WindowsLegacyBackend.probe().unwrap();
+        let ready = report.details["infrastructure_ready"] == true;
+        assert_eq!(report.blockers.is_empty(), ready);
+        assert_eq!(report.controls, legacy_controls(ready));
         for requested in ["auto", WINDOWS_LEGACY_BACKEND] {
             let result = registry.select(requested, &[], Boundary::Process, &[]);
-            assert!(matches!(result, Err(reason) if reason.contains(LEGACY_RUNTIME_BLOCKER)));
+            if ready {
+                assert!(cfg!(feature = "legacy-dev-trial"));
+                assert_eq!(result.unwrap().descriptor().id, WINDOWS_LEGACY_BACKEND);
+            } else {
+                assert!(matches!(result, Err(reason) if reason.contains(LEGACY_RUNTIME_BLOCKER)));
+            }
         }
-        let report = WindowsLegacyBackend.probe().unwrap();
+        assert_eq!(report.details["filesystem_scope"], "caller_workspace");
         assert_eq!(report.details["system_dns_policy"], "inherit");
         assert_eq!(report.details["system_dns_enforced"], false);
         assert_eq!(report.details["direct_network_enforced"], false);
@@ -272,13 +295,15 @@ fn windows_path(
 fn validate_optional_writable_file(path: &Path) -> Result<(), ExecutionError> {
     use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
-    let rejected = || ExecutionError::Unsupported(format!(
+    let rejected = || {
+        ExecutionError::Unsupported(format!(
         "filesystem.read_write_files_if_exists requires a regular, singly linked file with no reparse-point ancestors: {}",
         path.display()
-    ));
+    ))
+    };
     for component in path.ancestors() {
         if fs::symlink_metadata(component)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(rejected());

@@ -87,7 +87,7 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 个性化副本以同名遮蔽内置模板；`profile list` 可见两者来源。
 
-**罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] session_control = true` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
+**罩住的是 Agent 本体，不只是它的 CLI。** Agent CLI 往往是瘦客户端：工具执行经 agent 根目录内的 unix socket 委托给常驻的非沙箱网关——这条通道文件系统授权关不上（socket 就在授权目录里）。内置模板关闭了它：`[syscalls] allow_from_default = ["setsid"]` 允许 CLI 在无宿主网关持有 socket 时自起网关子进程，连同模型循环与全部工具执行一起落入沙箱。跑沙箱期间停掉宿主网关（systemd 用户服务即 `systemctl --user stop hermes-gateway`，跑完再启动），沙箱内直接复用系统已装的 agent 环境，零额外自举。无需停机窗口的私有 home 变体作为注释选项保留在模板头部。端到端已验证：授权之外的 `write_file` 以 EROFS 失败。完整证据链见[智能体委托链](docs/agent-delegation.md)。
 
 ### 沙箱保证的边界
 
@@ -100,6 +100,8 @@ Policy v1 和控制面跨平台共享，每个平台打包独立的本机后端�
 Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgroup 执行限额时，可选择[外层资源管理](docs/resources.md#资源管理模式)。只读授权受 [Linux 文件系统校验](docs/filesystem.md#namespace-文件系统视图)约束，目录中的子挂载也会接受检查。
 
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
+
+当 profile 设置 `audit.enabled = true` 时，`run` 和 `check` 每次调用都会在独立目录中写入 `audit.jsonl`，也可用 `--audit-log PATH` 指定其他文件。在 Linux 上，若同时设置 `audit.record_denied = true`，`run` 还会尝试将指定系统调用的拒绝明细写入 `diagnostics.jsonl`。默认路径和 `check --probe-only` 的行为见[审计日志](docs/audit.md)。
 
 Windows 默认离线，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
 

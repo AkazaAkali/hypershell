@@ -3,8 +3,8 @@
 //! namespace/ACL races while applying and verifying the plan before launch.
 
 use hypershell_core::{
-    execution::{ExecutionError, JobSpec},
-    policy::v1::WINDOWS_LEGACY_BACKEND,
+    execution::ExecutionError,
+    policy::{v1::WINDOWS_LEGACY_BACKEND, PolicySnapshot},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -18,13 +18,13 @@ use std::{
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Storage::FileSystem::{
+        FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FILE_TYPE_DISK,
-        FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFileType, GetVolumeInformationW,
     },
     System::{SystemInformation::GetSystemDirectoryW, WindowsProgramming::DRIVE_FIXED},
 };
@@ -58,10 +58,10 @@ pub(crate) struct LegacyFilePlan {
     /// For revalidation only: a snapshot is not a substitute for protected
     /// parent directories, handle-based mutation or serialization.
     pub(crate) workspace_objects: Vec<VerifiedObject>,
+    pub(crate) writable_roots: Vec<PathBuf>,
 }
 
-pub(crate) fn plan(job: &JobSpec) -> Result<LegacyFilePlan, ExecutionError> {
-    let snapshot = &job.snapshot;
+pub(crate) fn plan(snapshot: &PolicySnapshot) -> Result<LegacyFilePlan, ExecutionError> {
     if snapshot.declaration().runtime.backend != WINDOWS_LEGACY_BACKEND {
         return Err(ExecutionError::Unsupported(
             "Legacy file plan requires an explicit windows.legacy policy".into(),
@@ -277,9 +277,7 @@ fn inspect_handle_with_links(
         }
     }
 
-    if !directory
-        && (info.nNumberOfLinks == 0 || (info.nNumberOfLinks > 1 && !allow_image_links))
-    {
+    if !directory && (info.nNumberOfLinks == 0 || (info.nNumberOfLinks > 1 && !allow_image_links)) {
         return Err(refused("file has multiple or unknown hard links", path));
     }
     let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
@@ -321,26 +319,46 @@ fn checked_existing(
 
 /// Read-only identity preflight; a successful observation does not hold
 /// the namespace stable or authorize execution.
-pub(crate) fn inspect_registration_object(path: &Path) -> Result<VerifiedObject, ExecutionError> {
+#[cfg(test)]
+fn inspect_job_object(path: &Path) -> Result<VerifiedObject, ExecutionError> {
     let key = local(path)?;
     if key.parts.is_empty() {
-        return Err(refused("volume root cannot be a registered object", path));
+        return Err(refused("volume root cannot be a job object", path));
     }
     require_ntfs(path, &key)?;
-    // Windows services can register the exact, read-only System32 PowerShell
-    // image even when servicing links it into WinSxS. No ACL target opts in.
+    // Servicing may link the exact System32 PowerShell image into WinSxS.
     checked_existing(path, &key, is_system_powershell(&key))
 }
 
-pub(crate) struct PinnedRegistrationObject {
+pub(crate) struct PinnedObject {
     pub(crate) object: VerifiedObject,
     _chain: Vec<File>,
 }
 
-#[cfg(feature = "legacy-dev-trial")]
-impl PinnedRegistrationObject {
+impl PinnedObject {
+    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
         self._chain.last().expect("pinned object").as_handle()
+    }
+
+    /// Ownership can change while the directory is pinned in the admission queue.
+    pub(crate) fn verify_workspace_owner(
+        &self,
+        caller: &[u8; 28],
+    ) -> io::Result<crate::legacy_acl::FileIdentity> {
+        let file = self._chain.last().expect("pinned object");
+        let identity = crate::legacy_acl::FileIdentity::inspect(file)?;
+        if !identity.directory
+            || identity.volume_serial != self.object.identity.volume_serial
+            || identity.file_index != self.object.identity.file_index
+            || crate::legacy_acl::inspect_workspace_owner(file)? != caller
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Legacy workspace is outside the authenticated caller scope",
+            ));
+        }
+        Ok(identity)
     }
 }
 
@@ -359,14 +377,7 @@ pub(crate) fn local_path_within(path: &Path, parent: &Path) -> io::Result<bool> 
         .within(&local(parent).map_err(io::Error::other)?))
 }
 
-pub(crate) fn pin_registration_object(
-    path: &Path,
-    is_directory: bool,
-) -> Result<PinnedRegistrationObject, ExecutionError> {
-    pin_with_final_access(path, is_directory, None, None, false)
-}
-
-pub(crate) fn pin_trusted_image(path: &Path) -> io::Result<PinnedRegistrationObject> {
+pub(crate) fn pin_trusted_image(path: &Path) -> io::Result<PinnedObject> {
     pin_with_final_access(path, false, None, None, true).map_err(io::Error::other)
 }
 
@@ -376,10 +387,10 @@ fn pin_with_final_access(
     acl_rights: Option<u32>,
     workspace_root_depth: Option<usize>,
     trusted_install: bool,
-) -> Result<PinnedRegistrationObject, ExecutionError> {
+) -> Result<PinnedObject, ExecutionError> {
     let key = local(path)?;
     if key.parts.is_empty() {
-        return Err(refused("volume root cannot be a registered object", path));
+        return Err(refused("volume root cannot be a job object", path));
     }
     require_ntfs(path, &key)?;
     let mut prefix = PathBuf::from(format!("{}:\\", key.drive as char));
@@ -439,7 +450,7 @@ fn pin_with_final_access(
             || object.identity.volume_serial != root.identity.volume_serial
         {
             return Err(refused(
-                "registered path escaped its expected object type or volume",
+                "job path escaped its expected object type or volume",
                 &prefix,
             ));
         }
@@ -450,61 +461,45 @@ fn pin_with_final_access(
     }
     let actual = fs::canonicalize(&prefix).map_err(|e| inspect_failed(&prefix, e))?;
     if !key.same(&local(&actual)?) {
-        return Err(refused(
-            "noncanonical alias or redirected registered path",
-            path,
-        ));
+        return Err(refused("noncanonical alias or redirected job path", path));
     }
-    Ok(PinnedRegistrationObject {
+    Ok(PinnedObject {
         object,
         _chain: chain,
     })
 }
 
-/// Bind the standard-user workspace to the same held ancestor chain as the
-/// installer-approved root. Neither the root nor a neighbouring path qualifies.
-pub(crate) fn pin_caller_workspace(
-    path: &Path,
-    parent: &Path,
-    parent_id: FileIdentity,
-    caller: &[u8; 28],
-) -> io::Result<PinnedRegistrationObject> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_WRITE, READ_CONTROL};
-
-    let deny = || {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Legacy workspace is outside its installed caller scope",
-        )
-    };
-    let child_key = local(path).map_err(io::Error::other)?;
-    let parent_key = local(parent).map_err(io::Error::other)?;
-    if parent_key.parts.is_empty() || !child_key.within(&parent_key) || child_key.same(&parent_key)
-    {
-        return Err(deny());
-    }
-    let pin = pin_with_final_access(path, true, None, Some(child_key.parts.len()), false)
+/// Pin a caller-selected workspace from the volume root. The directory must
+/// be a local NTFS object owned by the authenticated caller.
+pub(crate) fn pin_job_workspace(path: &Path, caller: &[u8; 28]) -> io::Result<PinnedObject> {
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+    let pin = pin_with_final_access(path, true, Some(FILE_TRAVERSE | READ_CONTROL), None, false)
         .map_err(io::Error::other)?;
-    let ancestor = &pin._chain[parent_key.parts.len()];
-    let parent_on_chain = inspect_handle(ancestor, parent).map_err(io::Error::other)?;
-    if parent_on_chain.identity != parent_id || !parent_on_chain.directory {
-        return Err(deny());
-    }
-    // Ancestors are pinned without write/delete share. The workspace root
-    // permits writable directory opens under its own ACL and excludes delete.
-    let control = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let target = inspect_handle(&control, path).map_err(io::Error::other)?;
-    if target.identity != pin.object.identity
-        || !target.directory
-        || crate::legacy_acl::inspect_workspace_owner(&control)? != caller
-    {
-        return Err(deny());
-    }
+    pin.verify_workspace_owner(caller)?;
     Ok(pin)
+}
+
+/// Pin a caller-selected executable. Relative paths, reparse points and
+/// unexpected hard links are refused except the built-in system PowerShell.
+pub(crate) fn pin_job_image(path: &Path) -> io::Result<PinnedObject> {
+    let key = local(path).map_err(io::Error::other)?;
+    if key.parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy refused a volume-root executable",
+        ));
+    }
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Legacy launch requires an explicit .exe image",
+        ));
+    }
+    pin_with_final_access(path, false, None, None, false).map_err(io::Error::other)
 }
 
 /// Open a single scoped ACL target relative to a held native ancestor chain.
@@ -542,13 +537,6 @@ pub(crate) fn open_scoped_acl_target(
     }
     let target = pinned._chain.pop().expect("pinned target");
     Ok((target, pinned._chain))
-}
-
-pub(crate) fn registration_program_outside_workspace(
-    program: &Path,
-    workspace: &Path,
-) -> Result<bool, ExecutionError> {
-    Ok(!local(program)?.within(&local(workspace)?))
 }
 
 fn require_absent(path: &Path) -> Result<(), ExecutionError> {
@@ -593,16 +581,6 @@ fn plan_paths(
     readonly: &[PathBuf],
     optional_absent: &[PathBuf],
 ) -> Result<LegacyFilePlan, ExecutionError> {
-    let protected = [workspace.join(".agents"), workspace.join(".codex")];
-    if writable.len() != 2
-        || readonly.len() + optional_absent.len() != protected.len()
-        || !protected.iter().all(|p| readonly.contains(p) || optional_absent.contains(p))
-    {
-        return Err(refused(
-            "unsupported installed Legacy workspace shape",
-            workspace,
-        ));
-    }
     let work_key = local(workspace)?;
     let scratch_key = local(scratch)?;
     if work_key.parts.is_empty()
@@ -639,10 +617,33 @@ fn plan_paths(
     }
     if !saw_workspace || !saw_scratch {
         return Err(refused(
-            "expected only workspace and scratch write grants",
+            "writable grants must include the workspace and scratch",
             workspace,
         ));
     }
+    let mut writable_roots = vec![workspace.to_path_buf()];
+    let mut objects = walk_workspace(root)?;
+    for path in writable {
+        let key = local(path)?;
+        if key.same(&work_key) || key.same(&scratch_key) {
+            continue;
+        }
+        if key.within(&work_key) || work_key.within(&key) || key.within(&scratch_key) {
+            return Err(refused(
+                "external writable roots must not overlap the workspace or scratch",
+                path,
+            ));
+        }
+        require_ntfs(path, &key)?;
+        let external = checked_existing(path, &key, false)?;
+        if !external.directory {
+            return Err(refused("external writable root must be a directory", path));
+        }
+        writable_roots.push(path.to_path_buf());
+        objects.extend(walk_workspace(external)?);
+    }
+    objects.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    objects.dedup_by(|a, b| a.path == b.path);
 
     let inside_work = |path: &Path| {
         let key = local(path)?;
@@ -673,7 +674,8 @@ fn plan_paths(
         workspace: workspace.to_path_buf(),
         read_only,
         absent_optional,
-        workspace_objects: walk_workspace(root)?,
+        workspace_objects: objects,
+        writable_roots,
     })
 }
 
@@ -681,10 +683,7 @@ fn plan_paths(
 mod tests {
     use super::*;
     use hypershell_core::policy::{CompileContext, PolicyCompiler};
-    use std::{
-        sync::Arc,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -705,7 +704,7 @@ mod tests {
         }
     }
 
-    fn job(root: &Path, extra_deny: Option<&str>) -> JobSpec {
+    fn policy(root: &Path, extra_deny: Option<&str>) -> PolicySnapshot {
         let workspace = root.join("workspace");
         fs::create_dir_all(workspace.join(".agents")).unwrap();
         fs::write(workspace.join(".agents").join("protected"), "fixture").unwrap();
@@ -718,15 +717,14 @@ mod tests {
         let source = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
         let patched =
             extra_deny.map(|rule| source.replace("deny = []", &format!("deny = [\"{rule}\"]")));
-        let snapshot = PolicyCompiler::new(None)
+        PolicyCompiler::new(None)
             .compile_source(
                 "windows-legacy",
                 patched.as_deref().unwrap_or(source),
                 &context,
                 None,
             )
-            .unwrap();
-        JobSpec::new(Arc::new(snapshot), ["placeholder"])
+            .unwrap()
     }
 
     #[test]
@@ -739,8 +737,21 @@ mod tests {
         let workspace = temp.0.join("workspace");
         fs::create_dir(&workspace).unwrap();
         let moved = temp.0.join("moved");
-        let depth = local(&workspace).unwrap().parts.len();
-        let pin = pin_with_final_access(&workspace, true, None, Some(depth), false).unwrap();
+        let pin = pin_with_final_access(
+            &workspace,
+            true,
+            Some(FILE_TRAVERSE | windows_sys::Win32::Storage::FileSystem::READ_CONTROL),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(pin.verify_workspace_owner(&[0; 28]).is_err());
+        let owner = crate::legacy_acl::inspect_workspace_owner(pin._chain.last().unwrap()).unwrap();
+        if let Ok(caller) = owner.try_into() {
+            let authorized = pin_job_workspace(&workspace, &caller).unwrap();
+            let identity = authorized.verify_workspace_owner(&caller).unwrap();
+            assert_eq!(identity.file_index, pin.object.identity.file_index);
+        }
         let writer = OpenOptions::new()
             .access_mode(FILE_ADD_FILE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -756,22 +767,45 @@ mod tests {
     #[test]
     fn explicit_job_preserves_readonly_and_never_creates_scratch() {
         let root = TestDir::new();
-        let job = job(&root.0, None);
-        let plan = plan(&job).unwrap();
-        let workspace = job.snapshot.workspace_root();
+        let snapshot = policy(&root.0, None);
+        let plan = plan(&snapshot).unwrap();
+        let workspace = snapshot.workspace_root();
         assert_eq!(plan.workspace, workspace);
         assert_eq!(plan.read_only, [workspace.join(".agents")]);
-        assert_eq!(
-            plan.absent_optional,
-            [workspace.join(".codex")]
-        );
-        assert_eq!(plan.create_scratch, job.snapshot.job_scratch_root());
+        assert_eq!(plan.absent_optional, [workspace.join(".codex")]);
+        assert_eq!(plan.create_scratch, snapshot.job_scratch_root());
         assert!(!plan.create_scratch.exists());
-        assert!(
-            plan.workspace_objects
-                .iter()
-                .any(|object| object.path == workspace.join(".agents").join("protected"))
-        );
+        assert!(plan
+            .workspace_objects
+            .iter()
+            .any(|object| object.path == workspace.join(".agents").join("protected")));
+    }
+
+    #[test]
+    fn generic_workspace_does_not_require_agents_or_codex() {
+        let root = TestDir::new();
+        let workspace = root.0.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let context = CompileContext {
+            workspace: workspace.clone(),
+            job_scratch: root.0.clone(),
+            agent_root: root.0.clone(),
+            uid: 0,
+        };
+        let source = include_str!("../../../profiles/windows/legacy-tool-execution.toml")
+            .replace("\r\n", "\n")
+            .replace(
+                "read_only_if_exists = [\n    \"${WORKSPACE}/.agents\",\n    \"${WORKSPACE}/.codex\",\n]",
+                "read_only_if_exists = []",
+            );
+        assert!(source.contains("read_only_if_exists = []"));
+        let snapshot = PolicyCompiler::new(None)
+            .compile_source("windows-legacy", &source, &context, None)
+            .unwrap();
+        let plan = plan(&snapshot).unwrap();
+        assert!(plan.read_only.is_empty());
+        assert!(plan.absent_optional.is_empty());
+        assert_eq!(plan.workspace, workspace);
     }
 
     #[test]
@@ -779,33 +813,34 @@ mod tests {
         let root = TestDir::new();
         fs::create_dir_all(root.0.join("workspace").join("deny")).unwrap();
         for rule in ["${WORKSPACE}/deny", "${WORKSPACE}/absent"] {
-            assert!(
-                plan(&job(&root.0, Some(rule)))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("does not support explicit deny rules")
-            );
+            assert!(plan(&policy(&root.0, Some(rule)))
+                .unwrap_err()
+                .to_string()
+                .contains("does not support explicit deny rules"));
         }
     }
 
     #[test]
     fn rejects_hardlink_to_an_object_outside_workspace() {
         let root = TestDir::new();
-        let job = job(&root.0, None);
+        let snapshot = policy(&root.0, None);
         let outside = root.0.join("unshared");
         fs::write(&outside, "fixture").unwrap();
-        let shell_lookalike = job.snapshot.workspace_root().join("powershell.exe");
+        let shell_lookalike = snapshot.workspace_root().join("powershell.exe");
         fs::hard_link(&outside, &shell_lookalike).unwrap();
-        assert!(inspect_registration_object(&shell_lookalike).is_err());
-        assert!(pin_registration_object(&shell_lookalike, false).is_err());
-        assert!(plan(&job).unwrap_err().to_string().contains("hard links"));
+        assert!(inspect_job_object(&shell_lookalike).is_err());
+        assert!(pin_job_image(&shell_lookalike).is_err());
+        assert!(plan(&snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("hard links"));
     }
 
     #[test]
     fn system_powershell_can_be_observed_and_pinned() {
         let path = system_powershell().expect("native system directory");
-        let observed = inspect_registration_object(&path).unwrap();
-        let pinned = pin_registration_object(&path, false).unwrap();
+        let observed = inspect_job_object(&path).unwrap();
+        let pinned = pin_job_image(&path).unwrap();
         assert!(!observed.directory);
         assert_eq!(observed.identity, pinned.object.identity);
     }
@@ -813,11 +848,9 @@ mod tests {
     #[test]
     fn windows_matching_handles_case_and_prefix_but_not_siblings() {
         let root = local(Path::new(r"C:\Work")).unwrap();
-        assert!(
-            local(Path::new(r"\\?\c:\WORK\child"))
-                .unwrap()
-                .within(&root)
-        );
+        assert!(local(Path::new(r"\\?\c:\WORK\child"))
+            .unwrap()
+            .within(&root));
         assert!(!local(Path::new(r"C:\Workspace")).unwrap().within(&root));
         for invalid in [
             r"\\host\Share",

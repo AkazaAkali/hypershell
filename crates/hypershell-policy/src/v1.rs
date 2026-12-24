@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::Ipv4Addr;
 
 use hypershell_exec_rules::ExecRules;
 use serde::{ser::SerializeStruct, Serialize};
@@ -128,10 +129,6 @@ pub struct Syscalls {
     pub additional_deny: Vec<String>,
     pub action: Action,
     pub notify: Vec<String>,
-    /// Declared by service-supervisor payloads: children may create their own
-    /// sessions (setsid). Off by default; job control otherwise cannot leave
-    /// the launcher's session.
-    pub session_control: bool,
     #[serde(flatten)]
     pub linux: LinuxSyscallPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +206,25 @@ impl Network {
         self.ingress_default == "deny" && self.dns == "inherit" && self.denies_direct_network()
     }
 
+    /// Legacy permits loopback TCP ingress independently of its L4 egress policy.
+    pub fn is_legacy_enforceable(&self) -> bool {
+        if !matches!(self.ingress_default.as_str(), "deny" | "allow")
+            || self.dns != "inherit"
+            || self.tls.mode != "passthrough"
+            || !self.http.rules.is_empty()
+        {
+            return false;
+        }
+        match self.egress.default.as_str() {
+            "deny" => self.egress.allow.is_empty(),
+            "allowlist" => {
+                !self.egress.allow.is_empty()
+                    && self.egress.allow.iter().all(EgressRule::is_legacy_l4_tcp)
+            }
+            _ => false,
+        }
+    }
+
     pub fn allows_ingress(&self) -> bool {
         self.ingress_default == "allow"
     }
@@ -236,6 +252,24 @@ pub struct EgressRule {
     pub protocols: Vec<String>,
     pub inspection: String,
     pub enforcement: String,
+}
+
+/// Legacy egress targets a single IPv4 address, optionally written as a /32.
+pub fn parse_legacy_ipv4_target(value: &str) -> Option<Ipv4Addr> {
+    value.strip_suffix("/32").unwrap_or(value).parse().ok()
+}
+
+impl EgressRule {
+    pub fn is_legacy_l4_tcp(&self) -> bool {
+        self.inspection == "l4"
+            && self.enforcement == "host"
+            && self.protocols.iter().all(|protocol| protocol == "tcp")
+            && !self.protocols.is_empty()
+            && self
+                .cidrs
+                .iter()
+                .all(|cidr| parse_legacy_ipv4_target(cidr).is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -277,6 +311,12 @@ pub struct Resources {
 impl Resources {
     pub fn wall_time_ms(&self) -> Option<u64> {
         (self.wall_time != 0).then_some(self.wall_time)
+    }
+
+    /// A combined limit exists only when both streams are bounded.
+    pub fn output_budget(&self) -> Option<u64> {
+        (self.stdout_max != 0 && self.stderr_max != 0)
+            .then(|| self.stdout_max.saturating_add(self.stderr_max))
     }
 }
 
@@ -851,6 +891,13 @@ const ROOT_KEYS: &[&str] = &[
 ];
 
 impl PolicyDocumentV1 {
+    /// A compatible rule set alone does not opt another backend into Legacy enforcement.
+    pub fn legacy_network(&self) -> Option<&Network> {
+        self.network.as_ref().filter(|network| {
+            self.runtime.backend == WINDOWS_LEGACY_BACKEND && network.is_legacy_enforceable()
+        })
+    }
+
     /// Use an allowed entry when preparing a Seatbelt profile without a job command.
     pub fn preparation_entry(&self) -> &str {
         self.execution
@@ -923,10 +970,10 @@ impl PolicyDocumentV1 {
                     &format!("cannot be enforced by {}", runtime.backend),
                 );
             }
-            if legacy && !network.as_ref().is_some_and(Network::is_legacy_direct_deny) {
+            if legacy && !network.as_ref().is_some_and(Network::is_legacy_enforceable) {
                 v.error(
                     "network".into(),
-                    "windows.legacy requires denied direct ingress/egress and explicit network.dns = inherit",
+                    "windows.legacy requires inherited DNS and either denied or L4 TCP allowlisted egress",
                 );
             } else if !legacy
                 && network
@@ -1507,7 +1554,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             additional_deny: Vec::new(),
             action: Action::Errno,
             notify: Vec::new(),
-            session_control: false,
             linux: LinuxSyscallPolicy::default(),
             sockets: None,
         };
@@ -1521,7 +1567,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             "action",
             "additional_deny",
             "notify",
-            "session_control",
             "allow_from_default",
             "sockets",
         ],
@@ -1595,7 +1640,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
         action,
         additional_deny,
         notify: names(v, "notify"),
-        session_control: t.has("session_control") && t.boolean(v, "session_control", "false"),
         linux,
         sockets,
     }
@@ -1623,7 +1667,7 @@ fn read_network(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Option<Ne
         ],
     );
     let ingress_default = if t.has("ingress_default") {
-        let choices: &[&str] = if !matches!(backend, "linux.process" | "windows.mxc") {
+        let choices: &[&str] = if !legacy && !matches!(backend, "linux.process" | "windows.mxc") {
             &["deny"]
         } else {
             &["deny", "allow"]
@@ -2026,9 +2070,30 @@ fn read_resources(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Resourc
         }
     };
     resources.wall_time = wall_time;
-    resources.stdout_max = t.quantity(v, "stdout_max", BYTES, false, "2MiB");
-    resources.stderr_max = t.quantity(v, "stderr_max", BYTES, false, "2MiB");
+    resources.stdout_max = read_output_limit(&t, v, "stdout_max", backend);
+    resources.stderr_max = read_output_limit(&t, v, "stderr_max", backend);
     resources
+}
+
+fn read_output_limit(t: &Scope<'_>, v: &mut Validator, name: &str, backend: &str) -> u64 {
+    match t
+        .table
+        .and_then(|table| table.get(name))
+        .and_then(Value::as_str)
+    {
+        Some("unlimited") => {
+            if backend != WINDOWS_LEGACY_BACKEND {
+                v.error(
+                    t.field(name),
+                    format!(
+                        "unlimited {name} is supported only by windows.legacy forward delivery"
+                    ),
+                );
+            }
+            0
+        }
+        _ => t.quantity(v, name, BYTES, false, "2MiB"),
+    }
 }
 
 fn read_execution(root: &Scope<'_>, v: &mut Validator) -> Execution {
@@ -2416,11 +2481,11 @@ enforcement = "host"
             assert!(network.allows_ingress());
             assert_eq!(network.is_offline(), profile != proxy);
         }
-        assert!(PolicyDocumentV1::parse(proxy)
-            .unwrap()
-            .network
-            .unwrap()
-            .tls_passthrough_allowlist());
+        let mxc = PolicyDocumentV1::parse(proxy).unwrap();
+        let network = mxc.network.as_ref().unwrap();
+        assert!(network.tls_passthrough_allowlist());
+        assert!(network.is_legacy_enforceable());
+        assert!(mxc.legacy_network().is_none());
         for (a, b) in [
             (r#"ingress_default = "allow""#, ""),
             (r#"ingress_default = "allow""#, r#"ingress_default = "deny""#),
@@ -2456,11 +2521,11 @@ enforcement = "host"
     }
 
     #[test]
-    fn legacy_requires_explicit_inherited_dns_and_denied_direct_network() {
+    fn legacy_requires_inherited_dns_and_defaults_to_denied_direct_traffic() {
         let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
-        let parsed = PolicyDocumentV1::parse(profile).unwrap();
+        let mut parsed = PolicyDocumentV1::parse(profile).unwrap();
         assert_eq!(parsed.runtime.backend, WINDOWS_LEGACY_BACKEND);
-        let network = parsed.network.unwrap();
+        let network = parsed.legacy_network().unwrap();
         assert!(network.is_legacy_direct_deny());
         assert!(!network.is_offline());
         for modified in [
@@ -2475,8 +2540,77 @@ enforcement = "host"
         ] {
             assert!(issue_paths(&modified).contains(&"network".into()));
         }
-        let ingress = profile.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
-        assert!(issue_paths(&ingress).contains(&"network.ingress_default".into()));
+        let implicit = profile.replace("ingress_default = \"deny\"", "");
+        assert_eq!(
+            PolicyDocumentV1::parse(&implicit).unwrap().legacy_network(),
+            Some(network)
+        );
+        let invalid = profile.replace("ingress_default = \"deny\"", "ingress_default = \"all\"");
+        assert!(issue_paths(&invalid).contains(&"network.ingress_default".into()));
+
+        parsed.network.as_mut().unwrap().dns = "deny".into();
+        assert!(parsed.legacy_network().is_none());
+    }
+
+    #[test]
+    fn legacy_ipv4_targets_are_single_addresses() {
+        let address = Ipv4Addr::new(203, 0, 113, 10);
+        for target in ["203.0.113.10", "203.0.113.10/32"] {
+            assert_eq!(parse_legacy_ipv4_target(target), Some(address));
+        }
+        for target in [
+            "203.0.113.0/24",
+            "203.0.113.10/32/32",
+            "203.0.113.256",
+            "::1",
+            "::ffff:203.0.113.10/32",
+            "example.com",
+        ] {
+            assert_eq!(parse_legacy_ipv4_target(target), None, "{target}");
+        }
+    }
+
+    #[test]
+    fn legacy_loopback_ingress_is_independent_of_egress() {
+        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml")
+            .replace("\r\n", "\n");
+        let allowlist = profile.replace(
+            "default = \"deny\"\nallow = []",
+            "default = \"allowlist\"\nallow = [{ id = \"web\", hosts = [\"example.com\"], cidrs = [], ports = [443], protocols = [\"tcp\"], inspection = \"l4\", enforcement = \"host\" }]",
+        );
+        assert_ne!(profile, allowlist);
+        for source in [&profile, &allowlist] {
+            let base = PolicyDocumentV1::parse(source).unwrap();
+            let enabled =
+                source.replace("ingress_default = \"deny\"", "ingress_default = \"allow\"");
+            let enabled = PolicyDocumentV1::parse(&enabled).unwrap();
+            assert_ne!(
+                crate::document_hash(&base).unwrap(),
+                crate::document_hash(&enabled).unwrap()
+            );
+            let network = enabled.legacy_network().unwrap();
+            assert!(network.allows_ingress());
+            assert!(!network.is_legacy_direct_deny());
+            assert_eq!(network.egress, base.legacy_network().unwrap().egress);
+        }
+        let host = allowlist.replace("cidrs = []", "cidrs = [\"203.0.113.10/32\"]");
+        assert!(PolicyDocumentV1::parse(&host)
+            .unwrap()
+            .legacy_network()
+            .is_some());
+        let wide = allowlist.replace("cidrs = []", "cidrs = [\"203.0.113.0/24\"]");
+        assert!(issue_paths(&wide).contains(&"network".into()));
+    }
+
+    #[test]
+    fn legacy_supports_unlimited_output() {
+        let profile = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let unlimited = profile
+            .replace("stdout_max = \"1MiB\"", "stdout_max = \"unlimited\"")
+            .replace("stderr_max = \"1MiB\"", "stderr_max = \"unlimited\"");
+        let parsed = PolicyDocumentV1::parse(&unlimited).unwrap();
+        assert_eq!(parsed.resources.stdout_max, 0);
+        assert_eq!(parsed.resources.stderr_max, 0);
     }
 
     #[test]

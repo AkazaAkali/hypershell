@@ -117,6 +117,8 @@ impl PolicyCompiler {
             declaration: document.clone(),
             context: context.clone(),
             job: job.clone(),
+            #[cfg(windows)]
+            source: declaration.source.clone(),
             fs,
             limits: Limits {
                 max_memory: None,
@@ -1055,6 +1057,21 @@ fn canonical(path: &Path) -> Result<PathBuf, PolicyError> {
         path: path.to_owned(),
         source,
     })
+}
+
+impl FsPolicy {
+    /// Check both the names and the backing locations, including missing
+    /// leaves such as a job scratch directory that will be created later.
+    pub fn overlaps_writable(&self, path: &Path) -> Result<bool, PolicyError> {
+        let real = physical_location(path)?;
+        let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        for grant in self.writable.iter().chain(&self.optional_writable_files) {
+            if overlaps(path, grant) || overlaps(&real, &physical_location(grant)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Resolve an existing ancestor when checking that a Job narrows a grant.

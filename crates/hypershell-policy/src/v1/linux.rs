@@ -28,6 +28,8 @@ impl LinuxSyscallPolicy {
                     | "process_mrelease"
                     | "quotactl_fd"
                     | "open_tree_attr"
+                    | "setsid"
+                    | "setpgid"
             ) {
                 return Err("unsupported default syscall exception");
             }

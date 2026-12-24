@@ -86,7 +86,7 @@ cd /path/to/project && hypershell run --profile hermes -- hermes ...
 
 The personalized copy shadows the bundled template under its own name; `profile list` shows both origins.
 
-**Confining the agent, not just its CLI.** Agent CLIs are often thin clients that delegate tool execution to a long-lived, unsandboxed gateway over a unix socket inside the agent root — a channel filesystem grants alone cannot close (the socket lives in an authorized directory). The bundled template closes it: `[syscalls] session_control = true` allows the CLI to self-start the gateway as its own child, which lands inside the sandbox. Stop the host gateway for the duration of the run (for a systemd user service, `systemctl --user stop hermes-gateway`, then start it again afterwards) and the whole agent — model loop and every tool call — executes inside the sandbox, reusing the system-installed agent environment with no extra bootstrap. A private-home variant without the stop window is kept as a commented option in the template header. Verified end to end: `write_file` outside the grants fails with EROFS. Details and the full evidence chain are in [agent delegation](docs/agent-delegation.md).
+**Confining the agent, not just its CLI.** Agent CLIs are often thin clients that delegate tool execution to a long-lived, unsandboxed gateway over a unix socket inside the agent root — a channel filesystem grants alone cannot close (the socket lives in an authorized directory). The bundled template closes it: `[syscalls] allow_from_default = ["setsid"]` allows the CLI to self-start the gateway as its own child, which lands inside the sandbox. Stop the host gateway for the duration of the run (for a systemd user service, `systemctl --user stop hermes-gateway`, then start it again afterwards) and the whole agent — model loop and every tool call — executes inside the sandbox, reusing the system-installed agent environment with no extra bootstrap. A private-home variant without the stop window is kept as a commented option in the template header. Verified end to end: `write_file` outside the grants fails with EROFS. Details and the full evidence chain are in [agent delegation](docs/agent-delegation.md).
 
 ### What the sandbox guarantees
 
@@ -99,6 +99,8 @@ Policy v1 and the controller are shared. Each build links its native backend. Li
 Linux uses delegated cgroup v2 in the default resource mode. Deployments that enforce limits in an outer cgroup can select [external resource management](docs/resources.md#资源管理模式). Read-only grants are subject to the [Linux filesystem checks](docs/filesystem.md#namespace-文件系统视图), including the checks on nested mounts.
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
+
+When the profile sets `audit.enabled = true`, `run` and `check` write `audit.jsonl` in a new directory for each invocation. Use `--audit-log PATH` to choose a different file. On Linux, `run` also attempts to record selected denials in `diagnostics.jsonl` when `audit.record_denied = true`. See [audit logs](docs/audit.md) for default paths and the behavior of `check --probe-only`.
 
 Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
 

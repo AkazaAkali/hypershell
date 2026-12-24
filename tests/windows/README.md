@@ -55,27 +55,38 @@ assertions. The default-MXC regression is also tested when omitting
 Before running any Legacy smoke or qualification command below, use the
 ordinary caller approved by the Legacy installation. Both `smoke.py` and
 `qualify_legacy.py` create their temporary workspaces with Python's
-`tempfile`. Set `TEMP` and `TMP` in this caller's PowerShell session to the
-existing, writable `ProjectParent` registered by `legacy-setup.ps1`; for
-example, if installation used `-ProjectParent C:\Test\projects`:
+`tempfile`. Set `TEMP` and `TMP` in this caller's PowerShell session to an
+existing caller-owned directory on a local NTFS volume, for example:
 
 ```powershell
-$projectParent = (Resolve-Path -LiteralPath 'C:\Test\projects').Path
-$env:TEMP = $projectParent
-$env:TMP = $projectParent
+$workspaceParent = (Resolve-Path -LiteralPath 'C:\Test\projects').Path
+$env:TEMP = $workspaceParent
+$env:TMP = $workspaceParent
 py -c "import tempfile; print(tempfile.gettempdir())"
 ```
 
-Verify the printed path is the registered project parent before continuing.
-Python creates disposable caller-owned workspaces beneath that parent.
-A temporary directory outside the registered scope cannot be used for
-Legacy workloads. Keep the same temporary parent for both profiles when
-comparing MXC and Legacy.
+Verify the printed path is that caller-owned parent before continuing.
+Python creates disposable workspaces beneath it. Keep the same temporary
+parent for both profiles when comparing MXC and Legacy.
 
 ```powershell
 py tests/windows/smoke.py --runtime $runtime --profile windows-tool-execution --powershell $pwsh --sdk
 py tests/windows/smoke.py --runtime $runtime --profile windows-legacy --powershell $pwsh --sdk
+py tests/windows/legacy_generic.py --runtime $runtime --workspace-parent C:\Test\projects
 ```
+
+`legacy_generic.py` checks infrastructure readiness, runs an unregistered
+executable, then runs the same PowerShell listener with two dynamically
+assigned TCP ports on `127.0.0.1`. The host checks both connections and the
+listener's accepted count. Both must fail with `ingress_default = "deny"` and
+succeed with `"allow"`. Direct egress stays denied in both profiles. In an
+isolated VM, also verify that UDP, IPv6, non-loopback traffic and listeners
+in a different child image remain blocked.
+
+Exercise service-style workloads with a generic executable and a caller-selected
+profile. Verify independent stdout and stderr delivery, a silent startup,
+cancellation, and process-tree cleanup. Product launcher and API checks belong
+to the caller's acceptance suite.
 
 ## Legacy qualification (not part of the runtime)
 
@@ -95,7 +106,7 @@ When the ordinary Legacy caller cannot open a worker descendant with
 `SYNCHRONIZE` access, use an independent SYSTEM observer in the disposable VM.
 Create a fresh empty directory accessible to the ordinary caller and SYSTEM.
 The observer directory only exchanges cleanup witnesses; keep the caller's
-`TEMP` and `TMP` set to its registered `ProjectParent` as above.
+`TEMP` and `TMP` set to the caller-owned workspace parent as above.
 Run the first command in the trusted SYSTEM session, then run the second
 command in the approved ordinary caller session. The same process handle is
 held across each cancel, disconnect, or foreground exit operation.
@@ -117,7 +128,7 @@ interpret the result as full offline isolation.
 
 ### Legacy workspace metadata acceptance
 
-Run with the registered Legacy service and its approved project parent. The
+Run with the installed Legacy service and a caller-owned workspace parent. The
 script uses disposable workspaces. It verifies file and directory deletion,
 file creation and moves under `.git`, and preservation of `.agents` and
 `.codex`. It also checks restored ACLs and whether a follow-up task can start.
@@ -132,8 +143,8 @@ Use `--concurrency` to run those checks alongside the deletion suite.
 
 ### Legacy Git for Windows acceptance
 
-Use the registered Legacy service, its approved project parent, and the
-registered Git for Windows installation outside the project tree. Run from
+Use the installed Legacy service, a caller-owned workspace parent, and a
+protected Git for Windows installation outside the project tree. Run from
 the approved ordinary caller account.
 
 ```powershell

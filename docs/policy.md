@@ -12,12 +12,13 @@
 | `identity` | `unprivileged` 要求非 root 身份。`dedicated_user` 指定身份，跨 UID/GID 需要实际凭证和映射权限。`inherit` 使用调用方身份。初始环境、工作目录和 `umask` 逐任务应用 |
 | `filesystem` | 默认拒绝访问未被授权覆盖的宿主路径。通过任务私有 mount namespace 安装 `read_only`、`read_write` 和存在的 `read_only_if_exists` 授权。显式 `deny` 优先，覆盖目标目录及其子树，适用于可写父目录下的嵌套路径。设备通过独立的设备视图授权 |
 | `isolation` | 分别选择进程、IPC 和主机名视图的 `private` 或 `inherit`。私有主机名视图可以设置 `hostname` |
-| `network.ingress_default` | 默认为 `deny`。Linux 与 Windows MXC 可设为 `allow`，分别开放宿主回环 TCP 和私有网络入站，出站规则不变。其他后端及 `auto` 拒绝 allow。Linux 需私有 PID 命名空间。MXC 代理必须显式设置 allow。有效策略见 `network_ingress` 和 MXC 的 `mxc_ingress`。共享网关被攻破可影响同一控制器下的所有代理任务。 |
+| `network.ingress_default` | 可省略，默认 `deny`。`allow` 在 Linux 上发布宿主回环 TCP 端口，需要私有 PID 命名空间。Windows MXC 允许私有网络入站，代理模式必须显式允许。Windows Legacy 仅允许本机 `127.0.0.1` 通过 TCP 连接入口程序的 `127.0.0.1` 任意端口，出站策略独立。其他后端及 `auto` 拒绝 `allow`。详见[网络策略](network.md)。 |
 | `network` | 可省略。省略时继承启动器的网络，不安装网络过滤规则。Linux 显式离线策略通过私有 network namespace 和 seccomp 执行；非离线白名单通过 host 侧 Hypershell 网关、受信 bridge 和 HTTP/HTTPS 代理环境执行域名、CIDR、端口及 HTTP 方法/路径控制。Windows MXC 默认 profile 离线，省略网络声明时开放宿主网络，非空白名单使用 PSEC 与共享网关的任务专用端口。透传要求全部为 `l4` 且 HTTP 规则为空。只有 linux.process 可选 mitmdump 或允许 Unix socket 客户端，其他后端要求 `proxy_backend = "rust"`、`unix_socket_clients = "deny"`。macOS 公共出站白名单仍未实现 |
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
-| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。`session_control = true` 是服务监督载荷的显式信任声明：仅解除 `setsid` 的无条件拒绝（监督进程为每个服务建独立会话以便按进程组收割）；pid namespace、cgroup 与其余固定拒绝集（含 `setns`）不受影响，默认仍拒绝 |
+| `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。非交互任务默认拒绝 `setsid` 和 `setpgid`。使用 `allow_from_default` 分别授权，其他限制继续生效。 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
-| `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `execution`、`workspace`、`secrets`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `audit` | CLI 记录主日志和拒绝明细。列为必需控制时仍拒绝执行 |
 | `backend.microvm` | 可省略。目前仅做声明校验 |
 | `backend.macos` | 可省略。用于 `runtime.backend = "macos.seatbelt"` 的后端专用配置 |
 
@@ -41,10 +42,21 @@ Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数�
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
 | `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
-| `audit.enabled` | `true`、`false` | 必填 |
-| `audit.record_denied` | `true`、`false` | 必填 |
 
-Linux 上使用 `run --audit-log PATH` 将主审计写入 `PATH`。当 `audit.enabled` 和 `audit.record_denied` 都为 `true` 时，HyperShell 默认尝试启用 Seccomp Notify。启用后，首次记录[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)时会在主日志同目录新建 `diagnostics.jsonl`。仅设置这两个字段不会创建日志文件。
+### 审计配置
+
+Linux profile 必须显式填写 `[audit]` 的六个布尔字段（`true` 或 `false`）。缺项会导致校验失败，不会自动沿用内置模板的值。
+
+| 配置项 | 作用 |
+|---|---|
+| `audit.enabled` | 控制加载 profile 的 `run` 和 `check` 是否记录主日志。关闭时即使传入 `--audit-log` 也不写文件。开启时优先使用指定路径，未指定则使用[默认目录](audit.md#默认目录) |
+| `audit.record_allowed` | 控制受管代理是否记录放行的请求，不开启代理 |
+| `audit.record_denied` | 审计开启时，控制结构化入口拒绝详情和 Linux 运行时拒绝明细。关闭后仍保留主日志和入口错误 |
+| `audit.record_process_events` | 当前不单独控制 CLI 的进程生命周期事件 |
+| `audit.record_network_events` | 当前不单独控制 CLI 的网络事件 |
+| `audit.redact_secrets` | 控制主日志、拒绝明细及降级输出中带有凭据标记的值是否替换为 `***` |
+
+Linux `run` 在 `enabled` 和 `record_denied` 均为 `true` 时，默认尝试启用 Seccomp Notify，首次收到[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)后在主日志同目录创建 `diagnostics.jsonl`。
 
 > **任务中断风险**
 >
@@ -175,7 +187,7 @@ hostname = "agent-runner"
 
 `process_view = "inherit"` 让任务沿用外层 PID namespace 中的进程编号和视图。HyperShell 仍创建独立的用户和挂载 namespace。任务需要通过 `ps` 查询外层进程时，可在 `filesystem.read_only` 中授权 `/proc`。
 
-使用 `resources.mode = "external"` 且继承 PID 视图时，固定进程组清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)并关闭 `session_control`。将下例的隔离、只读授权和系统调用字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
+使用 `resources.mode = "external"` 且继承 PID 视图时，任务清理要求有效授权整个 `/proc` 根目录。仅授权个别 `/proc` 文件不足以满足该组合，准备阶段会拒绝启动。该组合还要求[非交互启动](pty.md#标准输入输出模式)。将下例的隔离和只读授权字段合入现有分组，保留该业务需要的其他字段。用下例整体替换 `[resources]`，同时从 `runtime.required_controls` 移除 `resources`。
 
 ```toml
 [isolation]
@@ -184,8 +196,6 @@ process_view = "inherit"
 [filesystem]
 read_only = ["/proc", "/usr", "/lib", "/bin", "/etc/ld.so.cache"]
 
-[syscalls]
-session_control = false
 
 [resources]
 mode = "external"
@@ -194,7 +204,7 @@ stdout_max = "1MiB"
 stderr_max = "1MiB"
 ```
 
-运行时核验 `/proc` 对应启动器的 PID namespace，固定来源，保留原有屏蔽挂载并递归设为只读。外层允许公开的进程编号和状态等信息仍可见。读取具体进程文件由内核按访问者和目标进程的权限核验。任务沿用启动器的会话并使用固定进程组。部署要求见[任务生命周期](lifecycle.md#准备启动和回收)。
+运行时核验 `/proc` 对应启动器的 PID namespace，固定来源，保留原有屏蔽挂载并递归设为只读。外层允许公开的进程编号和状态等信息仍可见。读取具体进程文件由内核按访问者和目标进程的权限核验。默认沿用启动器的会话并使用固定进程组。若显式授权会话或进程组变更，任务会使用独立监督进程。部署要求见[任务生命周期](lifecycle.md#准备启动和回收)。
 
 ## 任务绑定与收紧
 
@@ -228,7 +238,7 @@ Linux 允许在授权列表中声明末组件为符号链接的路径。链接�
 
 ### 设备视图
 
-Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。六份内置 Linux profile 使用 `allow`，这六份 profile 的附加设备列表均为空。
+Linux 配置文件必须显式填写 `devices_default` 和 `devices_allow`。没有额外设备时填写 `devices_allow = []`。七份内置 Linux profile 使用 `allow`，这七份 profile 的附加设备列表均为空。
 
 | 模式 | Linux 行为 |
 |---|---|

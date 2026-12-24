@@ -2,17 +2,21 @@
 
 #[cfg(target_os = "linux")]
 mod denials;
+#[cfg(target_os = "linux")]
+mod rotation;
+mod storage;
 use serde_json::{json, Value};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Write},
     path::Path,
 };
+use storage::{Destination, Fallback};
 
 use hypershell_core::{
     audit::{AuditEvent, AuditSink, Context, JsonlSink, Resource},
     backend::{BackendProbe, PreparationReport},
-    execution::{ExecutionError, JobId, JobResult, TerminationReason},
+    execution::{ExecutionError, JobId, JobResult, OutputUsage, TerminationReason},
     policy::{ExpansionEntry, PolicySnapshot},
 };
 
@@ -24,47 +28,81 @@ pub(crate) type Prepared<'a> = (
     Option<&'a [ExpansionEntry]>,
 );
 
-#[cfg(unix)]
-use crate::run_cmd::fd_stat;
-#[cfg(unix)]
-use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::fs::OpenOptionsExt,
-};
-
-/// File-open flags for the explicit audit destination.
-#[cfg(unix)]
-const AUDIT_OPEN_FLAGS: i32 =
-    libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-
 pub(crate) struct Audit {
     // One serialized record at a time. Started is drained without blocking the
     // job's control loop; no borrowed policy/result survives in this queue.
     encoder: JsonlSink<Vec<u8>>,
     file: Option<File>,
     offset: usize,
-    failed: bool,
+    retry_len: Option<u64>,
+    destination: Option<Destination>,
+    fallback: Fallback,
+    enabled: bool,
     #[cfg(target_os = "linux")]
     denials: Option<denials::Session>,
 }
 
 impl Audit {
-    pub(crate) fn new(path: Option<&Path>) -> io::Result<Self> {
-        let file = path.map(explicit_audit_file).transpose()?;
-        Ok(Self {
-            encoder: JsonlSink::new(Vec::new()),
-            file,
+    pub(crate) fn probe(path: Option<&Path>) -> io::Result<Self> {
+        Self::open(path.map(Destination::explicit).map(Ok), true)
+    }
+
+    pub(crate) fn for_policy(
+        snapshot: &PolicySnapshot,
+        path: Option<&Path>,
+        no_notify: bool,
+    ) -> io::Result<Self> {
+        let policy = &snapshot.declaration().audit;
+        let destination = policy.enabled.then(|| match path {
+            Some(path) => Ok(Destination::explicit(path)),
+            None => Destination::for_run(snapshot),
+        });
+        let audit = Self::open(destination, policy.redact_secrets)?;
+        #[cfg(target_os = "linux")]
+        let audit = Self {
+            denials: policy
+                .enabled
+                .then(|| denials::Session::new(policy, no_notify)),
+            ..audit
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = no_notify;
+        Ok(audit)
+    }
+
+    fn open(target: Option<io::Result<Destination>>, redact: bool) -> io::Result<Self> {
+        let mut audit = Self {
+            enabled: target.is_some(),
+            file: None,
+            destination: None,
+            encoder: JsonlSink::new(Vec::new()).with_redaction(redact),
             offset: 0,
-            failed: false,
+            retry_len: None,
+            fallback: Fallback::new("audit"),
             #[cfg(target_os = "linux")]
             denials: None,
-        })
+        };
+        if let Some(target) = target {
+            match target {
+                Err(err) => audit.fallback.fail(&err, true),
+                Ok(dest) => {
+                    match dest.open() {
+                        Ok(file) => audit.file = Some(file),
+                        Err(e) if !dest.managed && storage::invalid_target(&e) => return Err(e),
+                        Err(e) => audit.fallback.fail(&e, false),
+                    }
+                    audit.destination = Some(dest);
+                }
+            }
+        }
+        Ok(audit)
     }
 
     pub(crate) fn record(&mut self, context: Context<'_>, event: AuditEvent<'_>) -> io::Result<()> {
-        self.flush_pending()?;
+        self.drain(true);
         self.enqueue(context, event)?;
-        self.flush_pending()
+        self.drain(true);
+        Ok(())
     }
 
     pub(crate) fn enqueue(
@@ -72,83 +110,104 @@ impl Audit {
         context: Context<'_>,
         event: AuditEvent<'_>,
     ) -> io::Result<()> {
-        if self.file.is_none() {
+        if !self.enabled {
             return Ok(());
         }
-        if self.failed || !self.encoder.writer_mut().is_empty() {
+        if !self.encoder.writer_mut().is_empty() {
             return Err(io::Error::other(
                 "audit sink failed or has a pending record",
             ));
         }
         #[cfg(target_os = "linux")]
-        if matches!(event, AuditEvent::SandboxStarted) {
-            if let Some(session) = &self.denials {
-                let detail = json!({"seccomp_notify":session.status()});
-                return self
-                    .encoder
-                    .record(context.with_audit_detail(Some(&detail)), event);
-            }
+        let detail = self
+            .denials
+            .as_ref()
+            .filter(|_| matches!(event, AuditEvent::SandboxStarted))
+            .map(|session| json!({"seccomp_notify":session.status()}));
+        #[cfg(target_os = "linux")]
+        let context = if detail.is_some() {
+            context.with_audit_detail(detail.as_ref())
+        } else {
+            context
+        };
+        if self.destination.as_ref().is_some_and(|d| !d.managed) {
+            return self.encoder.record(context, event);
         }
-        self.encoder.record(context, event)
+        if !self.encoder.encode_optional(context, event)? {
+            storage::warn_oversized();
+        }
+        Ok(())
     }
 
-    /// One bounded attempt while the workload is live. WouldBlock leaves the
-    /// record pending so signals, timeout observation and PTY relay keep moving.
+    /// Started is pumped once per iteration so signal handling can continue.
     #[cfg(unix)]
-    pub(crate) fn pump(&mut self) -> io::Result<()> {
-        let Some(file) = &mut self.file else {
-            return Ok(());
-        };
-        if self.failed {
-            return Err(io::Error::other("audit sink failed"));
-        }
-        let pending = &self.encoder.writer_mut()[self.offset..];
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let result = file.write(pending);
-        match result {
-            Ok(0) => {
-                self.failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "audit sink closed",
-                ));
-            }
-            Ok(count) => self.offset += count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => {
-                self.failed = true;
-                return Err(error);
-            }
-        }
-        if self.offset == self.encoder.writer_mut().len() {
-            self.encoder.writer_mut().clear();
-            self.offset = 0;
-        }
-        Ok(())
+    pub(crate) fn pump(&mut self) {
+        self.drain(false);
     }
 
-    fn flush_pending(&mut self) -> io::Result<()> {
-        let Some(file) = &mut self.file else {
-            return Ok(());
-        };
-        if self.failed {
-            return Err(io::Error::other("audit sink failed"));
+    fn write_pending(&mut self, finish: bool) -> io::Result<bool> {
+        let dest = self.destination.as_ref().expect("retryable audit path");
+        if self.file.is_none() {
+            self.file = Some(dest.open()?);
         }
-        let pending = &self.encoder.writer_mut()[self.offset..];
-        let result = file.write_all(pending).and_then(|()| file.flush());
-        if let Err(error) = result {
-            self.failed = true;
-            return Err(error);
+        let file = self.file.as_mut().unwrap();
+        if let Some(size) = self.retry_len {
+            storage::check_retry(file, dest, size)?;
         }
-        self.encoder.writer_mut().clear();
+        let line = self.encoder.writer_mut();
+        while self.offset < line.len() {
+            match file.write(&line[self.offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.offset += n,
+                Err(e)
+                    if !finish
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                {
+                    return Ok(false)
+                }
+                Err(e) => return Err(e),
+            }
+            if !finish && self.offset < line.len() {
+                return Ok(false);
+            }
+        }
+        file.flush()?;
+        self.retry_len = None;
+        Ok(true)
+    }
+
+    fn drain(&mut self, finish: bool) {
+        if self.encoder.writer_mut().is_empty() {
+            return;
+        }
+        if self.fallback.ready() {
+            match self.write_pending(finish) {
+                Ok(false) => return,
+                Ok(true) => self.fallback.recovered(),
+                Err(e) => {
+                    if self.retry_len.is_none() {
+                        self.retry_len = self
+                            .file
+                            .as_ref()
+                            .and_then(|f| f.metadata().ok())
+                            .map(|m| m.len());
+                    }
+                    let uncertain =
+                        self.offset != 0 || (self.file.is_some() && self.retry_len.is_none());
+                    self.fallback
+                        .fail(&e, uncertain || storage::invalid_target(&e));
+                }
+            }
+        }
+        let line = self.encoder.writer_mut();
+        if self.fallback.retrying() {
+            self.fallback.emit(line);
+        }
         self.offset = 0;
-        Ok(())
+        line.clear();
     }
 
     pub(crate) fn policy(
@@ -159,7 +218,7 @@ impl Audit {
         prepared: Option<Prepared<'_>>,
         error: Option<&ExecutionError>,
     ) -> io::Result<()> {
-        if self.file.is_none() {
+        if !self.enabled {
             return Ok(());
         }
         let mut context = Context::policy(scope, snapshot);
@@ -167,7 +226,7 @@ impl Audit {
             context = context.with_policy_hash(hash).with_job(id, None);
             #[cfg(target_os = "linux")]
             if let Some(session) = &mut self.denials {
-                session.start(id, hash);
+                session.start(id, hash, self.destination.as_ref());
             }
         }
         self.record(context, AuditEvent::ProbeResult { probe })?;
@@ -212,7 +271,7 @@ impl Audit {
         result: &JobResult,
         timeout: Option<std::time::Duration>,
     ) -> io::Result<()> {
-        if self.file.is_none() {
+        if !self.enabled {
             return Ok(());
         }
         let context = || {
@@ -231,13 +290,19 @@ impl Audit {
             )?;
         }
         if matches!(result.reason, TerminationReason::OutputLimit) {
-            let (limit, source) = output_limit_hit(snapshot, result);
+            let resources = &snapshot.declaration().resources;
+            let (limit, source, observed) = output_limit_hit(
+                result.output_usage,
+                resources.stdout_max,
+                resources.stderr_max,
+                result.max_output_bytes,
+            );
             self.record(
                 context().with_audit_detail(Some(&json!({"source":source}))),
                 AuditEvent::ResourceLimit {
                     resource: Resource::Output,
                     limit: Some(limit),
-                    observed: Some((result.stdout.len() + result.stderr.len()) as u64),
+                    observed: Some(observed),
                 },
             )?;
         }
@@ -282,73 +347,42 @@ fn preparation_detail(d: &Value) -> Value {
 /// A per-stream policy ceiling (`resources.stdout_max`/`stderr_max`) can be
 /// tighter than the job-level `max_output_bytes`; reporting the job aggregate
 /// while enforcing a stream ceiling misstates the observed behavior. Falls
-/// back to the job limit when no captured length provably reached a ceiling
+/// back to the job limit when no measured length provably reached a ceiling
 /// (the payload was killed mid-flight before the pipes drained).
-fn output_limit_hit(snapshot: &PolicySnapshot, result: &JobResult) -> (u64, Option<&'static str>) {
-    let resources = &snapshot.declaration().resources;
-    let stdout = result.stdout.len() as u64;
-    let stderr = result.stderr.len() as u64;
+fn output_limit_hit(
+    usage: OutputUsage,
+    stdout_max: u64,
+    stderr_max: u64,
+    aggregate: u64,
+) -> (u64, Option<&'static str>, u64) {
+    let observed = usage.stdout.saturating_add(usage.stderr);
     let mut hits = [
-        ("stdout", stdout, resources.stdout_max),
-        ("stderr", stderr, resources.stderr_max),
-        ("aggregate", stdout + stderr, result.max_output_bytes),
+        ("stdout", usage.stdout, stdout_max),
+        ("stderr", usage.stderr, stderr_max),
+        ("aggregate", observed, aggregate),
     ]
     .into_iter()
     .filter(|&(_, bytes, bound)| bound > 0 && bytes >= bound);
     let Some((source, _, limit)) = hits.next() else {
-        return (result.max_output_bytes, None);
+        return (aggregate, None, observed);
     };
     match hits.map(|(_, _, limit)| limit).min() {
-        Some(other) => (limit.min(other), None),
-        None => (limit, Some(source)),
+        Some(other) => (limit.min(other), None, observed),
+        None => (limit, Some(source), observed),
     }
 }
 
-#[cfg(unix)]
-fn explicit_audit_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(AUDIT_OPEN_FLAGS)
-        .open(path)?;
-    finish_audit_file(file)
-}
-
-#[cfg(windows)]
-fn explicit_audit_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-#[cfg(unix)]
-fn finish_audit_file(mut file: File) -> io::Result<File> {
-    if file.as_raw_fd() < 3 {
-        // Preserve closed stdio holes rather than turning the audit
-        // descriptor into a capability inherited as stdio.
-        // SAFETY: file is live and fcntl returns a new owned fd.
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the fresh fd belongs exclusively to this File.
-        file = unsafe { File::from_raw_fd(fd) };
-    }
-    let actual = fd_stat(file.as_raw_fd())?;
-    if actual.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "audit log must be a regular file",
-        ));
-    }
-    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        if fd_stat(fd)
-            .is_ok_and(|stdio| (stdio.st_dev, stdio.st_ino) == (actual.st_dev, actual.st_ino))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "audit log must be separate from stdout and stderr",
-            ));
-        }
-    }
-    Ok(file)
+#[test]
+fn output_limit_uses_raw_counts_even_without_retained_output() {
+    let usage = OutputUsage {
+        stdout: 7,
+        stderr: 3,
+    };
+    assert_eq!(output_limit_hit(usage, 7, 8, 15), (7, Some("stdout"), 10));
+    assert_eq!(output_limit_hit(usage, 0, 3, 0), (3, Some("stderr"), 10));
+    assert_eq!(
+        output_limit_hit(usage, 0, 0, 10),
+        (10, Some("aggregate"), 10)
+    );
+    assert_eq!(output_limit_hit(usage, 7, 8, 10), (7, None, 10));
 }

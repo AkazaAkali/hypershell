@@ -7,7 +7,7 @@ CLI、Python `Sandbox` 和单次 `Executor` Worker 使用相同的资源限额�
 | `resources.mode` | 行为 |
 |---|---|
 | `"required"` 或省略 | HyperShell 通过 systemd 用户委托创建任务专用 cgroup v2，写入并读回配额。需要可用控制器和可写的 `cgroup.kill`。准备或安装失败时拒绝启动。 [cgroup 委托](cgroup-delegate.md) |
-| `"external"` | 任务留在外层 cgroup，由部署方管理 CPU、内存、swap 和进程限额。适用于满足其他隔离要求的 cgroup v1 或 v2 环境。回收依赖私有 PID namespace，或[只读继承 `/proc`](policy.md#只读继承-proc)时的固定进程组。 |
+| `"external"` | 任务留在外层 cgroup，由部署方管理 CPU、内存、swap 和进程限额。适用于满足其他隔离要求的 cgroup v1 或 v2 环境。使用私有 PID namespace 时由 PID 1 回收。[只读继承 `/proc`](policy.md#只读继承-proc)时，默认按固定进程组回收，若最终策略允许 `setsid` 或 `setpgid`，则改用每个任务独立的[监督进程](lifecycle.md#准备启动和回收)（`task-subreaper`）回收。 |
 
 外层模式必须显式填写 `wall_time`、`stdout_max` 和 `stderr_max`。将 `stdout_max` 或 `stderr_max` 设为 `"0B"` 可以取消对应流的额外预算。Job 限额和 Runtime 捕获安全预算仍适用。`open_files_max` 可选，用于设置每进程 FD 限额。外层模式拒绝填写 CPU、内存、swap、PID 或磁盘配额，`runtime.required_controls` 也不能包含 `resources`。
 
@@ -40,7 +40,7 @@ Linux、Windows 和 macOS 都必须填写 `wall_time`。可用正整数时长（
 
 Linux 内置 `agent-base`、`hermes`、`jiuwenswarm` 和 `openclaw` 使用 `"unlimited"`。`default`、`python-code` 和 `linux-network-proxy` 保留 5 分钟上限。已通过 `profile init` 创建的同名用户副本优先生效，升级不会覆盖它们。可用 `hypershell profile show hermes` 查看当前配置。如需常驻运行，只修改现有 `[resources]` 表中的 `wall_time`，保留其他字段。
 
-macOS Seatbelt 内置模板仍为 5 分钟，Windows MXC 和 Legacy 内置模板仍为 120 秒。可以在自定义模板中将 `wall_time` 改为 `"unlimited"`。Windows Legacy 还需要[安装时授权对应模板](windows-legacy.md#wall-time)。`resources.mode` 仅适用于 Linux。
+macOS Seatbelt 内置模板仍为 5 分钟，Windows MXC 和 Legacy 内置模板仍为 120 秒。可以在自定义模板中将 `wall_time` 改为 `"unlimited"`。Windows Legacy 按本次提交的 Profile 执行时长，无需在安装时登记模板。`resources.mode` 仅适用于 Linux。
 
 升级后，Windows MXC 会执行策略声明的有限时长。即使未传 `--timeout-ms`，使用内置模板的任务运行满 120 秒也会因超时返回 124。若请求 `--timeout-ms 180000`，任务会在启动前被拒绝并返回 126。需要运行超过 120 秒时，请使用自定义模板，将 `wall_time` 调大或设为 `"unlimited"`。Windows Legacy 的[工作区排队](windows-legacy.md#workspace-admission)仍有独立的 572 秒上限。
 

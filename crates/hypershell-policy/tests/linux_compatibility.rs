@@ -70,3 +70,26 @@ fn absent_and_empty_socket_family_lists_are_distinct() {
         Some(vec![])
     );
 }
+
+#[test]
+fn session_exceptions_are_independent() {
+    for names in ["'setsid'", "'setpgid'", "'setsid','setpgid','setsid'"] {
+        let policy = parse(&format!("allow_from_default=[{names}]"));
+        let allowed = policy.syscalls.linux.allow_from_default;
+        for name in ["setsid", "setpgid"] {
+            assert_eq!(
+                allowed.iter().filter(|s| *s == name).count(),
+                usize::from(names.contains(name))
+            );
+        }
+    }
+    assert!(parse("").syscalls.linux.allow_from_default.is_empty());
+}
+
+#[test]
+fn removed_session_key_is_rejected() {
+    for flag in [true, false] {
+        let text = BASE.replace("[syscalls]", &format!("[syscalls]\nsession_control={flag}"));
+        assert!(PolicyDocumentV1::parse(&text).is_err());
+    }
+}

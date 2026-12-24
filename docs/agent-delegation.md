@@ -49,7 +49,7 @@
 1. **整装沙箱（hermes profile 模板已落地，两种模式均已验证）**：给沙箱内 hermes
    断掉对常驻网关的挂载，使其自起子进程网关（`ensure_gateway_runtime`，idle_exit
    模式）——该网关是载荷的子进程，被 landlock/seccomp 完整覆盖。配套
-   `[syscalls] session_control = true`（网关 daemon 化需要 setsid，启动器已给
+   `[syscalls] allow_from_default = ["setsid"]`（网关 daemon 化需要 setsid，启动器已给
    载荷独立会话，解除拒绝是安全的）。
 
    **模式 A：共享 home，零自举（默认推荐）**。跑沙箱前停宿主网关

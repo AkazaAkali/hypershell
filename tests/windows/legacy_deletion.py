@@ -1,4 +1,4 @@
-"""Exercise Windows Legacy workspace deletion against a real registered service."""
+"""Exercise Windows Legacy workspace deletion against an installed broker."""
 
 import argparse
 import base64
@@ -641,7 +641,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--workspace-parent", required=True, type=Path,
-                        help="The existing parent approved during service registration.")
+                        help="The existing caller-owned parent used for disposable workspaces.")
     parser.add_argument("--baseline", action="store_true",
                         help="Report existing behavior, requiring each command to reach PowerShell.")
     parser.add_argument("--concurrency", action="store_true",

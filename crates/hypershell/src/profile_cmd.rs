@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use hypershell_core::{
     execution::ExecutionError,
-    policy::{v1::DevicesDefault, PolicyDeclaration, PolicyError},
+    policy::{
+        v1::{DevicesDefault, PolicyDocumentV1},
+        PolicyDeclaration, PolicyError,
+    },
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -134,13 +137,6 @@ pub fn policy_report(
     for name in deferred {
         dispositions.insert((*name).to_owned(), json!("deferred"));
     }
-    if document
-        .network
-        .as_ref()
-        .is_some_and(|network| !network.is_offline() && !network.is_legacy_direct_deny())
-    {
-        dispositions.insert("network".into(), json!("deferred"));
-    }
     if document.resources.platform_limits {
         dispositions.insert("resources.disk_max".into(), json!("deferred"));
     }
@@ -172,13 +168,7 @@ pub fn policy_report(
             "On Linux, filesystem.devices_default = \"all\" requests device passthrough from the host /dev tree"
         ]);
     }
-    if document.runtime.backend == hypershell_core::policy::v1::WINDOWS_LEGACY_BACKEND {
-        report["network_contract"] = json!({
-            "direct_ingress": "deny",
-            "direct_egress": "deny",
-            "system_dns": "inherit",
-        });
-    }
+    report_network(&mut report, document);
     let preparation = if !explain {
         Ok(())
     } else if !missing_bindings.is_empty() {
@@ -201,6 +191,18 @@ pub fn policy_report(
     Ok(status)
 }
 
+fn report_network(report: &mut Value, document: &PolicyDocumentV1) {
+    if let Some(network) = document.legacy_network() {
+        report["network_contract"] = json!({
+            "direct_ingress": if network.allows_ingress() { "loopback_tcp" } else { "deny" },
+            "direct_egress": network.egress.default,
+            "system_dns": network.dns,
+        });
+    } else if document.network.as_ref().is_some_and(|n| !n.is_offline()) {
+        report["deferred"]["network"] = json!("deferred");
+    }
+}
+
 fn explain_preparation(
     report: &mut Value,
     name: &str,
@@ -219,7 +221,9 @@ fn explain_preparation(
     report["native_backend"] = json!(descriptor);
     report["probe"] = json!(probe);
 
-    report["preparation_argv"] = json!([declaration.document().preparation_entry()]);
+    if declaration.document().legacy_network().is_none() {
+        report["preparation_argv"] = json!([declaration.document().preparation_entry()]);
+    }
     let diagnostics = runtime.inspect_policy(Arc::new(snapshot));
     let shutdown = runtime.shutdown();
     if let Err(ExecutionError::InspectionCleanup(error)) = &diagnostics {
@@ -281,4 +285,55 @@ pub fn init(
     }
     output.flush()?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network_report(source: &str) -> Value {
+        let document = PolicyDocumentV1::parse(source).unwrap();
+        let mut report = json!({"deferred": {}});
+        report_network(&mut report, &document);
+        report
+    }
+
+    #[test]
+    fn legacy_contract_reflects_ingress_and_egress_independently() {
+        let legacy = include_str!("../../../profiles/windows/legacy-tool-execution.toml");
+        let codeagent = include_str!("../../../profiles/windows/codeagent.toml");
+        for (source, original, egress) in
+            [(legacy, "deny", "deny"), (codeagent, "allow", "allowlist")]
+        {
+            for (setting, ingress) in [("deny", "deny"), ("allow", "loopback_tcp")] {
+                let source = source.replace(
+                    &format!("ingress_default = \"{original}\""),
+                    &format!("ingress_default = \"{setting}\""),
+                );
+                let report = network_report(&source);
+                assert!(report["deferred"].get("network").is_none());
+                assert_eq!(
+                    report["network_contract"],
+                    json!({
+                        "direct_ingress": ingress,
+                        "direct_egress": egress,
+                        "system_dns": "inherit",
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mxc_proxy_is_deferred_without_a_legacy_contract() {
+        let proxy = network_report(include_str!("../../../profiles/windows/network-proxy.toml"));
+        assert_eq!(proxy["deferred"]["network"], "deferred");
+        assert!(proxy.get("network_contract").is_none());
+
+        let offline = network_report(include_str!(
+            "../../../profiles/windows/tool-execution.toml"
+        ));
+        assert!(offline["deferred"].get("network").is_none());
+        assert!(offline.get("network_contract").is_none());
+    }
 }

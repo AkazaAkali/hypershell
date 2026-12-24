@@ -143,9 +143,11 @@ fn serve_worker(
                     Request::Run(_) => pipe.reply_run_unavailable(budget),
                     Request::Status => pipe.reply_status(budget),
                     #[cfg(feature = "legacy-dev-trial")]
-                    Request::ScopedProbe if coordinator.ready() => pipe.reply_scoped_ready(budget),
+                    Request::InfrastructureProbe if coordinator.ready() => {
+                        pipe.reply_infrastructure_ready(budget)
+                    }
                     #[cfg(feature = "legacy-dev-trial")]
-                    Request::ScopedProbe => pipe.reply_run_unavailable(budget),
+                    Request::InfrastructureProbe => pipe.reply_run_unavailable(budget),
                     #[cfg(feature = "legacy-dev-trial")]
                     Request::Run(intent) => {
                         let frame = match coordinator
@@ -226,30 +228,29 @@ pub(crate) fn probe_status() -> io::Result<()> {
 }
 
 #[cfg(feature = "legacy-dev-trial")]
-pub(crate) fn probe_scoped() -> io::Result<()> {
+pub(crate) fn probe_infrastructure() -> io::Result<()> {
     let service = open_service()?;
-    legacy_local_pipe::query_scoped_ready(|| running_pid(&service))
+    legacy_local_pipe::query_infrastructure_ready(|| running_pid(&service))
 }
 
 #[cfg(feature = "legacy-dev-trial")]
 pub(crate) fn run_legacy_trial(
-    document_hash: &str,
-    workspace: &std::path::Path,
-    argv: &[std::ffi::OsString],
-    input: &[u8],
+    plan: &crate::legacy_trial::TrialPrepared,
     limits: crate::legacy_trial::TrialLimits,
     cancelled: impl Fn() -> bool,
     started: impl FnMut(u32),
-) -> io::Result<crate::legacy_trial::TrialResult> {
+    on_output: impl FnMut(bool, &[u8]) -> io::Result<()>,
+) -> io::Result<(
+    crate::legacy_trial::TrialResult,
+    hypershell_core::execution::OutputUsage,
+)> {
     let service = open_service()?;
     crate::legacy_trial::request(
         || running_pid(&service),
-        document_hash,
-        workspace,
-        argv,
-        input,
+        plan,
         limits,
         cancelled,
         started,
+        on_output,
     )
 }

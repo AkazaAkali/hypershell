@@ -45,9 +45,6 @@ mod legacy_local_pipe;
 #[path = "../../../../crates/hypershell-backend-windows/src/legacy_network.rs"]
 mod legacy_network;
 #[cfg(all(test, windows))]
-#[path = "../../../../crates/hypershell-backend-windows/src/legacy_registration.rs"]
-mod legacy_registration;
-#[cfg(all(test, windows))]
 #[path = "../../../../crates/hypershell-backend-windows/src/legacy_run_guard.rs"]
 mod legacy_run_guard;
 #[cfg(all(test, windows))]

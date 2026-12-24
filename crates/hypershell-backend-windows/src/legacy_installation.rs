@@ -5,6 +5,7 @@ use crate::{
     legacy_journal_dir::{verify_record_security, JournalDirId, TrustedJournalDir},
     legacy_journal_io::{open_installation_record, JournalOpen},
     legacy_run_guard::LegacyRunLease,
+    legacy_run_record::TrustedRunJournal,
     legacy_token,
 };
 use std::{
@@ -28,8 +29,20 @@ use windows_sys::{
     },
 };
 
-const MAGIC: &str = "hypershell-legacy-installation-v1";
-const MAX_BYTES: u64 = 256;
+const MAX_BYTES: u64 = 512;
+const INSTALLATION_ID_LEN: usize = 32;
+
+#[derive(Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallWire {
+    version: u8,
+    account: String,
+    account_sid: String,
+    caller_sid: String,
+    runs_volume_serial: u32,
+    runs_file_index: u64,
+    installation_id: String,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct InstallRecord {
@@ -37,58 +50,90 @@ pub(crate) struct InstallRecord {
     pub(crate) account_sid: String,
     pub(crate) caller_sid: String,
     pub(crate) runs: JournalDirId,
+    pub(crate) installation_id: String,
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn valid_installation_id(value: &str) -> bool {
+    value.len() == INSTALLATION_ID_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 impl InstallRecord {
-    fn encode(&self) -> io::Result<String> {
+    pub(crate) fn fresh(
+        account: String,
+        account_sid: String,
+        caller_sid: String,
+        runs: JournalDirId,
+    ) -> io::Result<Self> {
+        let marker = legacy_identity::random_marker()?;
+        let installation_id = marker.iter().map(|byte| format!("{byte:02x}")).collect();
+        let record = Self {
+            account,
+            account_sid,
+            caller_sid,
+            runs,
+            installation_id,
+        };
+        record.encode()?;
+        Ok(record)
+    }
+
+    fn encode(&self) -> io::Result<Vec<u8>> {
         legacy_identity::validate_binding(&self.account, &self.account_sid)?;
         let worker = legacy_identity::pinned_sid(&self.account_sid)?;
         let caller = legacy_identity::pinned_sid(&self.caller_sid)?;
-        if caller == worker || caller[..24] != worker[..24] || self.runs.file_index == 0 {
+        if caller == worker
+            || caller[..24] != worker[..24]
+            || self.runs.file_index == 0
+            || !valid_installation_id(&self.installation_id)
+        {
             return Err(invalid(
                 "installation requires distinct single-machine caller and worker SIDs",
             ));
         }
-        Ok(format!(
-            "{MAGIC}\n{}\n{}\n{}\n{:08x}\n{:016x}\n",
-            self.account,
-            self.account_sid,
-            self.caller_sid,
-            self.runs.volume_serial,
-            self.runs.file_index
-        ))
+        let wire = InstallWire {
+            version: 2,
+            account: self.account.clone(),
+            account_sid: self.account_sid.clone(),
+            caller_sid: self.caller_sid.clone(),
+            runs_volume_serial: self.runs.volume_serial,
+            runs_file_index: self.runs.file_index,
+            installation_id: self.installation_id.clone(),
+        };
+        let bytes = serde_json::to_vec(&wire)
+            .map_err(|_| invalid("invalid installation binding serialization"))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(invalid("oversized installation binding"));
+        }
+        Ok(bytes)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("oversized installation binding"));
         }
-        let fields: Vec<_> = std::str::from_utf8(bytes)
-            .map_err(|_| invalid("invalid installation binding text"))?
-            .split('\n')
-            .collect();
-        let [magic, account, worker, caller, serial, file, ""] = fields.as_slice() else {
-            return Err(invalid("invalid installation binding framing"));
-        };
-        if *magic != MAGIC {
+        let wire: InstallWire = serde_json::from_slice(bytes)
+            .map_err(|_| invalid("invalid installation binding fields"))?;
+        if wire.version != 2 {
             return Err(invalid("invalid installation binding version"));
         }
         let record = Self {
-            account: (*account).into(),
-            account_sid: (*worker).into(),
-            caller_sid: (*caller).into(),
+            account: wire.account,
+            account_sid: wire.account_sid,
+            caller_sid: wire.caller_sid,
             runs: JournalDirId {
-                volume_serial: u32::from_str_radix(serial, 16)
-                    .map_err(|_| invalid("invalid installed volume"))?,
-                file_index: u64::from_str_radix(file, 16)
-                    .map_err(|_| invalid("invalid installed journal ID"))?,
+                volume_serial: wire.runs_volume_serial,
+                file_index: wire.runs_file_index,
             },
+            installation_id: wire.installation_id,
         };
-        if record.encode()?.as_bytes() != bytes {
+        if record.encode()? != bytes {
             return Err(invalid("noncanonical installation binding"));
         }
         Ok(record)
@@ -99,8 +144,19 @@ impl InstallRecord {
         let content = self.encode()?;
         let mut file = open_installation_record(root.as_handle(), JournalOpen::CreateNew)?;
         verify_record_security(&file)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()
+        file.write_all(&content)?;
+        file.sync_all()?;
+        drop(file);
+        let mut reopened = open_installation_record(root.as_handle(), JournalOpen::Read)?;
+        verify_record_security(&reopened)?;
+        let mut observed = Vec::new();
+        (&mut reopened)
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut observed)?;
+        if observed != content {
+            return Err(invalid("installation binding changed after persist"));
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +169,7 @@ pub(crate) struct InstalledController {
     worker_sid: String,
     caller: [u8; 28],
     caller_text: String,
+    installation_id: String,
 }
 
 impl InstalledController {
@@ -146,6 +203,7 @@ impl InstalledController {
             worker_sid: binding.account_sid,
             caller: legacy_identity::pinned_sid(&binding.caller_sid)?,
             caller_text: binding.caller_sid,
+            installation_id: binding.installation_id,
         })
     }
 
@@ -160,11 +218,7 @@ impl InstalledController {
         legacy_identity::verify_local_account(&self.worker, &self.worker_sid)?;
         // The checked directory and every ancestor remain pinned without
         // DELETE sharing for the controller's lifetime.
-        if std::fs::read_dir(&self.record_path)?
-            .next()
-            .transpose()?
-            .is_some()
-        {
+        if !self.run_journal_empty()? {
             return Err(io::Error::other(
                 "Legacy has an outstanding run requiring recovery",
             ));
@@ -187,36 +241,13 @@ impl InstalledController {
         crate::legacy_local_pipe::LocalPipe::listen_worker(&self.caller_text)
     }
 
-    /// A decoded request is not authority. First verify the authenticated
-    /// caller and installed worker, then consult only the protected registration.
-    /// Result is a preflight receipt, not a runnable command.
-    pub(crate) fn prepare_registered_intent(
-        &self,
-        peer: &crate::legacy_local_pipe::AuthenticatedPeer,
-        intent: &crate::legacy_run_request::RunIntent,
-        policy_hash: &str,
-    ) -> io::Result<crate::legacy_registration::RegisteredIntent> {
-        self.verify_status_peer(peer)?;
-        legacy_identity::verify_local_account(&self.worker, &self.worker_sid)?;
-        crate::legacy_registration::RegisteredIntent::open_for_caller(
-            &self._root,
-            intent,
-            policy_hash,
-            &self.caller,
-        )
-    }
-
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn install_root(&self) -> &TrustedJournalDir {
         &self._root
     }
 
-    #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn run_journal_empty(&self) -> io::Result<bool> {
-        Ok(std::fs::read_dir(&self.record_path)?
-            .next()
-            .transpose()?
-            .is_none())
+        TrustedRunJournal::is_empty(&self.record_path)
     }
 
     #[cfg(feature = "legacy-dev-trial")]
@@ -253,17 +284,17 @@ impl InstalledController {
         peer: &crate::legacy_local_pipe::AuthenticatedPeer,
     ) -> io::Result<()> {
         self.verify_status_peer(peer)?;
-        self.recover_registered()
+        self.recover_journal()
     }
 
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn recover_offline(&self) -> io::Result<()> {
         crate::legacy_account_secret::require_system()?;
-        self.recover_registered()
+        self.recover_journal()
     }
 
     #[cfg(feature = "legacy-dev-trial")]
-    fn recover_registered(&self) -> io::Result<()> {
+    fn recover_journal(&self) -> io::Result<()> {
         if self.cleanup_clear()? {
             return Ok(());
         }
@@ -273,29 +304,21 @@ impl InstalledController {
                 "Legacy recovery requires a full Windows restart",
             ));
         }
-        crate::legacy_registration::Registration::validate_scoped_installation(&self._root)?;
         legacy_identity::verify_local_account(&self.worker, &self.worker_sid)?;
         // The exclusive configuration handle rules out another controller.
-        // Pin the authenticated registered workspace identity before restoring
-        // any file from the durable journal.
-        let _workspace =
-            crate::legacy_namespace::pin_recovery_workspace(&self._root, &self.caller, boot)?;
-        let mut records = std::fs::read_dir(&self.record_path)?;
-        if let Some(entry) = records.next().transpose()? {
-            crate::legacy_namespace::require_completed_creation(&self._root)?;
-            if records.next().transpose()?.is_some() {
-                return Err(invalid("multiple pending Legacy run records"));
-            }
-            let name = entry.file_name();
-            let lease = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".run"))
-                .filter(|stem| stem.len() == 32)
-                .and_then(|stem| u128::from_str_radix(stem, 16).ok())
-                .filter(|id| *id != 0)
-                .ok_or_else(|| invalid("unrecognized pending Legacy run record"))?;
-            let journal = crate::legacy_run_record::TrustedRunJournal::new(&self.records);
-            let record = journal.read(lease)?;
+        // Pin the workspace recorded for this install instance before restoring
+        // any file from the durable journal. Recovery never opens the target EXE.
+        let _workspace = crate::legacy_namespace::pin_recovery_workspace(
+            &self._root,
+            &self.caller,
+            boot,
+            &self.installation_id,
+        )?;
+        let journal = TrustedRunJournal::new(&self.records);
+        let pending = journal.read_pending(&self.record_path, || {
+            crate::legacy_namespace::require_completed_creation(&self._root)
+        })?;
+        if let Some(record) = pending {
             if record.fence.account != self.worker || record.fence.sid != self.worker_sid {
                 return Err(invalid("pending Legacy run belongs to another worker"));
             }
@@ -314,12 +337,18 @@ impl InstalledController {
             &self.caller,
             &self.worker_sid,
             boot,
+            &self.installation_id,
         )
     }
 
     #[cfg(feature = "legacy-dev-trial")]
     pub(crate) fn installed_worker(&self) -> (&str, &str) {
         (&self.worker, &self.worker_sid)
+    }
+
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn installation_id(&self) -> &str {
+        &self.installation_id
     }
 
     #[cfg(feature = "legacy-dev-trial")]
@@ -340,29 +369,6 @@ impl InstalledController {
         self.record_path
             .parent()
             .ok_or_else(|| io::Error::other("missing Legacy install root"))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arm_registered<'a>(
-        &'a self,
-        peer: &crate::legacy_local_pipe::AuthenticatedPeer,
-        intent: &crate::legacy_run_request::RunIntent,
-        trusted_policy_hash: &str,
-        capability: [u32; 4],
-        plan: impl FnOnce(
-            &crate::legacy_registration::RegisteredIntent,
-            &[u8; 28],
-            [u32; 4],
-        ) -> io::Result<PlannedAcl>,
-    ) -> io::Result<crate::legacy_run_guard::RegisteredLegacyRun<'a>> {
-        let registration = self.prepare_registered_intent(peer, intent, trusted_policy_hash)?;
-        let guard = self.arm_test_peer(peer.token(), capability, |sid, key| {
-            plan(&registration, sid, key)
-        })?;
-        Ok(crate::legacy_run_guard::RegisteredLegacyRun {
-            guard,
-            registration,
-        })
     }
 
     #[cfg(test)]
@@ -422,6 +428,7 @@ fn default_known_folder(folder: &GUID) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn refuses_foreign_duplicate_or_unframed_identity() {
         let mut binding = InstallRecord {
@@ -432,13 +439,17 @@ mod tests {
                 volume_serial: 33,
                 file_index: 61,
             },
+            installation_id: "ab".repeat(16),
         };
         let wire = binding.encode().unwrap();
-        assert_eq!(InstallRecord::decode(wire.as_bytes()).unwrap(), binding);
-        assert!(InstallRecord::decode(wire.trim_end().as_bytes()).is_err());
+        assert_eq!(InstallRecord::decode(&wire).unwrap(), binding);
+        assert!(InstallRecord::decode(&wire[..wire.len() - 1]).is_err());
         binding.caller_sid = binding.account_sid.clone();
         assert!(binding.encode().is_err());
         binding.caller_sid = "S-1-5-21-13-13-13-1002".into();
+        assert!(binding.encode().is_err());
+        binding.caller_sid = "S-1-5-21-11-12-13-1002".into();
+        binding.installation_id = "zz".repeat(16);
         assert!(binding.encode().is_err());
     }
 }

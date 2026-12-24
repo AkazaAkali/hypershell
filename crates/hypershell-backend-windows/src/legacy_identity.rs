@@ -11,8 +11,31 @@ use windows_sys::Win32::{
         NetApiBufferFree, NetUserGetInfo, UF_ACCOUNTDISABLE, UF_NORMAL_ACCOUNT, USER_INFO_4,
         USER_PRIV_USER,
     },
-    Security::{GetLengthSid, IsValidSid},
+    Security::{
+        Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
+        GetLengthSid, IsValidSid,
+    },
 };
+
+pub(crate) fn random_marker() -> io::Result<[u8; 16]> {
+    let mut marker = [0u8; 16];
+    // SAFETY: the bounded writable buffer is live; the system selects its RNG.
+    if unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            marker.as_mut_ptr(),
+            marker.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+        || marker == [0; 16]
+    {
+        return Err(io::Error::other(
+            "Legacy could not generate a recovery marker",
+        ));
+    }
+    Ok(marker)
+}
 
 struct SamBuffer(*mut u8);
 impl Drop for SamBuffer {

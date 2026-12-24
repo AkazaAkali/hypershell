@@ -35,7 +35,7 @@ hypershell run --profile ./my-policy.toml --workspace "$work" \
   --timeout-ms 2000 --max-output-bytes 65536 -- python3 task.py
 ```
 
-`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem` 也可以携带 `add_read_only`、`add_read_write`，追加调用方已经批准的授权（见 [任务扩展](policy.md#任务扩展)），CLI 不会询问。启用审计时记录 `ExpansionApplied`。
+`run` 和 `check` 省略 `--workspace` 时默认绑定当前目录，显式传入则使用显式值；两种来源走相同的属主与路径校验，不可信或与授权冲突的默认目录同样拒绝执行。选择器接受内置名称、用户 registry 名称或显式文件路径。载荷 argv 从第一个既非选项也非选项值的 token 开始，其后的所有 token 原样传给载荷（含 `-` 开头的参数）；载荷程序本身以 `-` 开头或需要明确分界时使用 `--`，`--` 后的 argv 保留原始字节。未知的 `-` 开头 token 仍是用法错误，不会被静默当成载荷。`--stdin` 把 CLI 自身标准输入读至 EOF 作为载荷 stdin（上限 1 MiB，超出则失败而非截断），默认不透传；SDK 侧 `Sandbox.run(stdin=...)` 语义相同。Windows Legacy 默认按流交付 stdout 和 stderr。CLI 诊断写入 stderr，调用方通过退出码判断执行结果，自行解析应用的就绪消息。stdin 结束只表示输入结束，不会取消作业。 `--cwd` 支持绝对路径或可信变量表达式，由最终视图和任务实际身份校验。 `--drop-capability` 与 `--deny-syscall` 可重复传入。 `--restrictions` 接受 Job 局部收紧 JSON，支持 `filesystem`、`capability_drop` 与 `additional_deny`。`filesystem` 也可以携带 `add_read_only`、`add_read_write`，追加调用方已经批准的授权（见 [任务扩展](policy.md#任务扩展)），CLI 不会询问。启用审计时记录 `ExpansionApplied`。
 
 Linux、Windows 和 macOS 上，`--timeout-ms N` 为本次任务设置正整数毫秒时限。策略设有时限时，`N` 不得超过该上限。使用 [`wall_time = "unlimited"`](resources.md#运行时长与常驻-agent) 且省略此选项时，任务没有执行截止时间。
 
@@ -49,9 +49,9 @@ Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权�
 
 Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 
-`run` 将载荷的非零退出码或运行终止原因写到 stderr。JSONL 审计默认关闭，可通过 `--audit-log PATH` 为 `run`、`check` 或 `check --probe-only` 启用。[审计文件](audit.md)
+`run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 记录 JSONL。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
 
-> **Linux 拒绝审计可能影响任务运行。** 使用 `run --audit-log PATH` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
+> **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
 
 | 情况 | 退出码 |
 |---|---|

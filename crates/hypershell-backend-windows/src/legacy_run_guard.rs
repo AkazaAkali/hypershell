@@ -37,35 +37,30 @@ pub(crate) struct LegacyRunGuard<'a> {
 }
 
 #[cfg(test)]
-pub(crate) struct RegisteredLegacyRun<'a> {
-    pub(crate) guard: LegacyRunGuard<'a>,
-    pub(crate) registration: crate::legacy_registration::RegisteredIntent,
-}
-
-#[cfg(test)]
-impl RegisteredLegacyRun<'_> {
+impl LegacyRunGuard<'_> {
     pub(crate) fn capture(
         self,
         base: BorrowedHandle<'_>,
-        environment: &[(std::ffi::OsString, std::ffi::OsString)],
-        desktop: &std::ffi::OsStr,
+        launch: Launch<'_>,
         input: Vec<u8>,
         limits: CaptureLimits,
         on_start: impl FnOnce(u32) -> io::Result<()>,
         cancelled: impl FnMut() -> bool,
     ) -> io::Result<CapturedRun> {
-        let token = self.guard.lease.token(base)?;
+        let token = self.lease.token(base)?;
         let result = capture_job(
-            &self.guard.job,
+            &self.job,
             token.as_handle(),
-            self.registration.launch(environment, desktop),
+            launch,
             input,
             limits,
             on_start,
             cancelled,
             &mut false,
+            true,
+            |_, _, _| Ok(()),
         );
-        self.guard.finish(REAP_BUDGET)?;
+        self.finish(REAP_BUDGET)?;
         result
     }
 }
@@ -112,11 +107,15 @@ fn peer_closed(error: &io::Error) -> bool {
 
 /// The broker is the only reader of each host end. Limit each pump so a busy
 /// stdout producer cannot starve stderr or prevent stop/disconnect checks.
-fn collect_ready(
+fn pump(
     reader: &mut File,
     output: &mut Vec<u8>,
     stream_limit: usize,
     combined_remaining: &mut usize,
+    sent: &mut u64,
+    stderr: bool,
+    capture: bool,
+    on_output: &mut impl FnMut(bool, u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<bool> {
     let mut available = 0;
     // SAFETY: a live NT pipe and a valid pointer for the available byte count.
@@ -145,9 +144,17 @@ fn collect_ready(
     let next = (available as usize).min(buffer.len());
     let read = reader.read(&mut buffer[..next])?;
     let keep = read
-        .min(stream_limit.saturating_sub(output.len()))
+        .min(stream_limit.saturating_sub(*sent as usize))
         .min(*combined_remaining);
-    output.extend_from_slice(&buffer[..keep]);
+    if capture {
+        output.extend_from_slice(&buffer[..keep]);
+        *sent += keep as u64;
+    } else {
+        for chunk in buffer[..keep].chunks(3072) {
+            on_output(stderr, *sent, chunk)?;
+            *sent += chunk.len() as u64;
+        }
+    }
     *combined_remaining -= keep;
     Ok(keep < read)
 }
@@ -161,6 +168,8 @@ fn capture_process(
     limits: CaptureLimits,
     mut cancelled: impl FnMut() -> bool,
     reap: impl FnOnce() -> io::Result<()>,
+    capture_output: bool,
+    mut on_output: impl FnMut(bool, u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<CapturedRun> {
     let legacy_launch::HostStdio {
         mut stdin,
@@ -175,7 +184,34 @@ fn capture_process(
         });
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let mut remaining = limits.combined;
+    let budget = |limit| if limit == 0 { usize::MAX } else { limit };
+    let mut remaining = budget(limits.combined);
+    let stdout_limit = budget(limits.stdout);
+    let stderr_limit = budget(limits.stderr);
+    let (mut stdout_sent, mut stderr_sent) = (0u64, 0u64);
+    let mut pump_both = || -> io::Result<(bool, bool)> {
+        let before = (stdout_sent, stderr_sent);
+        let limit = pump(
+            &mut stdout,
+            &mut out,
+            stdout_limit,
+            &mut remaining,
+            &mut stdout_sent,
+            false,
+            capture_output,
+            &mut on_output,
+        )? | pump(
+            &mut stderr,
+            &mut err,
+            stderr_limit,
+            &mut remaining,
+            &mut stderr_sent,
+            true,
+            capture_output,
+            &mut on_output,
+        )?;
+        Ok((limit, before != (stdout_sent, stderr_sent)))
+    };
     let capture: io::Result<CapturedExit> = (|| {
         writer
             .as_ref()
@@ -187,9 +223,7 @@ fn capture_process(
             if limits.wall.is_some_and(|wall| start.elapsed() >= wall) {
                 return Ok(CapturedExit::Timeout);
             }
-            if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
-                | collect_ready(&mut stderr, &mut err, limits.stderr, &mut remaining)?
-            {
+            if pump_both()?.0 {
                 return Ok(CapturedExit::OutputLimit);
             }
             if let Some(code) = child.wait(Duration::ZERO)? {
@@ -206,14 +240,12 @@ fn capture_process(
         // After confirmed reap there are no more producers. Drain only
         // the residual buffered bytes without a blocking read.
         loop {
-            let lengths = (out.len(), err.len());
-            if collect_ready(&mut stdout, &mut out, limits.stdout, &mut remaining)?
-                | collect_ready(&mut stderr, &mut err, limits.stderr, &mut remaining)?
-            {
+            let (limit, progress) = pump_both()?;
+            if limit {
                 status = CapturedExit::OutputLimit;
                 break;
             }
-            if lengths == (out.len(), err.len()) {
+            if !progress {
                 break;
             }
         }
@@ -255,6 +287,8 @@ pub(crate) fn capture_job(
     on_start: impl FnOnce(u32) -> io::Result<()>,
     mut cancelled: impl FnMut() -> bool,
     reaped: &mut bool,
+    capture_output: bool,
+    on_output: impl FnMut(bool, u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<CapturedRun> {
     let mut reap = || {
         job.terminate_and_confirm(REAP_BUDGET)?;
@@ -262,10 +296,7 @@ pub(crate) fn capture_job(
         Ok(())
     };
     let launched = (|| {
-        if input.len() > 1024 * 1024
-            || limits.combined > 8 * 1024 * 1024
-            || limits.wall.is_some_and(|wall| wall.is_zero())
-        {
+        if input.len() > 1024 * 1024 || limits.wall.is_some_and(|wall| wall.is_zero()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Legacy job limits",
@@ -293,10 +324,25 @@ pub(crate) fn capture_job(
         reap()?;
         return Err(error);
     }
-    capture_process(&child, host, start, input, limits, cancelled, reap)
+    capture_process(
+        &child,
+        host,
+        start,
+        input,
+        limits,
+        cancelled,
+        reap,
+        capture_output,
+        on_output,
+    )
 }
 
 impl<'a> LegacyRunLease<'a> {
+    #[cfg(feature = "legacy-dev-trial")]
+    pub(crate) fn service_ingress(&self) -> crate::legacy_network::ServiceIngress {
+        self.fence.service_ingress()
+    }
+
     /// Flush the full recovery record, install the fence, then change ACLs.
     /// Incomplete admission keeps the durable marker for trusted recovery.
     pub(crate) fn arm(
@@ -440,5 +486,91 @@ impl Drop for LegacyRunGuard<'_> {
         if self.lease.files.is_some() && self.job.terminate_and_confirm(REAP_BUDGET).is_ok() {
             let _ = self.lease.restore_after_reap();
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn run_child(capture: bool, combined: usize) -> (CapturedRun, [Vec<u8>; 2]) {
+        use std::process::{Command, Stdio};
+        let pipes = legacy_launch::WorkloadPipes::new().unwrap();
+        let ends = pipes.workload();
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        // Use real Windows anonymous pipes. No sandbox or elevated token needed.
+        let mut child = Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::WriteLine('first-line'); [Console]::Out.Flush(); \
+                 [Console]::Write('a' * 65536); [Console]::Error.Write('b' * 128); exit 0",
+            ])
+            .stdin(Stdio::from(ends.stdin.try_clone_to_owned().unwrap()))
+            .stdout(Stdio::from(ends.stdout.try_clone_to_owned().unwrap()))
+            .stderr(Stdio::from(ends.stderr.try_clone_to_owned().unwrap()))
+            .spawn()
+            .unwrap();
+        let process = StartedProcess::from_test_child(&child).unwrap();
+        let mut streams = [Vec::new(), Vec::new()];
+        let result = capture_process(
+            &process,
+            pipes.into_host(),
+            Instant::now(),
+            Vec::new(),
+            CaptureLimits {
+                wall: Some(Duration::from_secs(15)),
+                stdout: 0,
+                stderr: 0,
+                combined,
+            },
+            || false,
+            || {
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                }
+                child.wait().map(|_| ())
+            },
+            capture,
+            |stderr, offset, bytes| {
+                let dest = &mut streams[stderr as usize];
+                assert_eq!(dest.len() as u64, offset);
+                assert!(bytes.len() <= 3072);
+                dest.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        (result, streams)
+    }
+
+    #[test]
+    fn finite_output_keeps_the_allowed_prefix_exactly_once() {
+        for capture in [true, false] {
+            let (result, streams) = run_child(capture, 7);
+            assert_eq!(result.status, CapturedExit::OutputLimit);
+            assert_eq!(
+                result.stdout.as_slice(),
+                if capture { &b"first-l"[..] } else { &[] }
+            );
+            assert_eq!(
+                streams[0].as_slice(),
+                if capture { &[] } else { &b"first-l"[..] }
+            );
+        }
+    }
+
+    #[test]
+    fn forward_drains_both_pipes_without_accumulating_history() {
+        let (result, streams) = run_child(false, 0);
+        assert_eq!(result.status, CapturedExit::Exited(0));
+        assert_eq!(
+            streams[0],
+            [b"first-line\r\n".as_slice(), &vec![b'a'; 65536]].concat()
+        );
+        assert_eq!(streams[1], vec![b'b'; 128]);
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
     }
 }

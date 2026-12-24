@@ -65,15 +65,14 @@ mod legacy_namespace;
 #[cfg(windows)]
 mod legacy_provision;
 #[cfg(windows)]
-// Preview helpers are retained for native qualification tests in status-only builds.
-#[cfg_attr(not(feature = "legacy-dev-trial"), allow(dead_code))]
-mod legacy_registration;
-#[cfg(windows)]
 mod legacy_run_request;
 #[cfg(windows)]
 mod legacy_service;
 #[cfg(windows)]
 mod legacy_token;
+#[cfg(feature = "legacy-dev-trial")]
+#[cfg(windows)]
+mod legacy_access;
 #[cfg(feature = "legacy-dev-trial")]
 #[cfg(windows)]
 mod legacy_trial;

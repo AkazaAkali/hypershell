@@ -171,6 +171,7 @@ pub struct LaunchPlan {
     pub(super) filesystem: Option<filesystem::PreparedFilesystem>,
     pub(super) namespace: Option<super::namespace::NamespacePlan>,
     pub(super) terminal: Option<TerminalLease>,
+    pub(super) separate_groups: bool,
     pub(super) stdin: Option<Vec<u8>>,
     pub(crate) ingress: Option<crate::network_bridge::ingress::History>,
     cgroup_limits: Option<CgroupResourceLimits>,
@@ -191,6 +192,10 @@ pub struct LaunchPlan {
 }
 
 impl LaunchPlan {
+    pub(super) fn private_session(&self) -> bool {
+        self.terminal.is_some() || self.separate_groups
+    }
+
     pub fn prepare(snapshot: Arc<PolicySnapshot>, spec: LaunchSpec) -> Result<Self, LaunchError> {
         let cgroup_limits = CgroupResourceLimits::for_job(
             &snapshot.declaration().resources,
@@ -288,6 +293,7 @@ impl LaunchPlan {
             resource_budget: None,
             filesystem: None,
             namespace: None,
+            separate_groups: false,
             terminal: spec
                 .terminal
                 .map(|terminal| {
@@ -332,15 +338,17 @@ impl LaunchPlan {
         Ok(self)
     }
 
-    pub(crate) fn inherits_procfs(&self) -> bool {
-        self.enforcement_report
-            .as_ref()
-            .is_some_and(|r| r.procfs_mode.is_some())
-    }
-
     /// Compile supported kernel policy and resource limits in the parent. No caller thread
     /// is restricted. Successful child installation is still mandatory.
-    pub fn compile_enforcement(mut self, probe: &ProbeReport) -> Result<Self, LaunchError> {
+    pub fn compile_enforcement(self, probe: &ProbeReport) -> Result<Self, LaunchError> {
+        self.compile_for_stdio(probe, false)
+    }
+
+    pub(crate) fn compile_for_stdio(
+        mut self,
+        probe: &ProbeReport,
+        interactive: bool,
+    ) -> Result<Self, LaunchError> {
         self.validate_enforcement_scope()?;
         let task = self.snapshot.task_policy().ok_or(LaunchError::Unsupported(
             "Linux backend requires a v1 task policy",
@@ -357,9 +365,9 @@ impl LaunchPlan {
                 .readonly()
                 .iter()
                 .any(|path| path == std::path::Path::new("/proc"));
-        if inherited_procfs && (self.terminal.is_some() || declaration.syscalls.session_control) {
+        if inherited_procfs && (interactive || self.terminal.is_some()) {
             return Err(LaunchError::Unsupported(
-                "external resources with inherited PID and read-only /proc require noninteractive execution with syscalls.session_control=false",
+                "external resources with inherited PID and read-only /proc require noninteractive execution",
             ));
         }
         if external_resources && !(task.pid_private || inherited_procfs) {
@@ -377,6 +385,18 @@ impl LaunchPlan {
                 "managed proxy mode has no prepared policy".into(),
             ));
         }
+        // Decide before compiling the namespace and seccomp filter. Only a
+        // successfully leased PTY grants job control. Otherwise keep capture.
+        if interactive
+            && self.terminal.is_none()
+            && self.stdin.is_none()
+            && self.snapshot.limits().max_output_bytes().is_none()
+            && net_mode == NetMode::Host
+        {
+            self.terminal = super::terminal::TerminalIo::new(24, 80)
+                .and_then(|terminal| terminal.claim())
+                .ok();
+        }
         let namespace_flags = super::namespace::NamespacePlan::task_flags(
             task,
             matches!(net_mode, NetMode::None | NetMode::Proxy),
@@ -391,6 +411,10 @@ impl LaunchPlan {
         };
         let subject = crate::identity::Subject::prepare(&self.snapshot, namespace_flags)?;
         let syscalls = crate::syscalls::for_task(&self.snapshot)?;
+        self.separate_groups = !task.pid_private
+            && ["setsid", "setpgid"]
+                .iter()
+                .any(|name| syscalls.session_allowed(name, self.terminal.is_some()));
         let resources = &declaration.resources;
         let cgroup_limits = self.cgroup_limits;
         self.open_files_max = (resources.open_files_max != 0)
@@ -607,6 +631,14 @@ impl LaunchPlan {
             "warnings": self.snapshot.fs().missing_deny_warnings().collect::<Vec<_>>(),
         });
         let process_cleanup = inherited_procfs.then(|| {
+            if self.separate_groups {
+                return serde_json::json!({
+                    "scope": "task-subreaper",
+                    "session": "private-noninteractive",
+                    "group_membership_trust": "direct-children-and-adoptees",
+                    "supervisor_crash_cleanup": "outer-lifecycle-required",
+                });
+            }
             serde_json::json!({
                 "scope": "fixed-process-group",
                 "session": "inherited-noninteractive",
@@ -668,7 +700,7 @@ impl LaunchPlan {
                 "reason": "requires a managed workspace quota",
             }),
             filesystem_devices: filesystem_devices.clone(),
-            syscall_rules: syscalls.report(),
+            syscall_rules: syscalls.report_for_stdio(self.terminal.is_some()),
         });
         let mut effective_devices = filesystem_devices;
         effective_devices
@@ -718,7 +750,7 @@ impl LaunchPlan {
             "cgroup_limits": cgroup_limits,
             "open_files_max": self.open_files_max,
             "resource_budget": self.resource_budget,
-            "syscall_rules_digest": syscalls.rules_digest(),
+            "syscall_rules_digest": syscalls.effective_digest(self.terminal.is_some()),
         });
         if let Some(sockets) = &declaration.syscalls.sockets {
             self.effective["socket_policy"] = serde_json::json!(sockets);

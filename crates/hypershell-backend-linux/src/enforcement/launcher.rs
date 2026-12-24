@@ -11,7 +11,7 @@ use super::{
     LaunchControl, LaunchError, LaunchOutcome, LaunchPlan, LaunchReason, LaunchStopReason, Stage,
 };
 use std::{
-    io,
+    io::{self, Read},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::net::UnixStream,
     ptr,
@@ -159,42 +159,10 @@ fn run_plan(
             "execution timeout overflows clock".into(),
         ));
     }
-    let policy_limit = plan.snapshot.limits().max_output_bytes();
     let limit = control.output_limit(plan.snapshot.limits())?;
-    // Socket stdio is an inherited network capability. Offline tasks use
-    // managed stdio so that an inherited socket cannot bypass the policy.
-    let isolate_network_stdio = plan.enforcement_ready
-        && plan.enforcement_report().is_some_and(|report| {
-            matches!(
-                report.network_mode,
-                crate::capabilities::NetMode::None | crate::capabilities::NetMode::Proxy
-            )
-        });
     let stdin = plan.stdin.clone();
-    // Interactive jobs run on a PTY: the payload gets the slave as its
-    // controlling terminal (its own foreground process group, so tcsetattr
-    // and job control work), while the caller forwards input and mirrors
-    // output through the handle published on the task control. Refused when
-    // an output limit is declared (its bound is only enforceable while the
-    // parent captures) or stdio is an inherited socket capability (offline
-    // isolation needs managed stdio); a PTY allocation failure falls back to
-    // managed capture, never to raw descriptor passthrough (a background
-    // process group would SIGTTOU-stop the first tcsetattr).
-    let forced_capture = policy_limit.is_some() || isolate_network_stdio;
-    if control.interactive_stdio && plan.inherits_procfs() {
-        return Err(LaunchError::Unsupported(
-            "inherited procfs requires noninteractive fixed-process-group cleanup",
-        ));
-    }
-    if control.interactive_stdio && !forced_capture && plan.terminal.is_none() {
-        if let Ok(terminal) = super::terminal::TerminalIo::new(24, 80) {
-            if let Ok(lease) = terminal.claim() {
-                if let Some(task) = &control.task {
-                    task.attach_terminal(Arc::new(terminal));
-                }
-                plan.terminal = Some(lease);
-            }
-        }
+    if let (Some(lease), Some(task)) = (&plan.terminal, &control.task) {
+        task.attach_terminal(Arc::new(lease.terminal.clone()));
     }
     let mut output = OutputCapture::new(
         control.capture || plan.resource_budget.is_some() || plan.terminal.is_some(),
@@ -239,14 +207,16 @@ fn run_plan(
             }
         }
     }
-    if let Some(filesystem) = &mut plan.filesystem {
-        filesystem.cleanup()?;
-    }
-    output.finish()?;
+    // Keep the original launch or supervision error even when a still-active
+    // scratch lease correctly refuses deletion. Always finish I/O and networking.
+    let cleanup = plan.filesystem.as_mut().map(|fs| fs.cleanup()).transpose();
+    let finish = output.finish();
     if let Some(network) = plan.managed_network.as_mut() {
         network.finish();
     }
     if let Ok(outcome) = &mut result {
+        cleanup?;
+        finish?;
         if output.exceeded
             && matches!(
                 outcome.reason,
@@ -340,6 +310,19 @@ fn run_plan_inner(
     // Retain the listener until after the child guard has reaped the tree.
     let mut listener = None;
     parent_close.extend(output.parent_fds());
+    let mut supervision = if plan.separate_groups && plan.managed_cgroup.is_none() {
+        let (parent, child) = socketpair()?;
+        parent_close.push(parent.as_raw_fd());
+        let socket = UnixStream::from(parent);
+        socket.set_read_timeout(Some(plan.setup_timeout))?;
+        Some((
+            socket,
+            child,
+            super::seccomp::supervisor_guard(plan.snapshot.declaration().syscalls.action)?,
+        ))
+    } else {
+        None
+    };
     let mut signal_mask = SignalMask::block_all()?;
     let cgroup_before_fork = plan.cgroup.is_some()
         && (plan.ingress.is_some()
@@ -372,6 +355,7 @@ fn run_plan_inner(
         seccomp: &plan.seccomp,
         stdio: output.child_fds(),
         terminal: plan.terminal.is_some(),
+        private_session: plan.private_session(),
         #[cfg(test)]
         test_unconfined: plan.test_unconfined,
         inject_failure: plan.inject_failure,
@@ -380,6 +364,9 @@ fn run_plan_inner(
         close_range_errno: plan.close_range_errno,
     };
     let fds = ChildFds {
+        supervisor: supervision
+            .as_mut()
+            .map(|(_, fd, guard)| (fd.as_raw_fd(), guard.as_mut_slice())),
         error_write: error_write.as_raw_fd(),
         ready_write: ready_write.as_raw_fd(),
         go_read: go_child.as_raw_fd(),
@@ -395,6 +382,7 @@ fn run_plan_inner(
         heap_violation,
     )?;
     signal_mask.restore()?;
+    let mut supervisor = supervision.map(|(parent, _, _)| parent);
     output.after_spawn();
     #[cfg(test)]
     if let Some(observer) = observer {
@@ -564,6 +552,12 @@ fn run_plan_inner(
             }
         }
         if ready && proxy_received && !go_sent {
+            if let Some(mut socket) = supervisor.take() {
+                let mut bytes = [0; 4];
+                socket.read_exact(&mut bytes)?;
+                child.payload = Some(i32::from_ne_bytes(bytes));
+                child.supervisor = Some(socket);
+            }
             if let Some(channel) = denial_rx.take() {
                 match super::denial_audit::Listener::start(channel, plan) {
                     Ok(active) => listener = active,
@@ -666,8 +660,8 @@ fn run_plan_inner(
     }
     // CLOEXEC EOF is accepted only after the Ready/Go handshake and a complete
     // empty failure stream. Program exit status remains independently observed.
-    control.mark_started(child.pid as u32);
-    if plan.enforcement_ready && plan.terminal.is_none() {
+    control.mark_started(child.payload.unwrap_or(child.pid) as u32);
+    if plan.enforcement_ready && (plan.terminal.is_none() || plan.separate_groups) {
         child.fast_cgroup = plan.managed_cgroup.as_ref();
     }
     let mut readiness = super::capture::Readiness::new(
@@ -864,7 +858,7 @@ fn outcome(
 ) -> LaunchOutcome {
     let exit_code = reason.exit_code();
     LaunchOutcome {
-        pid: child.pid as u32,
+        pid: child.payload.unwrap_or(child.pid) as u32,
         generation: plan.snapshot.generation(),
         reason,
         exit_code,
@@ -945,6 +939,8 @@ fn spawn_child<'a>(
                     None
                 },
                 status: None,
+                supervisor: None,
+                payload: None,
                 group_kill,
                 fast_cgroup: None,
                 reaped: false,
@@ -954,7 +950,7 @@ fn spawn_child<'a>(
             if let Some(filesystem) = guard.filesystem {
                 filesystem.mark_active();
             }
-            guard.tree = Some(ProcessTree::capture(guard.pid, plan.terminal.is_some())?);
+            guard.tree = Some(ProcessTree::capture(guard.pid, plan.private_session())?);
             return Ok((guard, true));
         }
     }
@@ -986,6 +982,8 @@ fn spawn_child<'a>(
         pid,
         pidfd: None,
         status: None,
+        supervisor: None,
+        payload: None,
         group_kill,
         fast_cgroup: None,
         reaped: false,
@@ -999,7 +997,7 @@ fn spawn_child<'a>(
     if fd >= 0 {
         guard.pidfd = Some(unsafe { OwnedFd::from_raw_fd(fd as i32) });
     }
-    guard.tree = Some(ProcessTree::capture(pid, plan.terminal.is_some())?);
+    guard.tree = Some(ProcessTree::capture(pid, plan.private_session())?);
     Ok((guard, false))
 }
 
@@ -1007,6 +1005,8 @@ struct ChildGuard<'a> {
     pid: libc::pid_t,
     pidfd: Option<OwnedFd>,
     status: Option<i32>,
+    supervisor: Option<UnixStream>,
+    payload: Option<i32>,
     group_kill: Option<OwnedFd>,
     fast_cgroup: Option<&'a super::cgroup::CgroupLease>,
     reaped: bool,
@@ -1036,18 +1036,25 @@ impl ChildGuard<'_> {
         if self.status.is_some() {
             return Ok(self.status);
         }
+        let mut options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if self.payload.is_some() {
+            options |= libc::WSTOPPED;
+        }
         loop {
             let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
+            let result =
+                unsafe { libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, options) };
             if result == 0 {
                 if unsafe { info.si_pid() } == 0 {
+                    return Ok(None);
+                }
+                // A stopped subreaper cannot report even a completed payload.
+                // Resume only our private supervisor, never a stopped user job.
+                if info.si_code == libc::CLD_STOPPED {
+                    self.tree
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("missing supervisor identity"))?
+                        .resume_supervisor()?;
                     return Ok(None);
                 }
                 self.status = Some(reaper::wait_status(&info)?);
@@ -1065,6 +1072,34 @@ impl ChildGuard<'_> {
             }
             return Err(LaunchError::Io(error));
         }
+    }
+
+    fn finish_supervisor(&mut self, mut socket: UnixStream) -> io::Result<()> {
+        // EOF on the control socket also cancels if the launcher disappears.
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+        let deadline = Instant::now() + reaper::CLEANUP_TIMEOUT;
+        while self.try_wait().map_err(io::Error::other)?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "task supervisor did not exit",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut done = [0; 4];
+        socket.set_nonblocking(true)?;
+        if socket.read(&mut done)? != done.len() {
+            return Err(io::Error::other("task supervisor did not confirm cleanup"));
+        }
+        let error = i32::from_ne_bytes(done);
+        if error != 0 {
+            return Err(io::Error::other(format!(
+                "task supervisor cleanup failed: {}",
+                io::Error::from_raw_os_error(error)
+            )));
+        }
+        Ok(())
     }
 
     fn kill_and_wait(&mut self) -> Result<(), LaunchError> {
@@ -1092,7 +1127,16 @@ impl ChildGuard<'_> {
             .and_then(|fd| write_cgroup_control(fd.as_raw_fd(), b"1\n").err());
         // Keep the unreaped leader as the process-group identity anchor until
         // subreaper adoption and exact-pid descendant reclamation are complete.
-        let tree_error = self.tree.as_mut().and_then(|tree| tree.cleanup().err());
+        let tree_error = match self.supervisor.take() {
+            Some(socket) => self.finish_supervisor(socket).err().inspect(|_| {
+                // Best effort within the anchored session. Never claim successful
+                // cleanup of detached descendants when the supervisor was lost.
+                if let Some(tree) = &mut self.tree {
+                    let _ = tree.cleanup();
+                }
+            }),
+            None => self.tree.as_mut().and_then(|tree| tree.cleanup().err()),
+        };
         let cleanup_error = group_error.or(tree_error);
         let mut fallback = self.pidfd.is_none();
         if let Some(pidfd) = &self.pidfd {
@@ -1551,6 +1595,7 @@ mod tests {
         argv: &[&str],
         writable: &std::path::Path,
         inherit_pid: bool,
+        interactive: bool,
     ) -> Option<LaunchPlan> {
         use crate::policy::{CompileContext, PolicyCompiler};
         let probe = crate::capabilities::probe().unwrap();
@@ -1599,7 +1644,7 @@ mod tests {
         Some(
             LaunchPlan::prepare(Arc::new(snapshot), spec)
                 .unwrap()
-                .compile_enforcement(&probe)
+                .compile_for_stdio(&probe, interactive)
                 .unwrap(),
         )
     }
@@ -1608,7 +1653,7 @@ mod tests {
     fn real_confined_exec_uses_the_zero_heap_child_path() {
         let dir = std::env::temp_dir().join(format!("hypershell-confined-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let Some(plan) = real_confined_plan("/bin/true", &[], &dir, false) else {
+        let Some(plan) = real_confined_plan("/bin/true", &[], &dir, false, false) else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
@@ -1625,7 +1670,7 @@ mod tests {
             |workspace, fd| {
                 let payload = fd_cleanup::verify_descriptors(fd, false);
                 let argv = ["/usr/bin/python3", "-I", "-S", "-c", &payload];
-                let Some(mut plan) = real_confined_plan(argv[0], &argv, workspace, true) else {
+                let Some(mut plan) = real_confined_plan(argv[0], &argv, workspace, true, false) else {
                     return;
                 };
                 assert!(!plan.test_unconfined);
@@ -1668,15 +1713,12 @@ mod tests {
             record_path,
         ];
         let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let Some(plan) = real_confined_plan("/usr/bin/python3", &argv_ref, &dir, false) else {
+        let Some(plan) = real_confined_plan("/usr/bin/python3", &argv_ref, &dir, false, true)
+        else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        let control = Arc::new(LaunchControl::interactive());
-        let result = Launcher::new()
-            .unwrap()
-            .execute_controlled(plan, control)
-            .unwrap();
+        let result = Launcher::new().unwrap().execute(plan).unwrap();
         assert_eq!(result.reason, LaunchReason::Exited { code: 0 });
         let recorded = std::fs::read_to_string(&record).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1700,7 +1742,7 @@ mod tests {
         let command = format!("touch {}", marker.display());
         for stage in [Stage::Namespace, Stage::Landlock, Stage::Seccomp] {
             let Some(mut plan) =
-                real_confined_plan("/bin/sh", &["/bin/sh", "-c", &command], &root, false)
+                real_confined_plan("/bin/sh", &["/bin/sh", "-c", &command], &root, false, false)
             else {
                 return;
             };
@@ -2228,6 +2270,8 @@ mod tests {
             pid,
             pidfd: Some(unsafe { OwnedFd::from_raw_fd(descriptor as RawFd) }),
             status: None,
+            supervisor: None,
+            payload: None,
             group_kill: None,
             fast_cgroup: None,
             reaped: false,
