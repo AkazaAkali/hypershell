@@ -19,10 +19,10 @@
 | 固定普通拒绝 | `setuid`、`setgid`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`setfsuid`、`setfsgid`、`setgroups` | 105、106、113、114、117、119、122、123、116 | 146、144、145、143、147、149、151、152、159 | 可信启动阶段安装并核验任务身份，载荷和后代保持这条身份边界。 |
 | 固定普通拒绝 | `ptrace`、`process_vm_readv`、`process_vm_writev`、`process_madvise`、`process_mrelease`、`pidfd_getfd`、`pidfd_send_signal`、`tkill` | 101、310、311、440、448、438、424、200 | 117、270、271、440、448、438、424、130 | 限制跨进程追踪、内存操作、FD 转移和外部线程信号。 |
 | 固定普通拒绝 | `perf_event_open`、`bpf`、`userfaultfd`、`keyctl`、`add_key`、`request_key`、`io_uring_setup`、`io_uring_enter`、`io_uring_register` | 298、321、323、250、248、249、425、426、427 | 241、280、282、219、217、218、425、426、427 | 限制系统级观测、共享内核状态及异步调用接口，保留对隔离边界的直接控制。 |
-| 默认普通拒绝 | `setsid` | 112 | 157 | 默认拒绝以维持 Job 会话和回收边界。可信策略可在 `[syscalls]` 中设置 `session_control = true`，仅解除这条固定拒绝。显式附加拒绝、PID namespace 和 cgroup 约束仍然生效。 |
+| 默认普通拒绝 | `setsid` | 112 | 157 | 默认拒绝以维持 Job 会话和回收边界。可信策略可在 `[syscalls]` 中设置 `allow_from_default = ["setsid"]`，仅解除这条固定拒绝。显式附加拒绝、PID namespace 和 cgroup 约束仍然生效。 |
 | 固定普通拒绝 | `personality` | 135 | 92 | 固定受支持的进程 ABI 和执行域。 |
 | 固定普通拒绝 | `ioperm`、`iopl` | 173、172 | 无、无 | x86_64 限制直接硬件端口权限，AArch64 无对应接口。 |
-| 固定普通拒绝，非交互 | `setpgid` | 109 | 154 | 维持非交互 Job 的进程组。交互任务在安装过滤器前建立私有会话。 |
+| 默认普通拒绝，非交互 | `setpgid` | 109 | 154 | 可用 `allow_from_default` 显式授权。交互任务在安装过滤器前建立私有会话。 |
 | 固定参数拒绝，设备节点 | `mknod`、`mknodat` | 133、259 | 无、33 | 限制字符及块设备节点，保留普通文件类型。AArch64 仅提供 mknodat。 |
 | 固定普通拒绝，截断补偿 | `truncate`、`ftruncate` | 76、77 | 45、46 | Landlock ABI 小于 3 且需要补偿时限制直接修改长度。P0 Linux Process 同路径只读挂载已在挂载层保障，计划中关闭补偿。 |
 | 固定参数拒绝，截断补偿 | `open`、`openat` | 2、257 | 无、56 | 需要补偿时拒绝 O_TRUNC。AArch64 仅提供 openat。 |
@@ -44,10 +44,13 @@
 
 只添加工作负载实际需要的调用。
 
+**旧配置迁移**　删除 `syscalls.session_control`，旧键即使为 false 也会触发校验错误。原值为 true 时在已有 `allow_from_default` 中追加 `"setsid"`，原值为 false 时无需追加。若已有同名显式拒绝，保留拒绝并省略对应授权。仅需要调整进程组的任务可单独添加 `"setpgid"`。两项均需要时使用 `allow_from_default = ["setsid", "setpgid"]`。旧审计中的 `rule=session_control` 是拒绝规则标识，不是配置键。
+
 显式放行不保证调用成功，内核仍检查调用方身份和 capabilities。`setfsuid`、`setfsgid` 的内核接口在成功或权限检查失败时都返回原文件访问身份；验证是否改变身份须再次读取实际值，不能套用 `setuid` 的 `EPERM` 判断。默认 Seccomp 拒绝仍按配置的拒绝动作处理。
 
 | 类别 | 支持的名称 |
 |---|---|
+| 会话和进程组 | `setsid`、`setpgid` |
 | 用户身份 | `setuid`、`setreuid`、`setresuid`、`setfsuid` |
 | 组身份 | `setgid`、`setregid`、`setresgid`、`setfsgid`、`setgroups` |
 | 进程比较和内存管理 | `kcmp`、`process_madvise`、`process_mrelease` |

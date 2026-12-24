@@ -128,10 +128,6 @@ pub struct Syscalls {
     pub additional_deny: Vec<String>,
     pub action: Action,
     pub notify: Vec<String>,
-    /// Declared by service-supervisor payloads: children may create their own
-    /// sessions (setsid). Off by default; job control otherwise cannot leave
-    /// the launcher's session.
-    pub session_control: bool,
     #[serde(flatten)]
     pub linux: LinuxSyscallPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1507,7 +1503,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             additional_deny: Vec::new(),
             action: Action::Errno,
             notify: Vec::new(),
-            session_control: false,
             linux: LinuxSyscallPolicy::default(),
             sockets: None,
         };
@@ -1521,7 +1516,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
             "action",
             "additional_deny",
             "notify",
-            "session_control",
             "allow_from_default",
             "sockets",
         ],
@@ -1595,7 +1589,6 @@ fn read_syscalls(root: &Scope<'_>, v: &mut Validator, backend: &str) -> Syscalls
         action,
         additional_deny,
         notify: names(v, "notify"),
-        session_control: t.has("session_control") && t.boolean(v, "session_control", "false"),
         linux,
         sockets,
     }

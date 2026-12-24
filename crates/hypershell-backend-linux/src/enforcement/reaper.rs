@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const SCAN_INTERVAL: Duration = Duration::from_millis(2);
 
 pub(super) fn verify_proc_view() -> io::Result<()> {
@@ -99,11 +99,11 @@ pub(crate) fn enable_subreaper() -> io::Result<()> {
 pub(crate) struct ProcessTree {
     root: PinnedProcess,
     owner: libc::pid_t,
-    interactive: bool,
+    private_session: bool,
 }
 
 impl ProcessTree {
-    /// Only after enforced fixed-PGID execution and private cgroup quiescence.
+    /// Only after private cgroup quiescence. A private session can span groups.
     /// Root consumption is recorded immediately: error recovery must not signal
     /// its numeric PID after reap. Keep the cgroup alive to verify every candidate.
     pub(super) fn reap_cgroup(
@@ -133,7 +133,12 @@ impl ProcessTree {
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
                     Some(libc::EINTR) => continue,
-                    Some(libc::ECHILD) if *root_reaped => return Ok(()),
+                    Some(libc::ECHILD) if *root_reaped => {
+                        if self.private_session {
+                            self.reap_other_groups(cgroup, deadline)?;
+                        }
+                        return Ok(());
+                    }
                     _ => return Err(error),
                 }
             }
@@ -159,8 +164,43 @@ impl ProcessTree {
         }
     }
 
+    // cgroup.events populated=0 excludes zombies. P_PGID above cannot
+    // observe an adopted child which changed its group or session.
+    fn reap_other_groups(
+        &self,
+        cgroup: &super::cgroup::CgroupLease,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        loop {
+            let mut pending = false;
+            for stat in scan_processes(|stat| stat.ppid == self.owner)? {
+                let Some(child) = PinnedProcess::capture(stat)? else {
+                    continue;
+                };
+                match cgroup.owns_process(stat.pid) {
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                    Ok(true) => {}
+                }
+                pending = true;
+                child.reap_adopted(self.owner)?;
+            }
+            if !pending {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "cgroup descendants not reaped",
+                ));
+            }
+            thread::sleep(SCAN_INTERVAL);
+        }
+    }
+
     /// Capture before Go. The child's setpgid/setsid stage may not have run yet.
-    pub(crate) fn capture(root_pid: libc::pid_t, interactive: bool) -> io::Result<Self> {
+    pub(crate) fn capture(root_pid: libc::pid_t, private_session: bool) -> io::Result<Self> {
         // SAFETY: getpid has no memory preconditions.
         let owner = unsafe { libc::getpid() };
         if root_pid <= 1 || root_pid == owner {
@@ -179,7 +219,7 @@ impl ProcessTree {
         Ok(Self {
             root,
             owner,
-            interactive,
+            private_session,
         })
     }
 
@@ -193,6 +233,10 @@ impl ProcessTree {
         } else {
             Err(io::Error::from_raw_os_error(libc::ESRCH))
         }
+    }
+
+    pub(super) fn resume_supervisor(&self) -> io::Result<()> {
+        self.root.signal(libc::SIGCONT, true)
     }
 
     /// Signal stable identities in this job's selected group. A terminal's
@@ -209,7 +253,7 @@ impl ProcessTree {
             .root
             .verify()?
             .ok_or_else(|| invalid("signal root was reaped"))?;
-        let pgid = if self.interactive {
+        let pgid = if self.private_session {
             foreground.unwrap_or(root.pid)
         } else {
             root.pid
@@ -222,7 +266,9 @@ impl ProcessTree {
         }
         // Only this fixed group can use killpg safely: the unreaped root pins
         // its numeric ID even if every running member exits during delivery.
-        if pgid == root.pid && root.pgid == root.pid && (!self.interactive || root.sid == root.pid)
+        if pgid == root.pid
+            && root.pgid == root.pid
+            && (!self.private_session || root.sid == root.pid)
         {
             return signal_group(root.pid, signal);
         }
@@ -248,7 +294,7 @@ impl ProcessTree {
     }
 
     fn contains(&self, stat: &ProcStat) -> bool {
-        if self.interactive {
+        if self.private_session {
             stat.sid == self.root.identity.pid
         } else {
             stat.pgid == self.root.identity.pid
@@ -256,7 +302,7 @@ impl ProcessTree {
     }
 
     fn scan(&self) -> io::Result<Vec<ProcStat>> {
-        scan_scope(self.root.identity.pid, self.interactive)
+        scan_processes(|stat| self.contains(stat))
     }
 
     /// Kill this job's group/session and reap only its adopted descendants. The direct
@@ -482,7 +528,7 @@ fn signal_group(pgid: libc::pid_t, signal: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn scan_scope(identity: libc::pid_t, interactive: bool) -> io::Result<Vec<ProcStat>> {
+fn scan_processes(include: impl Fn(&ProcStat) -> bool) -> io::Result<Vec<ProcStat>> {
     let mut members = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -494,7 +540,7 @@ fn scan_scope(identity: libc::pid_t, interactive: bool) -> io::Result<Vec<ProcSt
             continue;
         };
         if let Some(stat) = read_stat_snapshot(pid)? {
-            if (if interactive { stat.sid } else { stat.pgid }) == identity {
+            if include(&stat) {
                 members.push(stat);
             }
         }

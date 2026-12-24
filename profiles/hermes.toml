@@ -36,7 +36,7 @@
 # unix socket in the agent root to a long-lived UNSANDBOXED gateway, and
 # every tool call (write_file, terminal, ...) executes there with full
 # user privileges — the sandbox would then constrain nothing. Two ways
-# to close that channel, both needing [syscalls] session_control = true
+# to close that channel, both needing [syscalls] allow_from_default = ["setsid"]
 # (the self-started gateway daemonizes with setsid; the launcher already
 # gave the payload its own session, so lifting the denial is safe):
 #
@@ -117,7 +117,7 @@ additional_deny = []
 action = "errno"
 # The self-started gateway daemonizes with setsid; the launcher already
 # gave the payload its own session, so lifting the denial is safe.
-session_control = true
+allow_from_default = ["setsid"]
 notify = []
 
 [resources]

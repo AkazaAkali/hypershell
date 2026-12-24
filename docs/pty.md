@@ -9,7 +9,7 @@ hypershell run --profile agent-base --workspace /path/to/project -- /bin/bash --
 
 CLI 在 stdin、stdout、stderr 都连接终端时选择交互启动。任一路使用管道、普通文件或 `/dev/null` 时，CLI 按非交互方式运行，通过管道捕获输出。SDK 后台任务应关闭交互请求。显式输入和输出预算由现有入口传递。PTY 设备可见性由[设备视图](filesystem.md#linux-设备视图)单独控制。
 
-交互任务建立自己的会话。非交互任务沿用启动器的会话，并建立独立进程组。载荷启动后的 `setsid` 权限由 `syscalls.session_control` 控制。继承 PID 并选择外层资源模式时的启动要求见[只读继承 procfs](policy.md#只读继承-proc)。
+交互任务建立自己的会话。非交互任务默认沿用启动器的会话，并建立独立进程组。仅在获得真实终端后才按交互规则编译过滤器。管道回退按非交互规则执行。两项调用均可按名称显式授权，附加拒绝优先。继承 PID 并选择外层资源模式时的启动要求见[只读继承 procfs](policy.md#只读继承-proc)。
 
 ## 终端与预算
 
@@ -23,15 +23,17 @@ Runtime 是 PTY master 的唯一读取者。输出在 `JobResult.stdout` 合并�
 
 | 输入/信号 | 行为 |
 |---|---|
-| 终端 Ctrl+C | 外部 raw mode 将字节交给私有 PTY；其行规向前台组发 INT，shell 可继续 |
-| CLI 收到 SIGINT | 非交互转发固定任务组，最多一秒后兜底 kill，清理后 130；交互只转发私有终端当前前台组 |
+| 终端 Ctrl+C / Ctrl+Z | Linux 下，CLI 将按键转交私有 PTY。默认设置下，Ctrl+C 向前台进程组发送 SIGINT（中断），Ctrl+Z 发送 SIGTSTP（暂停）。两者都不会启动 CLI 的清理倒计时 |
+| CLI 收到 SIGINT | 交互时转发给私有终端的前台组，非交互时转发给固定任务组。一秒后任务仍未退出则清理整个任务，清理成功后返回 130 |
 | CLI 收到 SIGTERM | 转发任务/前台组，最多一秒后兜底清理整个任务，正常完成清理返回 143 |
 | CLI 收到 SIGWINCH | 交互同步行列，内核通知私有前台组；非交互通过 Runtime 转发 WINCH |
 | SIGHUP/外部终端断连 | 请求 TERM/清理；可报告时返回 129，终端 I/O 或恢复失败返回 125 |
 
+如果前台程序忽略 SIGINT，按 Ctrl+C 可能无法结束它。要终止整个任务，可在另一终端确认本次 `hypershell run` 的 PID，执行 `kill -TERM <CLI_PID>`。
+
 信号处理器只记录原子标志，转发及回收在普通线程完成。`JobHandle.signal` / `Runtime.signal` 仅接受 INT/TERM/WINCH，执行前请求保留到 exec 确认后再送出；不是任意 kill 接口。`terminate(Killed/Revoked)` 仍是立即回收请求，不包含一秒 CLI 宽限。
 
-非交互保持固定 PGID。交互过滤器默认拒绝 `setsid`，允许同私有 SID 内 `setpgid`，供 shell 建立前后台作业。回收优先 cgroup.kill，无任务 cgroup 的私有会话按 SID 清理。保留未回收 root 身份锚定 SID；动态前台组按 SID/PGID 校验并经稳定 pidfd 逐进程转发，不在检查后向可能被复用的动态数字 PGID 群杀。固定 root PGID 有锚定身份才使用 killpg。外层禁止 pidfd API 时，动态组转发可能失败并报告 125；清理仍可逐层收养后代，使用自有未回收孩子的稳定数字 PID 回退。不会抢收宿主无关孩子。
+非交互任务默认保持固定 PGID。交互过滤器默认拒绝 `setsid`，允许同私有 SID 内 `setpgid`，供 shell 建立前后台作业。回收优先 cgroup.kill，无任务 cgroup 的私有会话按 SID 清理。保留未回收 root 身份锚定 SID；动态前台组按 SID/PGID 校验并经稳定 pidfd 逐进程转发，不在检查后向可能被复用的动态数字 PGID 群杀。固定 root PGID 有锚定身份才使用 killpg。外层禁止 pidfd API 时，动态组转发可能失败并报告 125；清理仍可逐层收养后代，使用自有未回收孩子的稳定数字 PID 回退。不会抢收宿主无关孩子。
 
 交互组信号继续拒绝 `kill(-1)`、Runtime PID 及负 Runtime PGID。嵌入者在 Runtime 使用期间不得改变编译策略时的宿主 PGID；同 uid 其它正 PID 信号仍是 ABI3 的已知残留。其余 wait、subreaper、procfs 契约见 [Lifecycle](lifecycle.md)。
 

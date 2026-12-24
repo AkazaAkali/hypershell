@@ -43,6 +43,24 @@ fn inherited_jobs_reap_double_forks_without_touching_other_children() {
     if !support::available() {
         return;
     }
+    check_cleanup("", "pass");
+}
+
+#[test]
+fn inherited_opt_in_reaps_new_sessions_without_touching_helpers() {
+    if !support::available() {
+        return;
+    }
+    check_cleanup("'setsid'", "os.setsid()");
+    check_cleanup("'setpgid'", "os.setpgid(0, 0)");
+    check_cleanup("'setsid','setpgid'", "os.setsid()");
+}
+
+fn check_cleanup(exceptions: &str, separate: &str) {
+    let tree = TREE.replace(
+        "        pathlib.Path",
+        &format!("        {separate}\n        pathlib.Path"),
+    );
     let runtime = support::runtime();
     for stop in [
         "exit",
@@ -51,14 +69,35 @@ fn inherited_jobs_reap_double_forks_without_touching_other_children() {
         "interrupt",
         "kill",
         "revoke",
+        "pause_supervisor",
     ] {
-        let fixture = support::Fixture::new();
+        if stop == "pause_supervisor" && exceptions.is_empty() {
+            continue;
+        }
+        let mut fixture = support::Fixture::new();
+        fixture.source = fixture.source.replace(
+            "[syscalls]",
+            &format!("[syscalls]\nallow_from_default=[{exceptions}]"),
+        );
         let tail = if stop == "exit" {
             "os._exit(37)"
         } else {
             "time.sleep(30)"
         };
-        let mut job = fixture.job(&format!("{TREE}\n{tail}"));
+        let check = if exceptions.is_empty() {
+            ""
+        } else {
+            r#"
+import os
+assert os.getsid(0) == os.getppid()
+with open("supervisor", "w") as out: print(os.getppid(), file=out)
+for target in (os.getppid(), int(open('/proc/%s/stat' % os.getppid()).read().split(') ')[1].split()[1])):
+    try: os.kill(target, 0)
+    except PermissionError: pass
+    else: raise AssertionError('unprotected supervisor')
+"#
+        };
+        let mut job = fixture.job(&format!("{check}\n{tree}\n{tail}"));
         if stop == "timeout" {
             // Include time for Python startup on emulated legacy-kernel VMs.
             job.timeout = Some(Duration::from_secs(5));
@@ -83,24 +122,21 @@ fn inherited_jobs_reap_double_forks_without_touching_other_children() {
         let expected = match stop {
             "exit" => TerminationReason::Exited { code: 37 },
             "timeout" => TerminationReason::Timeout,
-            "terminate" | "interrupt" => {
-                let signal = if stop == "terminate" {
-                    TaskSignal::Terminate
-                } else {
-                    TaskSignal::Interrupt
-                };
-                runtime.signal(&handle, signal).unwrap();
-                // The fixture installs SIG_DFL for SIGINT so the workload is
-                // actually terminated by the signal instead of raising KeyboardInterrupt.
-                if stop == "terminate" {
-                    TerminationReason::Signaled {
-                        signal: libc::SIGTERM,
-                    }
-                } else {
-                    TerminationReason::Signaled {
-                        signal: libc::SIGINT,
-                    }
+            "terminate" | "interrupt" | "pause_supervisor" => {
+                if stop == "pause_supervisor" {
+                    let supervisor = fs::read_to_string(fixture.root.join("supervisor")).unwrap();
+                    let pid = supervisor.trim().parse::<i32>().unwrap();
+                    assert!(pid > 1 && unsafe { libc::getsid(pid) } == pid);
+                    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
                 }
+                // The fixture restores SIG_DFL for SIGINT instead of raising KeyboardInterrupt.
+                let (request, signal) = if stop == "interrupt" {
+                    (TaskSignal::Interrupt, libc::SIGINT)
+                } else {
+                    (TaskSignal::Terminate, libc::SIGTERM)
+                };
+                runtime.signal(&handle, request).unwrap();
+                TerminationReason::Signaled { signal }
             }
             _ => {
                 let reason = if stop == "kill" {
@@ -163,34 +199,33 @@ print('CAPTURE_OK')
 }
 
 #[test]
-fn inherited_cleanup_rejects_session_escape_configuration() {
-    if !support::available() {
-        return;
-    }
-    let runtime = support::runtime();
-    let mut fixture = support::Fixture::new();
-    fixture.source = fixture
-        .source
-        .replace("notify = []", "notify = []\nsession_control = true");
-    assert!(runtime
-        .prepare(&fixture.job("print('must not run')"))
-        .is_err());
-}
-
-#[test]
 fn inherited_cleanup_contains_fork_churn_and_keeps_concurrent_job_alive() {
     if !support::available() {
         return;
     }
     let runtime = support::runtime();
+    for supervised in [false, true] {
+        concurrent_jobs(&runtime, supervised);
+    }
+}
+
+fn concurrent_jobs(runtime: &hypershell_core::execution::Runtime, supervised: bool) {
     // Each backend owns one serial launcher; two backends exercise concurrent groups.
     let other_runtime = support::runtime();
-    let other = support::Fixture::new();
+    let mut other = support::Fixture::new();
     let mut busy = support::Fixture::new();
     busy.source = busy.source.replace(
         "[syscalls]",
         "[syscalls]\nallow_from_default=['setuid','setgid']",
     );
+    if supervised {
+        busy.source = busy
+            .source
+            .replace("'setgid']", "'setgid','setsid','setpgid']");
+        other.source = other
+            .source
+            .replace("[syscalls]", "[syscalls]\nallow_from_default=['setsid']");
+    }
     let steady = other_runtime
         .execute(
             other_runtime
@@ -205,7 +240,7 @@ fn inherited_cleanup_contains_fork_churn_and_keeps_concurrent_job_alive() {
         .execute(
             runtime
                 .prepare(&busy.job(
-                    r#"
+                    &r#"
 import errno, os, pathlib, socket, time
 # Same-identity changes exercise the opt-in without retaining capabilities.
 os.setuid(os.getuid()); os.setgid(os.getgid())
@@ -224,7 +259,7 @@ while True:
         if pid == 0: time.sleep(.15); os._exit(0)
         children.add(pid)
     time.sleep(.005)
-"#,
+"#.replace("time.sleep(.15)", if supervised {"os.setsid(); time.sleep(.15)"} else {"time.sleep(.15)"}),
                 ))
                 .unwrap(),
         )
@@ -301,4 +336,29 @@ fn inherited_jobs_reject_late_interactive_stdio() {
         runtime.run(job).is_err(),
         "late PTY allocation bypassed the fixed-group contract"
     );
+}
+
+#[test]
+fn detached_root_receives_window_change() {
+    if !support::available() {
+        return;
+    }
+    let mut fixture = support::Fixture::new();
+    fixture.source = fixture
+        .source
+        .replace("[syscalls]", "[syscalls]\nallow_from_default=['setsid']");
+    let job = fixture.job(
+        r#"import os, signal, time
+os.setsid()
+signal.signal(signal.SIGWINCH, lambda *_: os._exit(37))
+open('ready','w').close()
+time.sleep(5)
+"#,
+    );
+    let runtime = support::runtime();
+    let handle = runtime.execute(runtime.prepare(&job).unwrap()).unwrap();
+    assert!(wait_file(&fixture.root.join("ready")));
+    runtime.signal(&handle, TaskSignal::WindowChanged).unwrap();
+    let result = runtime.wait(&handle, Duration::from_secs(10)).unwrap();
+    assert_eq!(result.reason, TerminationReason::Exited { code: 37 });
 }

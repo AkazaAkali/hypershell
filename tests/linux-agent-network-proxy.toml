@@ -47,7 +47,7 @@ add = []
 preset = "agent-default"
 additional_deny = []
 action = "errno"
-session_control = true
+allow_from_default = ["setsid"]
 notify = []
 
 [network]

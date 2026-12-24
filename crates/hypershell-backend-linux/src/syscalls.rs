@@ -144,12 +144,6 @@ pub struct SyscallPlan {
     additional_deny: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     job_additional_deny: BTreeSet<String>,
-    /// Declared via [syscalls] session_control: the payload supervises
-    /// services and places its children in their own sessions, so the
-    /// unconditional setsid denial is lifted. Namespaces and the cgroup
-    /// still bound every descendant.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    session_control: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_policy: Option<LinuxSyscallPolicy>,
 }
@@ -248,7 +242,6 @@ pub(crate) fn for_task(
         document.syscalls.action,
         document.syscalls.additional_deny.iter().cloned().collect(),
     );
-    plan.set_session_control(document.syscalls.session_control);
     if document.syscalls.linux != LinuxSyscallPolicy::default() {
         plan.set_linux_policy(&document.syscalls.linux)
             .map_err(crate::enforcement::LaunchError::Unsupported)?;
@@ -273,7 +266,6 @@ impl SyscallPlan {
             action,
             additional_deny,
             job_additional_deny: BTreeSet::new(),
-            session_control: false,
             linux_policy: None,
         }
     }
@@ -287,15 +279,15 @@ impl SyscallPlan {
     }
 
     fn lifted(&self, name: &str) -> bool {
-        (self.session_control && name == "setsid")
-            || self
-                .linux_policy
-                .as_ref()
-                .is_some_and(|p| p.allow_from_default.iter().any(|n| n == name))
+        self.linux_policy
+            .as_ref()
+            .is_some_and(|p| p.allow_from_default.iter().any(|n| n == name))
     }
 
-    pub(crate) fn set_session_control(&mut self, enabled: bool) {
-        self.session_control = enabled;
+    pub(crate) fn session_allowed(&self, name: &str, interactive: bool) -> bool {
+        (self.lifted(name) || (interactive && name == "setpgid"))
+            && !self.additional_deny.contains(name)
+            && !self.job_additional_deny.contains(name)
     }
 
     pub fn apply_job_additional_deny(&mut self, names: &BTreeSet<String>) {
@@ -340,9 +332,6 @@ impl SyscallPlan {
 
     /// Resolve all unconditional ordinary denials once before filter lowering.
     pub(crate) fn denied_numbers(&self, abi: Abi) -> BTreeSet<u32> {
-        // session_control lifts only the unconditional setsid denial: the
-        // launcher already gave the payload its own session, so the syscall
-        // is a supervision primitive here, not a job-control escape.
         abi.fixed_deny()
             .chain(self.preset_deny())
             .filter(|name| !self.lifted(name))
@@ -403,7 +392,7 @@ impl SyscallPlan {
         hash.finalize().to_hex().to_string()
     }
 
-    pub fn rules_digest(&self) -> String {
+    pub(crate) fn effective_digest(&self, interactive: bool) -> String {
         let mut hash = blake3::Hasher::new();
         match Abi::native() {
             Some(abi) => {
@@ -417,12 +406,18 @@ impl SyscallPlan {
                 hash.update(b"unsupported-abi");
             }
         }
+        if interactive {
+            hash.update(b"interactive");
+        }
+        if self.session_allowed("setpgid", interactive) {
+            hash.update(b"allow:setpgid");
+        }
         hash.update(action_name(self.action).as_bytes());
         hash.finalize().to_hex().to_string()
     }
 
     /// Explain rule definitions and requested sources without implying installation.
-    pub fn report(&self) -> Value {
+    pub(crate) fn report_for_stdio(&self, interactive: bool) -> Value {
         let Some(abi) = Abi::native() else {
             return json!({
                 "status": "unsupported_abi",
@@ -458,12 +453,17 @@ impl SyscallPlan {
                     .map(|name| ordinary(name, "preset")),
             )
             .collect::<Vec<_>>();
-        if self.session_control {
-            rules.push(json!({"name": "setsid", "number": abi.number("setsid"),
-                "source": "backend", "action": "ALLOWED",
-                "condition": "session_control"}));
+        for name in ["setsid", "setpgid"] {
+            if self.session_allowed(name, interactive) {
+                rules.push(json!({"name": name, "number": abi.number(name),
+                    "source": "backend", "action": "ALLOWED",
+                    "condition": if self.lifted(name) { "allow_from_default" } else { "interactive" }}));
+            }
         }
         for (condition, names) in CONDITIONAL_RULES {
+            if *condition == "noninteractive" && (interactive || self.lifted("setpgid")) {
+                continue;
+            }
             rules.extend(names.iter().filter_map(|name| {
                 abi.number(name).map(|number| {
                     json!({"name": name, "number": number, "source": "backend",
@@ -487,7 +487,7 @@ impl SyscallPlan {
             "action": self.action,
             "rule_revision": RULES_REVISION,
             "definition_digest": self.definition_digest(abi),
-            "effective_rules_digest": self.rules_digest(),
+            "effective_rules_digest": self.effective_digest(interactive),
             "abi_guard_action": "kill_process",
             "unknown_number_action": "ENOSYS",
             "allow_from_default": self.linux_policy.as_ref().map(|p| &p.allow_from_default).into_iter().flatten().collect::<Vec<_>>(),
@@ -575,8 +575,11 @@ mod tests {
         );
         let mut job = baseline.clone();
         job.apply_job_additional_deny(&["clone3".to_owned()].into());
-        assert_eq!(baseline.rules_digest(), job.rules_digest());
-        let report = job.report();
+        assert_eq!(
+            baseline.effective_digest(false),
+            job.effective_digest(false)
+        );
+        let report = job.report_for_stdio(false);
         assert_eq!(report["additional_deny"][0]["policy"], true);
         assert_eq!(report["additional_deny"][0]["job"], true);
         assert_eq!(
@@ -584,9 +587,12 @@ mod tests {
             "always"
         );
         job.apply_job_additional_deny(&["getpid".to_owned()].into());
-        assert_ne!(baseline.rules_digest(), job.rules_digest());
+        assert_ne!(
+            baseline.effective_digest(false),
+            job.effective_digest(false)
+        );
         assert_eq!(
-            baseline.report()["additional_deny"]
+            baseline.report_for_stdio(false)["additional_deny"]
                 .as_array()
                 .unwrap()
                 .len(),

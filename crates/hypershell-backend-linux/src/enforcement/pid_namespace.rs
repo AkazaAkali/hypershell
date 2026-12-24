@@ -146,7 +146,7 @@ pub(super) unsafe fn probe_first_process() -> Result<(), i32> {
     }
 }
 
-unsafe fn clone_child() -> Result<libc::pid_t, i32> {
+pub(super) unsafe fn clone_child() -> Result<libc::pid_t, i32> {
     // x86-64 and AArch64 only. Remaining raw clone arguments are all zero;
     // no libc fork hooks run and the new process owns a copy of the stack.
     let pid = unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) };
@@ -157,7 +157,7 @@ unsafe fn clone_child() -> Result<libc::pid_t, i32> {
     }
 }
 
-unsafe fn set_parent_death_signal() -> Result<(), i32> {
+pub(super) unsafe fn set_parent_death_signal() -> Result<(), i32> {
     if unsafe {
         libc::syscall(
             libc::SYS_prctl,
@@ -213,7 +213,7 @@ unsafe fn wait(pid: libc::pid_t) -> Result<(libc::pid_t, i32), i32> {
     }
 }
 
-unsafe fn exit_like(status: i32) -> ! {
+pub(super) unsafe fn exit_like(status: i32) -> ! {
     unsafe {
         if libc::WIFEXITED(status) {
             libc::_exit(libc::WEXITSTATUS(status));
