@@ -1,9 +1,9 @@
 # Windows Legacy compatibility
 
 `windows-legacy` is an explicit compatibility profile, not the MXC offline
-profile. It requires a dedicated standard account, scoped file permissions,
-and a Windows Filtering Platform (WFP) fence for that account's direct
-network traffic. Windows system DNS is inherited. Existing World-writable
+profile. Legacy uses a dedicated standard account and scoped file permissions.
+The built-in profile uses a Windows Filtering Platform (WFP) fence for that
+account's direct network traffic. Windows system DNS is inherited. Existing World-writable
 objects can still be writable under the Codex-compatible token unless an
 explicit filesystem rule denies or protects an object. Legacy must not be
 advertised as the native MXC offline boundary. Its required controls describe
@@ -67,11 +67,11 @@ paths. The caller selects the executable and profile on each job.
 ```
 
 The approved user owns each work directory; use normal directory traversal
-permissions for standard accounts. The installer records an approved local
-caller SID and creates a separate standard local worker. Both SIDs must
-belong to the same machine's local account namespace; domain caller SIDs
-are not accepted by this preview. Obtain the caller SID from `whoami /user`
-in the ordinary user's session, not from the LocalSystem deployment session.
+permissions for standard accounts. The installer binds an approved local or
+domain user SID to a separate standard local worker. For a domain account,
+append `-AllowDomainCaller`. Setup checks that the name and SID resolve to
+the same user, which requires access to the domain when provisioning. Obtain
+the caller SID from `whoami /user` in the ordinary user's session.
 It does not add the caller or worker to administrators. Nothing is downloaded;
 the worker credential is provisioned locally and never written in plaintext
 to a file. Only one installation is supported. The service startup is manual;
@@ -86,8 +86,24 @@ is correct. Legacy does not grant access to private ancestor directories.
 
 The installation records only the worker, caller and journal identity.
 A later job may use a different executable or a caller-supplied profile
-without changing the installation. Use the matching CLI and Broker release
-together.
+without changing the installation. Approve installation only for a caller
+trusted to select host networking and an unlimited wall time. Use the
+matching CLI and broker release together. To migrate an older preview, remove it with the matching installer
+before installing this release. Its protected installation records use an older
+format.
+
+### Host networking and workspace state
+
+Omitting the entire `[network]` table and its subtables opts a Legacy profile
+into host networking. Also remove `windows.legacy.direct_network` and `network`
+from `runtime.required_controls` if present. This lets the worker reach services
+accessible from the host. The built-in profile retains its WFP restrictions.
+
+Use `[identity.environment]` to point `HOME`, `USERPROFILE`, `APPDATA`,
+`LOCALAPPDATA`, `TEMP`, or `TMP` at directories within the workspace and
+create those directories as the caller before launching. Other jobs retain
+the private scratch defaults. These settings do not grant additional file
+access or bypass the broker's workspace and ACL checks.
 
 ### Wall time
 

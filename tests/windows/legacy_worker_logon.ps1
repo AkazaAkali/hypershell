@@ -7,7 +7,6 @@ param(
     [Parameter(Mandatory)][string]$Runtime,
     [Parameter(Mandatory)][string]$Sha256,
     [Parameter(Mandatory)][string]$CallerSid,
-    [Parameter(Mandatory)][string]$ProjectParent,
     [Parameter(Mandatory)][ValidateSet('Inherited','NoApproval','Grant','Deny')][string]$Case
 )
 $ErrorActionPreference = 'Stop'
@@ -24,8 +23,6 @@ $options = @{
     Runtime = $Runtime
     Sha256 = $Sha256
     CallerSid = $CallerSid
-    ProjectParent = $ProjectParent
-    PowerShell = Join-Path $PSHOME 'powershell.exe'
     GrantWorkerInteractiveLogon = $Case -ne 'NoApproval'
 }
 $installed = $false
