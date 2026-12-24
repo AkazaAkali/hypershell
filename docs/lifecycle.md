@@ -5,7 +5,7 @@ CLI、serve 和 Python SDK 共用 Core 的 `Runtime`。应用创建本机后端�
 ## 准备、启动和回收
 
 1. Core 按最低边界、能力和必需控制选择后端。后端准备成功后返回 `PreparedJob`、准备报告和本次 `policy_hash`。
-2. `PreparedJob::discard` 释放尚未执行的准备资源。检查命令和启动前审计失败使用此路径。
+2. `PreparedJob::discard` 释放尚未执行的准备资源。检查命令和因审计错误无法继续启动的任务使用此路径。普通日志写入失败时，CLI [尝试向 stderr 输出](audit.md#失败和完整性边界)，任务继续执行。
 3. `Runtime::execute` 消费准备句柄并返回任务句柄。后端安装约束并确认 exec 后发布启动状态。准备成功和已排队均不能作为执行证据。
 4. `wait` 的时间参数只限制本次等待。执行超时由 Job 参数控制。 `terminate` 请求停止后，调用方通过结果核对回收。 `shutdown` 停止活动和排队任务，确认清理并报告无法确认的任务。
 

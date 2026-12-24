@@ -49,9 +49,9 @@ Linux 直接启动带 shebang 的脚本时，脚本应使用精确文件授权�
 
 Linux 普通用户需要可用的 namespace、NNP 和 seccomp。默认资源模式使用 cgroup v2 用户委托。Linux 捕获的 stdout 和 stderr 默认共享 16 MiB 的合计预算，`--max-output-bytes N` 为本次运行指定合计字节数。相应的单路策略上限同时执行。CLI 在任务回收后回放捕获内容。 [资源管理模式](resources.md#资源管理模式) · [捕获输出预算](resources.md#捕获输出预算)
 
-`run` 将载荷的非零退出码或运行终止原因写到 stderr。JSONL 审计默认关闭，可通过 `--audit-log PATH` 为 `run`、`check` 或 `check --probe-only` 启用。[审计文件](audit.md)
+`run` 将载荷的非零退出码或运行终止原因写到 stderr。`run` 和 `check` 按 profile 的 `audit.enabled` 记录 JSONL。可用 `--audit-log PATH` 替代[默认路径](audit.md#默认目录)，关闭总开关时不写文件。`check --probe-only` 仅在传入路径时记录。普通日志存储故障时尽力向 stderr 输出，保留业务退出码。
 
-> **Linux 拒绝审计可能影响任务运行。** 使用 `run --audit-log PATH` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
+> **Linux 拒绝审计可能影响任务运行。** 使用 `run` 且 profile 启用 `audit.enabled` 和 `audit.record_denied` 时，HyperShell 默认尝试启用 Seccomp Notify。命中指定拒绝规则的线程需等待 HyperShell 应答。监听线程异常退出或有请求持续等待且监听器无进展时，HyperShell 会终止并回收当前任务。若要保留主审计并由内核直接拒绝，启动时加 `--no-seccomp-notify`。详见[适用规则和故障处理](audit.md#linux-运行时拒绝审计)。
 
 | 情况 | 退出码 |
 |---|---|

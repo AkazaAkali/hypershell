@@ -220,7 +220,7 @@ pub fn run(
         job.stdin = Some(bytes);
     }
     let mut signals = SignalHandlers::install()?;
-    let mut audit = Audit::new(audit_log)?;
+    let mut audit = Audit::for_policy(&job.snapshot, audit_log, true)?;
     let (runtime, _, probe) = platform::runtime_for(&job.snapshot)?;
     let result = (|| {
         let prepared = match runtime.prepare(&job) {

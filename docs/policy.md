@@ -17,7 +17,8 @@
 | `capabilities.linux` | 声明 `drop`、`add`，应用 Job 额外 drop。实际任务 user namespace 能落实最终集合时，P/E/I/A/B 五组收敛至本次目标 |
 | `syscalls` | Linux 执行 `agent-default`、`code-execution`，支持附加拒绝与 `errno`、`kill_process` 动作。非交互任务默认拒绝 `setsid` 和 `setpgid`。使用 `allow_from_default` 分别授权，其他限制继续生效。 |
 | `resources` | Linux 执行 CPU、内存、swap、PID、FD、墙钟与输出限额。磁盘配额延期，整组列为必需控制时拒绝执行 |
-| `execution`、`workspace`、`secrets`、`audit`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `execution`、`workspace`、`secrets`、`updates` | 严格解析与静态校验。列入必需控制的延期域导致执行拒绝 |
+| `audit` | CLI 记录主日志和拒绝明细。列为必需控制时仍拒绝执行 |
 | `backend.microvm` | 可省略。目前仅做声明校验 |
 | `backend.macos` | 可省略。用于 `runtime.backend = "macos.seatbelt"` 的后端专用配置 |
 
@@ -41,10 +42,21 @@ Linux、Windows 和 macOS 的 `[resources]` 都要求 `wall_time` 为正整数�
 | [`syscalls.sockets.allowed_families`](linux-seccomp.md#socket-创建限制) | `"unix"`、`"inet"`、`"inet6"`、`"netlink"` 的数组。空数组拒绝全部地址族 | 不增加地址族限制 |
 | `syscalls.sockets.deny_inet_raw` | `true`、`false` | `false` |
 | `syscalls.sockets.deny_legacy_inet_packet` | `true`、`false` | `false` |
-| `audit.enabled` | `true`、`false` | 必填 |
-| `audit.record_denied` | `true`、`false` | 必填 |
 
-Linux 上使用 `run --audit-log PATH` 将主审计写入 `PATH`。当 `audit.enabled` 和 `audit.record_denied` 都为 `true` 时，HyperShell 默认尝试启用 Seccomp Notify。启用后，首次记录[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)时会在主日志同目录新建 `diagnostics.jsonl`。仅设置这两个字段不会创建日志文件。
+### 审计配置
+
+Linux profile 必须显式填写 `[audit]` 的六个布尔字段（`true` 或 `false`）。缺项会导致校验失败，不会自动沿用内置模板的值。
+
+| 配置项 | 作用 |
+|---|---|
+| `audit.enabled` | 控制加载 profile 的 `run` 和 `check` 是否记录主日志。关闭时即使传入 `--audit-log` 也不写文件。开启时优先使用指定路径，未指定则使用[默认目录](audit.md#默认目录) |
+| `audit.record_allowed` | 控制受管代理是否记录放行的请求，不开启代理 |
+| `audit.record_denied` | 审计开启时，控制结构化入口拒绝详情和 Linux 运行时拒绝明细。关闭后仍保留主日志和入口错误 |
+| `audit.record_process_events` | 当前不单独控制 CLI 的进程生命周期事件 |
+| `audit.record_network_events` | 当前不单独控制 CLI 的网络事件 |
+| `audit.redact_secrets` | 控制主日志、拒绝明细及降级输出中带有凭据标记的值是否替换为 `***` |
+
+Linux `run` 在 `enabled` 和 `record_denied` 均为 `true` 时，默认尝试启用 Seccomp Notify，首次收到[指定系统调用的拒绝明细](audit.md#linux-运行时拒绝审计)后在主日志同目录创建 `diagnostics.jsonl`。
 
 > **任务中断风险**
 >

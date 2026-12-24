@@ -1,20 +1,25 @@
-//! Keep optional diagnostics off the mandatory audit and notification paths.
+//! Keep optional diagnostics off the main audit and notification paths.
 use super::*;
 use hypershell_backend_linux::{DenialEvent, DenialObserver, ReplyStatus};
 use std::{
-    os::unix::fs::MetadataExt,
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
         Arc, OnceLock,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+// Includes the terminating newline.
+pub(super) const MAX_LINE_BYTES: usize = 4096;
+
 #[derive(Default, Debug)]
-struct Stats {
+pub(super) struct Stats {
+    pub(super) scan_deadline: OnceLock<Instant>,
+    pub(super) rotations: AtomicU64,
+    pub(super) pruned_bytes: AtomicU64,
+    fallback_written: AtomicU64,
     active: AtomicBool,
     problem: OnceLock<String>,
     sent: AtomicU64,
@@ -50,35 +55,31 @@ impl DenialObserver for Recorder {
         if let Some(count) = event.overflow {
             self.stats.overflow.fetch_add(count, Relaxed);
         }
-        if self.sender.try_send(event).is_err() {
-            self.unavailable("diagnostics queue full or closed".into());
+        self.stats.enqueue(&self.sender, event);
+    }
+}
+
+impl Stats {
+    fn enqueue<T>(&self, sender: &SyncSender<T>, event: T) {
+        if sender.try_send(event).is_err() {
+            self.problem
+                .get_or_init(|| "diagnostics queue full or closed".into());
         }
     }
 }
 
 impl Audit {
-    pub(crate) fn configure_notify(&mut self, path: Option<&Path>, disabled: bool) {
-        self.denials = path.map(|path| Session {
-            path: path.to_owned(),
-            disabled,
-            ..Session::default()
-        });
-    }
-
-    pub(crate) fn denial_observer(
-        &mut self,
-        snapshot: &PolicySnapshot,
-    ) -> Option<Arc<dyn DenialObserver>> {
+    pub(crate) fn denial_observer(&mut self) -> Option<Arc<dyn DenialObserver>> {
         let session = self.denials.as_mut()?;
         if session.disabled {
             return None;
         }
         let stats = Arc::new(Stats::default());
         session.stats = Some(stats.clone());
-        let policy = &snapshot.declaration().audit;
-        if session
-            .path
-            .file_name()
+        if self
+            .destination
+            .as_ref()
+            .and_then(|d| d.path.file_name())
             .is_some_and(|name| name == "diagnostics.jsonl")
         {
             let _ = stats
@@ -86,7 +87,7 @@ impl Audit {
                 .set("diagnostics path equals main audit".into());
             return None;
         }
-        if !policy.should_record_denied() {
+        if !session.record_denied {
             let _ = stats.problem.set("disabled by audit policy".into());
             return None;
         }
@@ -98,28 +99,44 @@ impl Audit {
 
 #[derive(Default)]
 pub(super) struct Session {
-    path: PathBuf,
+    record_denied: bool,
+    redact: bool,
     disabled: bool,
     stats: Option<Arc<Stats>>,
     receiver: Option<Receiver<DenialEvent>>,
     done: Option<Receiver<()>>,
 }
 impl Session {
-    pub fn start(&mut self, job: JobId, hash: &str) {
+    pub fn new(policy: &hypershell_core::policy::v1::Audit, disabled: bool) -> Self {
+        Self {
+            disabled,
+            record_denied: policy.should_record_denied(),
+            redact: policy.redact_secrets,
+            ..Self::default()
+        }
+    }
+
+    pub fn start(&mut self, job: JobId, hash: &str, main: Option<&Destination>) {
         let (Some(stats), Some(rx)) = (&self.stats, self.receiver.take()) else {
             return;
         };
         if stats.problem.get().is_some() {
             return;
         }
-        let path = self.path.with_file_name("diagnostics.jsonl");
+        let destination = main.cloned().map(|mut d| {
+            d.path.set_file_name("diagnostics.jsonl");
+            d
+        });
+        let redact = self.redact;
         let state = stats.clone();
         let policy_hash = hash.to_owned();
         let (finished, done) = mpsc::channel();
         match thread::Builder::new()
             .name("hs-audit-log".into())
             .spawn(move || {
-                if let Err(e) = write_events(&path, job, &policy_hash, &state, rx) {
+                if let Err(e) =
+                    write_events(destination.as_ref(), job, &policy_hash, &state, rx, redact)
+                {
                     let _ = state.problem.set(format!("diagnostics: {e}"));
                 }
                 let _ = finished.send(());
@@ -137,12 +154,20 @@ impl Session {
         let sent = r.sent.load(Relaxed);
         json!({"requested":!self.disabled,"active":r.active.load(Relaxed),"error":r.problem.get(),
             "sent":sent,"written":written,"unwritten":sent.saturating_sub(written),
+            "fallback_written":r.fallback_written.load(Relaxed),"rotations":r.rotations.load(Relaxed),
+            "pruned_bytes":r.pruned_bytes.load(Relaxed),
             "overflow":r.overflow.load(Relaxed),"cancelled":r.cancelled.load(Relaxed),"failed":r.failed.load(Relaxed)})
     }
     pub fn finish(&mut self) -> Value {
         if let (Some(done), Some(stats)) = (self.done.take(), &self.stats) {
-            if done.recv_timeout(Duration::from_millis(100)).is_err() {
+            let timeout = Duration::from_millis(100);
+            // Reserve the last third for draining pending events to stderr.
+            let _ = stats.scan_deadline.set(Instant::now() + timeout * 2 / 3);
+            if done.recv_timeout(timeout).is_err() {
                 let _ = stats.problem.set("diagnostics flush incomplete".into());
+                let mut status = self.status();
+                status["flush_complete"] = json!(false);
+                return status;
             }
         }
         self.status()
@@ -162,55 +187,65 @@ struct Record<'a> {
     data: &'a DenialEvent,
 }
 
-fn create_diagnostics_file(path: &Path) -> io::Result<(File, u64)> {
-    // Never append to an arbitrary pre-existing sibling of --audit-log.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(AUDIT_OPEN_FLAGS)
-        .open(path)?;
-    let file = finish_audit_file(file)?;
-    let meta = file.metadata()?;
-    if meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("unsafe diagnostics file"));
-    }
-    Ok((file, meta.len()))
-}
-
 fn write_events(
-    path: &Path,
+    destination: Option<&Destination>,
     job: JobId,
     hash: &str,
     state: &Stats,
     rx: Receiver<DenialEvent>,
+    redact: bool,
 ) -> io::Result<()> {
-    let Ok(first) = rx.recv() else {
-        return Ok(());
-    };
-    let (mut target, mut bytes) = create_diagnostics_file(path)?;
-    for (sequence, event) in (1..).zip(std::iter::once(first).chain(rx)) {
-        let mut line = serde_json::to_vec(&Record {
-            schema: 1,
-            runtime_pid: std::process::id(),
-            job_id: job,
-            policy_hash: hash,
-            source: "syscall-denials",
-            event: "decision",
-            sequence,
-            timestamp_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-            data: &event,
-        })?;
-        line.push(b'\n');
-        bytes += line.len() as u64;
-        if bytes > 32 * 1024 * 1024 || line.len() > 4096 {
-            return Err(io::Error::other("diagnostics size limit"));
+    let mut writer = destination.map(|d| super::rotation::DenialWriter::new(d, state));
+    let mut fallback = Fallback::new("diagnostics");
+    let mut line = Vec::new();
+    for (sequence, event) in (1..).zip(rx) {
+        if !hypershell_core::audit::encode_line(
+            &mut line,
+            &Record {
+                schema: 1,
+                runtime_pid: std::process::id(),
+                job_id: job,
+                policy_hash: hash,
+                source: "syscall-denials",
+                event: "decision",
+                sequence,
+                timestamp_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                data: &event,
+            },
+            redact,
+            MAX_LINE_BYTES,
+        )? {
+            state
+                .problem
+                .get_or_init(|| "diagnostics record too large".into());
+            continue;
         }
-        target.write_all(&line)?;
-        state.written.fetch_add(event.count, Relaxed);
+        if fallback.ready() {
+            if let Some(writer) = &mut writer {
+                match writer.write_line(sequence, &line) {
+                    Ok(()) => {
+                        fallback.recovered();
+                        state.written.fetch_add(event.count, Relaxed);
+                        continue;
+                    }
+                    Err(e) => {
+                        state.problem.get_or_init(|| format!("diagnostics: {e}"));
+                        fallback.fail(&e, writer.damaged || storage::invalid_target(&e));
+                    }
+                }
+            } else {
+                state
+                    .problem
+                    .get_or_init(|| "no safe diagnostics directory".into());
+                fallback.fail(&io::Error::other("no safe directory"), true);
+            }
+        }
+        if fallback.emit(&line) {
+            state.fallback_written.fetch_add(event.count, Relaxed);
+        }
     }
     Ok(())
 }
@@ -218,6 +253,44 @@ fn write_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_timeout_is_visible_even_after_a_previous_error() {
+        let stats = Arc::new(Stats::default());
+        stats.problem.set("storage error".into()).unwrap();
+        let (_tx, done) = mpsc::channel();
+        let mut session = Session {
+            stats: Some(stats),
+            done: Some(done),
+            ..Session::default()
+        };
+        let status = session.finish();
+        assert_eq!(status["error"], "storage error");
+        assert_eq!(status["flush_complete"], false);
+    }
+
+    #[test]
+    fn queue_full_keeps_denial_counts() {
+        let stats = Arc::new(Stats::default());
+        let (sender, rx) = mpsc::sync_channel(512);
+        let session = Session {
+            stats: Some(stats.clone()),
+            ..Session::default()
+        };
+        for _ in 0..600 {
+            stats.sent.fetch_add(1, Relaxed);
+            stats.enqueue(&sender, 1u64);
+        }
+        drop(sender);
+        for count in rx {
+            stats.written.fetch_add(count, Relaxed);
+        }
+        let result = session.status();
+        assert_eq!(result["written"], 512);
+        assert_eq!(result["unwritten"], 88);
+        assert_eq!(result["overflow"], 0);
+        assert_eq!(result["error"], "diagnostics queue full or closed");
+    }
 
     #[test]
     fn replies_are_counted_before_the_group_is_written() {

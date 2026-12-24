@@ -12,9 +12,35 @@ hypershell check --probe-only --json --audit-log /trusted/logs/probe.jsonl
 hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/true
 ```
 
-`--audit-log` 启用 JSONL 审计。默认关闭审计，CLI 直接通过 stdout 输出诊断报告或载荷字节，通过 stderr 输出载荷 stderr、警告及失败原因。`run` 的 `--audit-log` 须放在 `--` 之前，分隔符后的参数原样传给载荷。缺值、空值、重复选项或在其它子命令使用返回 2。路径支持平台原生编码。
+加载 profile 后，`run` 和 `check` 按下表决定输出。升级前不传路径就没有文件。升级后省略路径也可能落盘，Linux `run` 还可能启用 Seccomp Notify。旧脚本若依赖指定路径强制记录，须确认 `audit.enabled=true`。
 
-日志的父目录必须存在。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
+| 启动条件 | 主日志 | 入口拒绝的结构化详情 | Linux `run` 拒绝明细 |
+|---|---|---|---|
+| `enabled=false`，包括指定路径 | 无 | 无 | 无 |
+| `enabled=true, record_denied=false` | 有 | 无 | 无 |
+| 两项开启且指定 `--no-seccomp-notify` | 有 | 有 | 无 |
+| 两项开启 | 有 | 有 | 默认尝试启用，首条命中后创建 |
+
+`check` 不启动监听器。`check --probe-only` 不读 profile，仅在指定日志路径时输出探测事件。profile 加载失败时不预建文件。六个开关的适用范围见[审计配置](policy.md#审计配置)。
+
+策略报告中的 `deferred.audit="deferred"` 和 Linux 探测报告中的 `controls.audit="unsupported"` 表示当前无法将审计作为后端强制控制。CLI 仍可按 profile 记录日志。将 `audit` 列入 `runtime.required_controls` 会拒绝执行。
+
+### 默认目录
+
+每次调用在下列目录下独立新建 `run-<进程号>-<时间戳>/audit.jsonl`。Linux 拒绝明细使用同目录的 `diagnostics.jsonl`。Unix 新目录权限为 0700，文件为 0600，umask 可进一步收紧。
+
+| 运行环境 | 目录 |
+|---|---|
+| Linux 普通用户 | 绝对路径 `$XDG_STATE_HOME/hypershell/logs`，未设或为相对路径时用 `$HOME/.local/state/hypershell/logs` |
+| Linux root | 管理员预建的 `/var/log/hypershell`，不从环境变量选择路径 |
+| macOS | `$HOME/Library/Logs/HyperShell` |
+| Windows | `%LOCALAPPDATA%\HyperShell\Logs` |
+
+默认目录与载荷可写授权重叠、路径不可信或无法确定时，尝试向 stderr 输出，不在当前工作目录另建日志。
+
+### 显式路径
+
+`--audit-log PATH` 选择主文件。请提前创建受信任、载荷不可写的父目录。参数须在 `--` 前，缺值、空值、重复使用均返回 2。Windows 每次创建新文件，路径须尚未存在。Unix 将记录追加到文件末尾，使用 0600 创建新文件（umask 可进一步收紧），并保留已有文件的权限。Unix 使用 CLOEXEC、NONBLOCK、NOFOLLOW、NOCTTY，fstat 确认常规文件，内部 FD 至少为 3。拒绝末组件 symlink、FIFO、socket、设备、目录，以及与 stdout/stderr 同 inode 的目标。NOFOLLOW 只检查路径末组件。单个调用内记录保持顺序。并发命令应各用独立日志，因为 CLI 没有跨进程记录锁。追加前，调用者负责确保已有内容为以 LF 结尾的有效 JSONL。
 
 ## 信封
 
@@ -45,7 +71,7 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 `check` 真实准备并 discard 资源后记录策略结果，`policy_compiled=true`、`execution_policy_compiled` 如实表示是否编译成功；`enforcement_installed=false`、`workload_executed=false`，不会记录 Started/Exited。清理失败也如实保留已完成编译、报告 FailClosed。`--probe-only` 只记录 ProbeResult，不伪造不存在的策略。无效 TOML、策略加载失败或无法获得探测报告时没有足够事实，不保证 PolicyApplied。
 
-启用审计时，`run` 在准备完成或拒绝后写 ProbeResult/PolicyApplied，准备成功的任务在记录写入后执行。写入失败时释放准备资源。Unix CLI 在观察到 exec 确认时将 Started 排队，主循环每次尝试有界非阻塞写入，信号转发、PTY 和 Runtime 等待可以继续。短命令也会补齐已确认的 Started。终态先排空待发 Started，再写资源事件、Exited，最后回放捕获输出。Exited 的 exit_code 为载荷或 Runtime 的结果。CLI 因 SIGINT/SIGTERM 返回 130/143 时，日志保留载荷本身的退出原因。
+启用审计时，`run` 在准备完成或拒绝后写 ProbeResult/PolicyApplied，准备成功后执行任务。Unix CLI 在观察到 exec 确认时将 Started 排队，主循环每次尝试有界非阻塞写入，信号转发、PTY 和 Runtime 等待可以继续。短命令也会补齐已确认的 Started。终态先排空待发 Started，再写资源事件、Exited，最后回放捕获输出。Exited 的 exit_code 为载荷或 Runtime 的结果。CLI 因 SIGINT/SIGTERM 返回 130/143 时，日志保留载荷本身的退出原因。
 
 ### 资源单位
 
@@ -62,13 +88,19 @@ hypershell run --workspace "$work" --audit-log /trusted/logs/run.jsonl -- /bin/t
 
 ## 失败和完整性边界
 
-序列化、写入、flush 或目的地失败返回 125；执行前失败阻止 exec，执行中失败通过 Runtime shutdown 回收并恢复终端。CLI 自身 stderr 的背压/取消保留 130/143 语义；优先回收，不能保证堵塞或已断开的审计端仍收到完整终态。check 的审计/报告输出可被信号中断，错误不会在恢复 handler 后回到普通阻塞 stderr 重试。FD 完全耗尽或 stderr 不可用时，125 的诊断可能无法输出。
+- 主日志和明细独立降级。普通创建、写入或刷新失败时，首次告警并尝试把当前整行及后续事件写到 stderr。任务继续，业务输出和退出码沿用原逻辑。显式非法目标仍会拒绝启动，业务 I/O 错误、策略拒绝和监听器故障保持原处理。
+- 临时故障至少间隔 1 秒，有新事件才重试。恢复后提示一次，沿用原序号，不回放旧记录。半行、刷新结果不明或目标身份变化时停止使用该文件。本次调用无法确定安全默认路径时不再选址。
+- stderr 可能混有载荷错误输出。阻塞、不可用或与 stdout 共用目标时可能丢失降级记录，Windows 不向管道执行阻塞式降级。退出码为 0 不能证明审计完整。取消仍按 SIGINT/SIGTERM 返回 130/143。
+- 发生降级时，主日志和拒绝明细分别尝试向 stderr 输出 `audit fallback` 和 `diagnostics fallback` 汇总。`records` 为尝试转写的行数，`undelivered` 为其中未成功交付的行数。一行可汇总多次拒绝，核对拒绝次数请按 `data.count` 求和。
+- 按编码后的字节数限制单行大小，包含末尾换行。主日志超过 64 KiB 时先省略附加详情。仍超限时，自动选址会告警并跳过该条，序号留下缺口，显式路径保留编码失败处理。
+
+`redact_secrets=true` 时，主日志、明细和降级副本共用编码规则。文本值出现 `password=`、`passwd=`、`token=`、`Cookie:`、`Authorization:` 等标记时，将该值中标记后的内容替换为 `***`，不区分大小写。无标记的字符串可能无法识别。关闭脱敏不增加采集内容。业务自己的 stdout、stderr 和检查报告不经过审计脱敏。
 
 core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后。CLI 目的地硬失败同样停止复用；错误后可能保留不完整末行，或缺少 Started/Exited，消费者须检测。flush 不等于 fsync，没有哈希链、签名、跨进程写锁或崩溃持久性保证。应使用载荷不可写的存储；已有同 uid/host 元数据残留不会因日志而消除。不提供 supervisor 的 SyscallDenied、broker 的 NestedBrokerRequest 或 Landlock ABI7 audit 扩展。
 
 ## Linux 运行时拒绝审计
 
-`run --audit-log PATH` 在 profile 的 `audit.enabled` 和 `audit.record_denied` 同时开启时，记录入口命令被拒的规则来源，并默认尝试使用 Seccomp Notify。关闭任一项后，主日志仍记录任务状态和入口错误，`error` 字段可能包含规则来源及下标。此时不再通过 `audit_detail` 附加结构化的入口拒绝详情，也不启用 Seccomp Notify 监听器。未开启主审计、仅做 `check` 或策略不兼容时，不启用监听器。启动前无法安装监听器时，仍须成功安装原过滤器。
+Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默认尝试使用 Seccomp Notify。若内核无法安装带监听器的过滤器，HyperShell 必须成功安装原有过滤器才能启动任务。只关闭 `record_denied` 时，主日志仍记录任务状态和入口错误，`error` 可能包含规则来源及下标，`audit_detail` 不再附加结构化入口拒绝详情。
 
 > **启用前请注意任务中断风险。** Seccomp Notify 是 Linux 的系统调用通知机制。命中下表中指定拒绝规则时，内核暂停发起调用的线程，等待 HyperShell 的 `hs-denials` 监听线程应答 `EPERM`。切换到 Notify 后，监听器交接失败会阻止任务启动。运行中监听线程异常退出，或有待应答请求且约 250 毫秒没有处理进展时，HyperShell 会终止并回收当前任务。250 毫秒是故障检测窗口，任务退出还需要时间。
 
@@ -76,7 +108,9 @@ core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后�
 
 启动时加 `--no-seccomp-notify` 可保留主审计和原有内核直接拒绝，但不再生成这些调用的拒绝明细。运行中无法切换。
 
-主日志仍使用上述六类事件。可选的 `audit_detail` 补充入口拒绝来源和规则下标（从零开始）、文件授权摘要、输出超限来源、准备和排队耗时及清理结果。输出限制同时命中多个边界时，来源可为空。若附加字段导致单行超限，优先写原事件。`SandboxStarted` 和 `SandboxExited` 的 `audit_detail.seccomp_notify` 给出请求和生效状态，后者还给出结束时的计数和异常。
+主日志仍使用上述六类事件。可选的 `audit_detail` 补充入口拒绝来源和规则下标（从零开始）、文件授权摘要、输出超限来源、准备和排队耗时及清理结果。输出限制同时命中多个边界时，来源可为空。若附加字段导致单行超限，优先写原事件。
+
+`SandboxStarted` 和 `SandboxExited` 的 `audit_detail.seccomp_notify` 中，`requested=true` 仅表示启动时未传 `--no-seccomp-notify`。`active=true` 表示监听器已成功启动，不能据此判断明细已落盘。传入该参数时，`requested=false`、`active=false`、`error=null`。仅关闭 `record_denied` 时，`requested=true`、`active=false`、`error="disabled by audit policy"`。
 
 在 `PolicyApplied` 中，`audit_detail.filesystem` 汇总隔离方式、目录授权、别名、屏蔽和缺失路径数量。Landlock 状态和版本见同一事件的 `preparation.details` 中的 `landlock_enabled`、`observed_abi` 和 `enforced_abi`。继承进程视图时，会话信息见 `preparation.details.process_cleanup.session`。
 
@@ -97,7 +131,20 @@ core sink 发生一次失败后即毒化，禁止后续记录接在损坏行后�
 - 指定正 PID 或 TID 时，监听线程在应答前从调用方的进程视图读取目标可执行文件名，以区分同一 PID 在 `exec` 前后的程序。即使重复记录被归并，每次这类拒绝仍会多一次 `readlink`。名称仅用于诊断，不参与策略判断。
 - 目标是进程组、用户、文件描述符或套接字时，省略该字段。读取失败时也省略，不用外层同号 PID 代替。
 
-首次命中立即入队。每 5 秒按线程、可取得的发起方和目标程序名、调用和目标归并，重复项的 `count` 只含新增次数。每个窗口保留 256 组，额外目标只计入 `overflow`，它已包含在 `sent` 和相应的 `count` 中。每次应答后立即计数，即使汇总尚未写入。退出时核对 `sent`、`written`、`unwritten`，另查 `cancelled`、`failed` 和 `error`。队列上限 512 条，明细文件上限 32 MiB。明细写入受阻时允许丢失并报告，主审计失败处理不变。汇总可减少写入量，无法省去每次拒绝的通知成本。
+首次命中立即入队。每 5 秒按线程、可取得的发起方和目标程序名、调用和目标归并，重复项的 `count` 只含新增次数。每个窗口保留 256 组，额外目标只计入 `overflow`，它已包含在 `sent` 和相应的 `count` 中。每次应答后立即计数，即使汇总尚未写入。退出时核对 `sent`、`written`、`unwritten`，另查 `cancelled`、`failed` 和 `error`。队列上限 512 条，明细单行最多 4 KiB。磁盘写入、轮转和脱敏均在写线程完成。汇总可减少写入量，每次拒绝仍需应答。
+
+### 轮转与对账
+
+- 仅轮转拒绝明细。每卷上限为 32 MiB，写入时无需预留整卷空间。下一行将使文件超限时，先将当前卷改名为 `diagnostics.<首序号>-<末序号>.jsonl`，再排他创建新卷。连续编号，不覆盖同名文件。读取器需读完旧句柄，按序号续读已封卷及当前卷，并检查重复与缺口。
+- 默认根目录下多次运行共享 96 MiB 明细预算。在写文件从 4 KiB 起按倍数计入额度，最多 32 MiB。需要扩容时优先回收最早停止写入且可确认归属的明细，额度被占用或无法安全回收时降级。
+- 显式路径只回收本次运行的旧明细，保留当前卷和最多两卷历史。每次启动使用独立目录时，各次明细合计可能超过 96 MiB。主日志不轮转、不自动删除。主日志、目录、读取器仍持有的旧文件和外部副本另计，部署方需管理总磁盘空间。
+- 使用显式路径时，外部程序可移走已封卷的历史明细。清理时若历史卷已不存在且能确认父目录未变，HyperShell 会跳过该卷并继续写入，不计入 `pruned_bytes`。请勿移走正在写入的 `diagnostics.jsonl`。
+- 文件系统报告总块数为 0（如 `tmpfs size=0`）时，仍按上述限额写入。实际写入遇到空间不足时，尝试将拒绝明细输出到 stderr。
+- 退出时用 `sent = written + unwritten` 对账。按落盘记录的 `data.count` 求和，不按行数统计。`fallback_written` 是 `unwritten` 中已写到 stderr 的拒绝次数。`rotations` 和 `pruned_bytes` 分别统计轮转次数和本次清理的字节数，已清理的记录仍计入累计写入量。
+- 明细单行超过 4 KiB 时跳过该条，继续处理后续记录。对应拒绝次数计入 `unwritten`，`error` 只保留首次异常。
+- 确认当前卷被替换或长度异常时，本次运行停止使用该文件，后续明细尝试写入 stderr。历史卷校验失败时保留文件，不计入已释放额度。
+- 退出时最多等待写线程 100 ms。默认目录下，收尾时仅在写入成功且需要复用额外额度时保留共享额度锁，写入失败立即释放。扫描用完等待时间的三分之二时停止核算，尝试将剩余明细写入 stderr。
+- 序号在出队后分配，序号连续也可能有队列丢失。`flush_complete=false` 表示尚未确认写线程完成，此时计数可能不完整，不能直接将 `unwritten` 判为丢失。两路均无法输出时可能看不到汇总。
 
 外层拦截、文件挂载拒绝、未选中的系统调用及网关连接决策均不在该明细的覆盖范围。
 

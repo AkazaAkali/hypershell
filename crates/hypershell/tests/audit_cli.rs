@@ -12,7 +12,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
-            fs::{symlink, PermissionsExt},
+            fs::{symlink, DirBuilderExt, PermissionsExt},
             process::CommandExt,
         },
     },
@@ -59,13 +59,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_in(std::env::temp_dir())
+    }
+
+    fn new_in(parent: PathBuf) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = parent.join(format!(
             "hypershell-audit-cli-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         for directory in ["home", "config", "automatic"] {
             fs::create_dir(root.join(directory)).unwrap();
         }
@@ -87,6 +91,10 @@ impl Fixture {
 
     // External resource management does not require writable cgroup delegation.
     fn external(stderr_max: &str, require_notify: bool) -> Option<Self> {
+        Self::external_in(std::env::temp_dir(), stderr_max, require_notify)
+    }
+
+    fn external_in(parent: PathBuf, stderr_max: &str, require_notify: bool) -> Option<Self> {
         let p = probe();
         if unsafe { libc::geteuid() } == 0
             || !(p.namespace_ok && p.nnp_ok && p.seccomp_ok)
@@ -99,7 +107,7 @@ impl Fixture {
             eprintln!("SKIP external audit: requires non-root, isolation and seccomp (require_notify={require_notify}): {p:?}");
             return None;
         }
-        let fixture = Self::new();
+        let fixture = Self::new_in(parent);
         let base = include_str!("../../../profiles/python-code.toml");
         let start = base.find("[resources]").unwrap();
         let end = start + base[start..].find("[execution]").unwrap();
@@ -120,6 +128,7 @@ impl Fixture {
             .current_dir(&self.root)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
             .env("TMPDIR", self.root.join("automatic"))
             .arg(subcommand);
         if subcommand == "run" {
@@ -141,6 +150,20 @@ impl Fixture {
             .arg(timeout.to_string())
             .arg("--max-output-bytes")
             .arg(output.to_string());
+        command
+    }
+
+    fn default_log_run(&self) -> Command {
+        let workspace = self.root.join("work");
+        fs::create_dir(&workspace).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hypershell"));
+        command
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .arg("run")
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("--profile")
+            .arg(&self.profile);
         command
     }
 
@@ -243,19 +266,20 @@ fn launch_evidence(events: &[Value]) {
     assert!(started["pid"].as_u64().is_some_and(|value| value > 0));
 }
 
-// A workload may handle EPERM and exit successfully. Check both sides of that boundary.
-fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
-    let script = r#"
+const HANDLED_DENIAL: &str = r#"
 import os
 try:
     os.setpgid(0, 0)
 except PermissionError as error:
     print(error.errno)
 "#;
+
+// A workload may handle EPERM and exit successfully. Check both sides of that boundary.
+fn run_denial(fixture: &Fixture, flags: &[&str]) -> Value {
     let mut command = fixture.run();
     command
         .args(flags)
-        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", script]);
+        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", HANDLED_DENIAL]);
     let output = bounded_output(command);
     code(&output, 0);
     assert_eq!(output.stdout, format!("{}\n", libc::EPERM).as_bytes());
@@ -307,22 +331,70 @@ fn denial_audit_keeps_policy_evidence_without_creating_an_empty_log() {
 }
 
 #[test]
-fn denial_audit_requires_both_policy_flags() {
-    for flag in ["enabled", "record_denied"] {
-        let Some(fixture) = Fixture::external("1MiB", false) else {
-            return;
-        };
-        let mut profile = fs::read_to_string(&fixture.profile)
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        profile["audit"][flag] = toml_edit::value(false);
+fn audit_policy_matrix() {
+    for enabled in [false, true] {
+        for denied in [false, true] {
+            let Some(fixture) = Fixture::external("1MiB", enabled && denied) else {
+                return;
+            };
+            let mut profile = fs::read_to_string(&fixture.profile)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            profile["audit"]["enabled"] = toml_edit::value(enabled);
+            profile["audit"]["record_denied"] = toml_edit::value(denied);
+            fs::write(&fixture.profile, profile.to_string()).unwrap();
+            if enabled {
+                let exit = run_denial(&fixture, &[]);
+                let stats = &exit["audit_detail"]["seccomp_notify"];
+                assert_eq!(stats["requested"], true);
+                assert_eq!(stats["active"], denied);
+                if !denied {
+                    assert_eq!(stats["error"], "disabled by audit policy");
+                }
+            } else {
+                let output = fixture.shell("printf ok").output().unwrap();
+                code(&output, 0);
+                assert_eq!(output.stdout, b"ok");
+                assert!(!fixture.audit.exists());
+            }
+            assert_eq!(
+                fixture.root.join("diagnostics.jsonl").exists(),
+                enabled && denied
+            );
+            assert!(!fixture.root.join("state").exists());
+        }
+    }
+}
+
+#[test]
+fn audit_preserves_existing_events() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
+    let mut profile = fs::read_to_string(&fixture.profile)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    for flag in [
+        "record_allowed",
+        "record_process_events",
+        "record_network_events",
+    ] {
+        let old = profile["audit"][flag].as_bool().unwrap();
+        profile["audit"][flag] = toml_edit::value(!old);
         fs::write(&fixture.profile, profile.to_string()).unwrap();
-        let exit = run_denial(&fixture, &[]);
-        let stats = &exit["audit_detail"]["seccomp_notify"];
-        assert_eq!(stats["active"], false, "{flag}");
-        assert_eq!(stats["error"], "disabled by audit policy");
-        assert!(!fixture.root.join("diagnostics.jsonl").exists());
+        let output = fixture.shell("exit 7").output().unwrap();
+        code(&output, 7);
+        let events = fixture.events();
+        launch_evidence(&events);
+        assert_eq!(
+            named(&events, "PolicyApplied")["audit_detail"]["decision"],
+            "prepared"
+        );
+        assert_eq!(named(&events, "SandboxExited")["exit_code"], 7);
+        fs::remove_file(&fixture.audit).unwrap();
+        profile["audit"][flag] = toml_edit::value(old);
     }
 }
 
@@ -459,6 +531,7 @@ fn denial_audit_opt_out_keeps_kernel_denial_and_main_audit() {
     let stats = &exit["audit_detail"]["seccomp_notify"];
     assert_eq!(stats["requested"], false);
     assert_eq!(stats["active"], false);
+    assert!(stats["error"].is_null());
     assert_eq!(stats["sent"], 0);
     assert!(!fixture.root.join("diagnostics.jsonl").exists());
 }
@@ -539,21 +612,122 @@ fn audit_file_appends_instead_of_truncating_previous_invocations() {
 }
 
 #[test]
-fn run_without_audit_log_creates_no_log_or_pointer() {
-    let Some(_) = kernel() else { return };
-    let fixture = Fixture::new();
+fn enabled_uses_private_run_dir() {
+    // Default storage checks every ancestor. TMPDIR itself may be group writable.
+    let Some(fixture) = Fixture::external_in("/tmp".into(), "1MiB", false) else {
+        return;
+    };
+    let mut command = fixture.default_log_run();
+    command.args(["--", "/bin/true"]);
+    let root = fixture.root.join("state/hypershell/logs");
+    for _ in 0..2 {
+        let output = command.output().unwrap();
+        code(&output, 0);
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    let runs = fs::read_dir(root)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        let path = run.path().join("audit.jsonl");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(run.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        launch_evidence(&parse(&fs::read(path).unwrap()));
+        assert!(!run.path().join("diagnostics.jsonl").exists());
+    }
+}
+
+#[test]
+fn group_writable_state_reports_both_fallbacks() {
+    let Some(fixture) = Fixture::external_in("/tmp".into(), "1MiB", true) else {
+        return;
+    };
+    let state = fixture.root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o775)).unwrap();
+    // Capture both streams of audit records without depending on pipe capacity.
+    let stderr = fixture.root.join("stderr");
     let output = fixture
-        .command("run")
-        .arg("--profile")
-        .arg(&fixture.profile)
-        .args(["--", "/bin/true"])
+        .default_log_run()
+        .args(["--", "/usr/bin/python3", "-I", "-S", "-c", HANDLED_DENIAL])
+        .stderr(fs::File::create(&stderr).unwrap())
         .output()
         .unwrap();
     code(&output, 0);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty(), "{output:?}");
-    assert!(!fixture.audit.exists());
-    fixture.cleaned();
+    assert_eq!(output.stdout, format!("{}\n", libc::EPERM).as_bytes());
+    assert!(!state.join("hypershell").exists());
+    let text = fs::read_to_string(stderr).unwrap();
+    let (diagnostics, audit): (Vec<_>, Vec<_>) = text
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .partition(|record| record["source"] == "syscall-denials");
+    launch_evidence(&audit);
+    assert!(diagnostics
+        .iter()
+        .any(|event| event["event"] == "decision" && event["data"]["syscall"] == "setpgid"));
+    for (name, records) in [("audit", audit.len()), ("diagnostics", diagnostics.len())] {
+        let summary = format!("hypershell: {name} fallback records={records} undelivered=0");
+        assert_eq!(
+            text.lines().filter(|line| *line == summary).count(),
+            1,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn unsafe_default_directory_falls_back_without_leaking_credentials() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
+    let work = fixture.root.join("token=fixture-secret");
+    fs::create_dir(&work).unwrap();
+    for state in [Some(work.join("state")), None] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hypershell"));
+        cmd.env_remove("HOME").env_remove("XDG_STATE_HOME");
+        if let Some(path) = state {
+            cmd.env("XDG_STATE_HOME", path);
+        }
+        let out = cmd
+            .arg("run")
+            .arg("--workspace")
+            .arg(&work)
+            .arg("--profile")
+            .arg(&fixture.profile)
+            .args(["--", "/bin/sh", "-c", "printf ok"])
+            .output()
+            .unwrap();
+        code(&out, 0);
+        assert_eq!(out.stdout, b"ok");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("SandboxExited"), "{err}");
+        assert!(err.contains("token=***"), "{err}");
+        assert!(!err.contains("fixture-secret"));
+        assert!(!work.join("state").exists());
+    }
+}
+
+#[test]
+fn disabled_never_opens_destination() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
+    let profile = fs::read_to_string(&fixture.profile)
+        .unwrap()
+        .replace("enabled = true", "enabled = false");
+    fs::write(&fixture.profile, profile).unwrap();
+    symlink("/dev/null", &fixture.audit).unwrap();
+    let result = fixture.shell("printf ok").output().unwrap();
+    code(&result, 0);
+    assert_eq!(result.stdout, b"ok");
+    assert!(fixture.audit.is_symlink());
+    assert!(!fixture.root.join("state").exists());
 }
 
 #[test]
@@ -783,9 +957,10 @@ fn audit_flags_after_separator_are_literal_workload_arguments() {
 }
 
 #[test]
-fn unsafe_or_unwritable_audit_paths_fail_before_execution_without_blocking() {
-    let Some(_) = kernel() else { return };
-    let fixture = Fixture::new();
+fn unsafe_target_is_never_opened() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
     let target = fixture.root.join("valuable");
     fs::write(&target, b"preserve").unwrap();
     let linked = fixture.root.join("linked");
@@ -797,7 +972,6 @@ fn unsafe_or_unwritable_audit_paths_fail_before_execution_without_blocking() {
         linked,
         fifo,
         fixture.root.clone(),
-        fixture.root.join("missing/child"),
         PathBuf::from("/dev/full"),
     ] {
         let scratch = fixture.root.join("refused-job");
@@ -829,15 +1003,13 @@ fn unsafe_or_unwritable_audit_paths_fail_before_execution_without_blocking() {
 }
 
 #[test]
-fn an_append_failure_prevents_execution_and_discards_prepared_resources() {
-    let Some(_) = kernel() else { return };
-    let fixture = Fixture::new();
+fn audit_io_failure_preserves_exit() {
+    let Some(fixture) = Fixture::external("1MiB", false) else {
+        return;
+    };
     // A regular audit file opens successfully but the first write returns
-    // EFBIG. This also exercises root callers, for whom chmod is not a useful
-    // way to inject a permission failure.
-    let scratch = fixture.root.join("failed-append-job");
-    let mut command = fixture.run();
-    command.args(["--", "/bin/sh", "-c", "printf executed > marker"]);
+    // EFBIG without filling the filesystem.
+    let mut command = fixture.shell("printf executed; exit 7");
     unsafe {
         command.pre_exec(|| {
             let limit = libc::rlimit {
@@ -854,10 +1026,12 @@ fn an_append_failure_prevents_execution_and_discards_prepared_resources() {
         });
     }
     let output = bounded_output(command);
-    code(&output, 125);
-    assert!(output.stdout.is_empty());
+    code(&output, 7);
+    assert_eq!(output.stdout, b"executed");
     assert_eq!(fs::metadata(&fixture.audit).unwrap().len(), 0);
-    assert!(!scratch.exists());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.matches("WARNING").count(), 1, "{stderr}");
+    assert!(stderr.contains("SandboxExited"), "{stderr}");
     fixture.cleaned();
 }
 
@@ -979,6 +1153,10 @@ fn forwarded_termination_signals_leave_a_terminal_audit_and_no_descendants() {
 fn sigterm_reaps_the_workload_without_an_audit_log() {
     let Some(probe) = kernel() else { return };
     let fixture = Fixture::new();
+    let policy = fs::read_to_string(&fixture.profile)
+        .unwrap()
+        .replace("enabled = true", "enabled = false");
+    fs::write(&fixture.profile, policy).unwrap();
     let mut command = fixture.command("run");
     command.arg("--profile").arg(&fixture.profile).args(["--", "/bin/sh", "-c", "trap '' INT TERM; /bin/sleep 30 & child=$!; printf '%s\\n%s\\n' \"$$\" \"$child\" > ready; wait"]);
     let mut child = ManagedChild(
@@ -1119,25 +1297,6 @@ fn check_signals_interrupt_a_full_stdout_pipe_without_changing_shared_flags() {
         assert!(!scratch.exists());
         no_cgroup(probe, cli_pid);
         fixture.cleaned();
-    }
-}
-
-fn drain_pipe(read: &OwnedFd, bytes: &mut Vec<u8>) {
-    let mut buffer = [0; 8192];
-    loop {
-        let count =
-            unsafe { libc::read(read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
-        if count == 0 {
-            break;
-        }
-        if count < 0 {
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EAGAIN)
-            );
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..count as usize]);
     }
 }
 

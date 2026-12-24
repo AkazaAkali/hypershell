@@ -139,10 +139,13 @@ fn default_agent_profile_runs_shell_pipeline_and_writes_in_workspace() {
 fn default_agent_profile_preserves_payload_exit_status() {
     let fixture = Fixture::new();
     for code in [0, 7] {
+        // Keep the audit_detail.cleanup record separate from CLI warnings on stderr.
         let output = fixture
             .cli()
             .args(["run", "--workspace"])
             .arg(fixture.0.join("workspace"))
+            .arg("--audit-log")
+            .arg(fixture.0.join(format!("audit-{code}.jsonl")))
             .args(["--", "/bin/bash", "-c", &format!("exit {code}")])
             .output()
             .unwrap();
@@ -369,4 +372,47 @@ fn unsupported_private_views_refuse_before_payload_and_scratch_even_without_requ
     assert!(!workspace.join("marker").exists());
     assert!(audit.is_file());
     assert_eq!(fs::read_dir(fixture.0.join("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn audit_policy_controls_default_and_explicit_destinations() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("Library/Logs/HyperShell");
+    let check = || {
+        let mut c = fixture.cli();
+        c.env("HOME", &fixture.0)
+            .args(["check", "--workspace"])
+            .arg(fixture.0.join("workspace"))
+            .arg("--json");
+        c
+    };
+    let output = check().output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let run = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let data = fs::read_to_string(run.join("audit.jsonl")).unwrap();
+    assert!(data.contains("PolicyApplied"));
+    assert!(!run.join("diagnostics.jsonl").exists());
+    let explicit = fixture.0.join("explicit.jsonl");
+    let result = check().arg("--audit-log").arg(&explicit).output().unwrap();
+    assert!(result.status.success() && explicit.is_file(), "{result:?}");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[test]
+fn audit_io_failure_keeps_check_output() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli()
+        .args(["check", "--probe-only", "--json", "--audit-log"])
+        .arg(fixture.0.join("missing/audit.jsonl"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    json(&output);
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        err.contains("WARNING") && err.contains("ProbeResult"),
+        "{err}"
+    );
+    assert!(!fixture.0.join("missing").exists());
 }

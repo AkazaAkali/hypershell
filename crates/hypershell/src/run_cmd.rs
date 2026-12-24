@@ -403,9 +403,6 @@ pub fn run(
         }
     };
     let result = InterruptibleWriter::new(libc::STDOUT_FILENO).and_then(|mut output| {
-        let mut audit = Audit::new(audit_log)?;
-        #[cfg(target_os = "linux")]
-        audit.configure_notify(audit_log, options.no_seccomp_notify);
         run_inner(
             selector,
             options,
@@ -415,7 +412,7 @@ pub fn run(
             argv,
             &mut output,
             &mut error_output,
-            &mut audit,
+            audit_log,
         )
     });
     let code = match result {
@@ -444,7 +441,7 @@ fn run_inner(
     argv: Vec<OsString>,
     output: &mut InterruptibleWriter,
     error_output: &mut InterruptibleWriter,
-    audit: &mut Audit,
+    audit_log: Option<&Path>,
 ) -> io::Result<ExitCode> {
     let snapshot = match profile::prepare(selector, options, true, cwd) {
         Ok(snapshot) => snapshot,
@@ -468,6 +465,7 @@ fn run_inner(
             return Ok(exit_status(126));
         }
     };
+    let mut audit = Audit::for_policy(&snapshot, audit_log, options.no_seccomp_notify)?;
     // Compatibility warnings apply to the selected policy even when prepare
     // later refuses an unsupported feature, such as an interactive profile.
     {
@@ -505,8 +503,7 @@ fn run_inner(
         None
     };
     #[cfg(target_os = "linux")]
-    let runtime =
-        crate::platform::runtime_with_observer(&snapshot, audit.denial_observer(&snapshot))?;
+    let runtime = crate::platform::runtime_with_observer(&snapshot, audit.denial_observer())?;
     #[cfg(not(target_os = "linux"))]
     let runtime = crate::platform::runtime_for(&snapshot)?;
     let (runtime, _, observation) = runtime;
@@ -524,7 +521,7 @@ fn run_inner(
         interactive,
         output,
         error_output,
-        audit,
+        &mut audit,
         &observation,
     );
     runtime.shutdown().map_err(io::Error::other)?;
@@ -559,7 +556,7 @@ fn run_job(
         )),
         None,
     ) {
-        // Failing the audit sink must prevent exec, while explicit discard
+        // Invalid audit metadata must prevent exec, while explicit discard
         // keeps failed lease cleanup observable instead of relying on Drop.
         prepared.discard().map_err(io::Error::other)?;
         return Err(error);
@@ -606,7 +603,7 @@ fn run_job(
                 started = true;
             }
         }
-        audit.pump()?;
+        audit.pump();
         // Pump unconditionally: the pump itself attaches the terminal handle
         // once the worker publishes it (is_live gates nothing here — gating
         // on it would never let the first attach happen).
