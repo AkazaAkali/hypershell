@@ -1,7 +1,7 @@
 //! LocalSystem-only metadata preparation for the explicit Legacy installer.
 //! Neither this entry point nor its credential stream is available over IPC.
 use crate::{
-    legacy_account_secret::{persist_worker, require_system},
+    legacy_account_secret::{logon_worker, persist_worker, require_system},
     legacy_installation::{program_data, InstallRecord, InstalledController},
     legacy_journal_dir::TrustedJournalDir,
 };
@@ -102,5 +102,8 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
     // Publish the authoritative binding last. CreateNew on both records
     // refuses an existing installation instead of overwriting it.
     persist_worker(&root, worker, worker_sid, &secret.wide)?;
+    // Check the same DPAPI credential and logon type used by the service
+    // before publishing the installation record.
+    drop(logon_worker(&root, worker, worker_sid)?);
     binding.persist(&root)
 }

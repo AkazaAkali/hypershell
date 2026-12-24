@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')]
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$Sha256,
     [Parameter(Mandatory, ParameterSetName = 'Install')][ValidatePattern('^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$')][string]$CallerSid,
+    [Parameter(ParameterSetName = 'Install')][switch]$GrantWorkerInteractiveLogon,
     [Parameter(Mandatory, ParameterSetName = 'Remove')][switch]$Remove
 )
 Set-StrictMode -Version Latest
@@ -66,6 +67,112 @@ function Remove-ExactDirectories([string[]]$Directories) {
     foreach ($dir in $Directories) { [IO.Directory]::Delete($dir, $false) }
 }
 
+# Keep the password in unmanaged memory only for the duration of LogonUserW.
+function Initialize-WorkerLogon {
+    if ('HyperShell.WorkerLogon' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
+
+namespace HyperShell {
+    public static class WorkerLogon {
+        [StructLayout(LayoutKind.Sequential)]
+        struct Attributes {
+            public uint Length;
+            public IntPtr Root, Name;
+            public uint Flags;
+            public IntPtr Descriptor, Quality;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Right {
+            public ushort Length, MaximumLength;
+            public IntPtr Buffer;
+        }
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool LogonUserW(string user, string domain, IntPtr password,
+            int type, int provider, out IntPtr token);
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr handle);
+        [DllImport("advapi32.dll")]
+        static extern uint LsaOpenPolicy(IntPtr system, ref Attributes attributes,
+            uint access, out IntPtr handle);
+        [DllImport("advapi32.dll")]
+        static extern uint LsaAddAccountRights(IntPtr handle, byte[] sid, ref Right right, uint count);
+        [DllImport("advapi32.dll")]
+        static extern uint LsaRemoveAccountRights(IntPtr handle, byte[] sid, byte all, ref Right right, uint count);
+        [DllImport("advapi32.dll")]
+        static extern uint LsaClose(IntPtr handle);
+        [DllImport("advapi32.dll")]
+        static extern int LsaNtStatusToWinError(uint status);
+
+        public static int Probe(string user, SecurityIdentifier sid, SecureString secret) {
+            IntPtr password = Marshal.SecureStringToGlobalAllocUnicode(secret);
+            IntPtr token = IntPtr.Zero;
+            try {
+                const int interactive = 2, defaultProvider = 0;
+                if (!LogonUserW(user, ".", password, interactive, defaultProvider, out token))
+                    return Marshal.GetLastWin32Error();
+                using (WindowsIdentity identity = new WindowsIdentity(token)) {
+                    if (!sid.Equals(identity.User)) throw new InvalidOperationException("Unexpected worker SID.");
+                }
+                return 0;
+            } finally {
+                Marshal.ZeroFreeGlobalAllocUnicode(password);
+                if (token != IntPtr.Zero) CloseHandle(token);
+            }
+        }
+
+        public static void SetRight(SecurityIdentifier sid, bool grant) {
+            const string name = "SeInteractiveLogonRight";
+            const uint lookupNames = 0x800, createAccount = 0x10;
+            byte[] binary = new byte[sid.BinaryLength];
+            sid.GetBinaryForm(binary, 0);
+            Attributes attr = new Attributes();
+            attr.Length = (uint)Marshal.SizeOf(attr);
+            IntPtr policy;
+            uint status = LsaOpenPolicy(IntPtr.Zero, ref attr,
+                grant ? lookupNames | createAccount : lookupNames, out policy);
+            if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+            try {
+                Right right = new Right();
+                right.Length = (ushort)(name.Length * 2);
+                right.MaximumLength = (ushort)(right.Length + 2);
+                right.Buffer = Marshal.StringToHGlobalUni(name);
+                try {
+                    status = grant ? LsaAddAccountRights(policy, binary, ref right, 1)
+                                   : LsaRemoveAccountRights(policy, binary, 0, ref right, 1);
+                    // Policy refresh can remove the entire LSA account before uninstall.
+                    const uint objectNameNotFound = 0xC0000034;
+                    if (!grant && status == objectNameNotFound) return;
+                    if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+                } finally { Marshal.FreeHGlobal(right.Buffer); }
+            } finally { LsaClose(policy); }
+        }
+    }
+}
+'@
+}
+
+function Confirm-WorkerLogon {
+    $code = [HyperShell.WorkerLogon]::Probe($worker.Name, $worker.SID, $secure)
+    if ($code -eq 1385) {
+        if (!$GrantWorkerInteractiveLogon) {
+            throw 'Worker logon denied (1385). No rights changed. Check SeDenyInteractiveLogonRight for the worker and its groups. With administrator approval, retry with -GrantWorkerInteractiveLogon.'
+        }
+        # Only the fresh local worker created by this installation is eligible.
+        [HyperShell.WorkerLogon]::SetRight($worker.SID, $true)
+        $script:workerRightGranted = $true
+        $code = [HyperShell.WorkerLogon]::Probe($worker.Name, $worker.SID, $secure)
+        if ($code -eq 1385) {
+            throw 'Worker logon still denied (1385). Check SeDenyInteractiveLogonRight for the worker and its groups and effective domain policy. Deny rules were not changed.'
+        }
+    }
+    if ($code -ne 0) { throw "Legacy worker logon failed (Windows error $code)." }
+}
+
 if ($Remove) {
     $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
     $expected = '"' + $exe + '" __legacy-service'
@@ -76,7 +183,7 @@ if ($Remove) {
     if ((Get-Acl -LiteralPath $root).Sddl -ne $protected) {
         throw 'Unexpected Legacy installation directory security.'
     }
-    $allowed = @('hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'runs')
+    $allowed = @('hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'worker-logon-grant', 'runs')
     foreach ($entry in Get-ChildItem -LiteralPath $root -Force) {
         if ($entry.Name -notin $allowed -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Unexpected Legacy installation entry; refusing destructive cleanup.'
@@ -91,11 +198,17 @@ if ($Remove) {
         $worker.Description -ne 'HyperShell dedicated Legacy worker') {
         throw 'Refusing to remove an unrecognized worker account.'
     }
+    $receipt = Join-Path $root 'worker-logon-grant'
+    if (Test-Path -LiteralPath $receipt) {
+        Initialize-WorkerLogon
+        [HyperShell.WorkerLogon]::SetRight($worker.SID, $false)
+        Remove-Item -LiteralPath $receipt -Force
+    }
     Invoke-Sc @('delete', $name)
     Wait-ServiceRemoved
     Remove-LocalUser -SID $worker.SID
     Remove-ExactDirectories @((Join-Path $root 'runs'))
-    foreach ($leaf in $allowed | Where-Object { $_ -ne 'runs' }) {
+    foreach ($leaf in $allowed | Where-Object { $_ -notin 'runs','worker-logon-grant' }) {
         Remove-Item -LiteralPath (Join-Path $root $leaf) -Force
     }
     Remove-ExactDirectories @($root, $parent)
@@ -114,6 +227,8 @@ try {
     if ($expectedHash -ne $Sha256) { throw 'HyperShell runtime SHA-256 mismatch.' }
 } finally { $hasher.Dispose() }
 
+Initialize-WorkerLogon
+$workerRightGranted = $false
 $random = New-Object byte[] 36
 $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
 $secure = $null
@@ -137,6 +252,12 @@ try {
     $worker = New-LocalUser -Name $workerName -Password $secure -PasswordNeverExpires `
         -UserMayNotChangePassword -Description 'HyperShell dedicated Legacy worker'
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $worker
+
+    Confirm-WorkerLogon
+    if ($workerRightGranted) {
+        New-Item -ItemType File -Path (Join-Path $root 'worker-logon-grant') | Out-Null
+        Write-Output 'Granted SeInteractiveLogonRight to the new Legacy worker only.'
+    }
 
     # Quote a short, fixed argument vector. Resolved SIDs reject quotes.
     $arg = @('__legacy-provision', 'prepare', $worker.Name, $worker.SID.Value, $approved.Value)
@@ -171,24 +292,30 @@ try {
     Start-Service -Name $name
     Write-Output 'HyperShell Legacy installed. Use an explicit windows-legacy or custom Profile as the approved caller.'
     Write-Output ("Installed worker: {0} ({1})" -f $worker.Name, $worker.SID.Value)
-    Write-Warning 'Before running Legacy workloads, have the policy administrator verify that this worker SID has SeInteractiveLogonRight and is not covered by SeDenyInteractiveLogonRight in effective policy.'
+    Write-Output 'Legacy worker interactive logon verified.'
     Write-Warning 'Give the agent exclusive use of the workspace until its tasks and permission cleanup finish. Pause writes, moves, replacements, and permission changes from host editors, Git, and sync tools. Allowed deletions affect the host files.'
 } catch {
     $failure = $_
-    if ($serviceCreated) {
-        # Preserve all bindings if the live service cannot be stopped or its
-        # journals cannot certify a clean uninstall.
-        & $PSCommandPath -Remove
-    } else {
-        if ($worker) { Remove-LocalUser -SID $worker.SID }
-        if ($created -contains $root) {
-            foreach ($leaf in 'hypershell.exe', 'installation-v2', 'worker-dpapi-v1') {
-                $file = Join-Path $root $leaf
-                if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+    try {
+        if ($serviceCreated) {
+            # Preserve all bindings if the live service cannot be stopped or its
+            # journals cannot certify a clean uninstall.
+            & $PSCommandPath -Remove
+        } else {
+            if ($workerRightGranted) {
+                try { [HyperShell.WorkerLogon]::SetRight($worker.SID, $false) }
+                catch { Write-Warning "Review worker SID $($worker.SID.Value): failed to remove SeInteractiveLogonRight. $_" }
             }
+            if ($worker) { Remove-LocalUser -SID $worker.SID }
+            if ($created -contains $root) {
+                foreach ($leaf in 'hypershell.exe', 'installation-v2', 'worker-dpapi-v1', 'worker-logon-grant') {
+                    $file = Join-Path $root $leaf
+                    if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
+                }
+            }
+            Remove-ExactDirectories $created
         }
-        Remove-ExactDirectories $created
-    }
+    } catch { Write-Warning "Legacy rollback incomplete. $_" }
     throw $failure
 } finally {
     $generator.Dispose()

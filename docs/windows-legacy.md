@@ -40,15 +40,20 @@ deployment session on a 64-bit Windows host. The preview has been exercised
 on Windows 11 and Windows 10 Enterprise LTSC 2021 (build 19044).
 The script does not self-elevate.
 
-The dedicated worker must have the effective **Allow log on locally**
-(`SeInteractiveLogonRight`) user right before accepting Legacy workloads.
-Deployment creates the worker and reports its account name and SID. Have the authorized Windows policy administrator grant the
-right to that exact worker SID while preserving the existing entries. Verify
-that the worker and its groups do not have **Deny log on locally**
-(`SeDenyInteractiveLogonRight`), which takes precedence. On domain-managed
-devices, verify the effective policy. The next logon uses the new right
-without a Windows restart. Repeat this step if provisioning creates a worker
-with a new SID.
+Setup tests the new worker with the same interactive logon type used for
+jobs. By default, error 1385 stops installation without changing local
+policy. If the policy administrator authorizes **Allow log on locally**
+(`SeInteractiveLogonRight`) for the new worker, append
+`-GrantWorkerInteractiveLogon` to the setup command below. Setup adds this
+right only to that worker SID and only after error 1385, then retries once.
+It leaves all other accounts and **Deny log on locally**
+(`SeDenyInteractiveLogonRight`) unchanged. Deny takes precedence, including
+through group membership. A failed retry rolls back the installation.
+No restart is required.
+
+Setup records a grant in the protected installation directory. Rollback
+and removal revoke the grant made by setup. Keep the matching setup script
+for removal. A policy refresh can still change the effective rights later.
 
 Prepare the release executable and its SHA-256 from an independently trusted
 source. On a clean machine, install the Microsoft Visual C++ x64
@@ -141,8 +146,8 @@ volume. Normal install and uninstall do not change the MXC profile.
 
 ### Worker logon denied (Windows error 1385)
 
-Installation and `hypershell check` can succeed even when Windows policy
-does not grant the dedicated worker `SeInteractiveLogonRight`. On error 1385,
+After installation, a Group Policy refresh can revoke the worker's logon
+right or add a deny rule. On error 1385,
 `run` reports that the worker logon was denied and the command was not
 executed. Verify the installed worker's current SID, effective allow and
 deny rights, and group membership. The policy administrator must grant the
