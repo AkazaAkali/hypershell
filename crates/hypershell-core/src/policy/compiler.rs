@@ -117,6 +117,8 @@ impl PolicyCompiler {
             declaration: document.clone(),
             context: context.clone(),
             job: job.clone(),
+            #[cfg(windows)]
+            source: declaration.source.clone(),
             fs,
             limits: Limits {
                 max_memory: None,

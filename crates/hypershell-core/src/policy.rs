@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, error::Error, ffi::OsString, fmt, io, path::Pat
 mod compiler;
 pub(crate) use compiler::random_id;
 mod digest;
+#[cfg(windows)]
+pub use hypershell_policy::exec_rules::{Action as ExecAction, RuleSource as ExecRuleSource};
 pub use hypershell_policy::{syscalls, v1};
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -295,10 +297,31 @@ pub struct ExpansionEntry {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq)]
+struct FrozenSource(std::sync::Arc<str>);
+
+#[cfg(windows)]
+impl fmt::Debug for FrozenSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone)]
 pub struct PolicyDeclaration {
     document: v1::PolicyDocumentV1,
     document_hash: String,
+    #[cfg(windows)]
+    source: Option<FrozenSource>,
+}
+
+impl fmt::Debug for PolicyDeclaration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyDeclaration")
+            .field("document_hash", &self.document_hash)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PolicyDeclaration {
@@ -307,6 +330,9 @@ impl PolicyDeclaration {
         let document_hash = hypershell_policy::document_hash(&document)
             .map_err(|error| invalid(format!("cannot encode policy document: {error}")))?;
         Ok(Self {
+            #[cfg(windows)]
+            source: (document.runtime.backend == v1::WINDOWS_LEGACY_BACKEND)
+                .then(|| FrozenSource(source.into())),
             document,
             document_hash,
         })
@@ -340,6 +366,9 @@ pub struct PolicySnapshot {
     context: CompileContext,
     #[serde(skip)]
     job: JobRestrictions,
+    #[cfg(windows)]
+    #[serde(skip)]
+    source: Option<FrozenSource>,
     fs: FsPolicy,
     limits: Limits,
     process: ProcessPolicy,
@@ -360,6 +389,11 @@ impl PolicySnapshot {
     }
     pub fn document_hash(&self) -> &str {
         &self.document_hash
+    }
+    /// Exact caller input for recompilation by the Windows Legacy broker.
+    #[cfg(windows)]
+    pub fn legacy_source(&self) -> Option<&str> {
+        self.source.as_ref().map(|source| source.0.as_ref())
     }
     pub fn backend(&self) -> &str {
         &self.backend

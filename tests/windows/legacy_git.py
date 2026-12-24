@@ -1,4 +1,4 @@
-"""Qualify registered Git for Windows and Git Bash under native Windows Legacy."""
+"""Qualify Git for Windows and Git Bash under native Windows Legacy."""
 
 import argparse
 import json
@@ -31,7 +31,7 @@ from git_fixture import GIT_CASES, details, dirty_repo, git_output, host_git, ma
 def legacy_command(runtime, workspace, executable, *args):
     # Legacy counts all existing objects, including the workspace root. Repos
     # have no default Git templates, and the installation stays outside them.
-    if 1 + sum(1 for _ in workspace.rglob("*")) > 64:
+    if 1 + sum(1 for _ in workspace.rglob("*")) > 16384:
         raise RuntimeError(f"fixture exceeds the Legacy object limit: {workspace}")
     return invoke(command_args(runtime, workspace, str(executable), *args), workspace)
 
@@ -77,7 +77,7 @@ def destructive_cases(runtime, git, bash, root):
 
 def protect_outside_directory(powershell, outside):
     # Use a caller-only DACL regardless of permissions inherited from the
-    # registered project parent. Create the test files after applying it.
+    # test project parent. Create the test files after applying it.
     result = host_operation(
         powershell, outside,
         "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User; "
@@ -167,9 +167,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--workspace-parent", type=Path, required=True,
-                        help="Existing project parent approved during Legacy registration.")
+                        help="Existing caller-owned directory used as the temporary workspace parent.")
     parser.add_argument("--git-root", type=Path, required=True,
-                        help="Git for Windows installation approved during Legacy registration.")
+                        help="Protected Git for Windows installation discovered at runtime.")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.exit(2, "UNVERIFIED: requires a native Windows Legacy installation\n")

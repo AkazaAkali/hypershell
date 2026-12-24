@@ -1,17 +1,17 @@
 //! Per-kernel-session marker for Legacy recovery. It is never reset by the
 //! service, installer, or caller. Resuming the same kernel keeps its marker.
+pub(crate) use crate::legacy_identity::random_marker;
 use std::{
     io,
     ptr::{null, null_mut},
 };
 use windows_sys::{
-    Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
-    Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_CREATED_NEW_KEY,
-        REG_OPENED_EXISTING_KEY, REG_OPTION_VOLATILE, RRF_RT_REG_BINARY, RegCloseKey,
-        RegCreateKeyExW, RegGetValueW, RegSetValueExW,
-    },
     core::w,
+    Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY,
+        REG_OPTION_VOLATILE, RRF_RT_REG_BINARY,
+    },
 };
 
 struct Key(HKEY);
@@ -30,26 +30,6 @@ fn status(code: u32) -> io::Result<()> {
     } else {
         Err(io::Error::from_raw_os_error(code as i32))
     }
-}
-
-pub(crate) fn random_marker() -> io::Result<[u8; 16]> {
-    let mut marker = [0u8; 16];
-    // SAFETY: the bounded writable buffer is live; the system selects its RNG.
-    if unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            marker.as_mut_ptr(),
-            marker.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    } != 0
-        || marker == [0; 16]
-    {
-        return Err(io::Error::other(
-            "Legacy could not generate a recovery marker",
-        ));
-    }
-    Ok(marker)
 }
 
 // Only the trusted service uses this function. The parent is the system-owned

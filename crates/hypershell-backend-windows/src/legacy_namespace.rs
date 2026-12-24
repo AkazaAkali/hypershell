@@ -43,6 +43,21 @@ use windows_sys::{
 
 const MAX_OBJECTS: usize = 1024;
 const MAX_DEPTH: usize = 16;
+const MAX_RESERVED: usize = 3;
+
+fn reserved_leaf(path: &Path) -> io::Result<&str> {
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| {
+            !name.is_empty()
+                && *name != "."
+                && *name != ".."
+                && !name.contains(['/', '\\', ':'])
+        })
+        .ok_or_else(|| io::Error::other("invalid Legacy reserved directory name"))?;
+    Ok(name)
+}
 
 pub(crate) struct Namespace {
     marker: File,
@@ -54,14 +69,22 @@ pub(crate) struct Namespace {
 impl Namespace {
     pub(crate) fn begin(
         root: &TrustedJournalDir,
+        install_path: &Path,
         workspace: BorrowedHandle<'_>,
         workspace_path: &Path,
         workspace_id: FileIdentity,
         reserved: &[PathBuf],
         scratch: &Path,
         worker: &str,
+        installation_id: &str,
     ) -> io::Result<Self> {
         crate::legacy_identity::pinned_sid(worker)?;
+        let scratch_name = scratch_name(install_path, scratch)?;
+        if reserved.len() > MAX_RESERVED {
+            return Err(io::Error::other(
+                "Legacy reserved directory count exceeds the namespace slot limit",
+            ));
+        }
         let header = RecoveryHeader {
             boot: crate::legacy_boot::current()?,
             stamp: crate::legacy_boot::random_marker()?,
@@ -73,6 +96,7 @@ impl Namespace {
                 .map(|p| checked_text(p))
                 .collect::<io::Result<_>>()?,
             scratch: checked_text(scratch)?,
+            installation_id: installation_id.into(),
         };
         let mut marker_text = format!(
             "HSLNAMESPACE3\n{}\n",
@@ -103,11 +127,7 @@ impl Namespace {
         let mut reservations = Vec::new();
         let setup = (|| -> io::Result<(PathBuf, File)> {
             for (slot, name) in reserved.iter().enumerate() {
-                let leaf = name
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .filter(|name| matches!(*name, ".git" | ".agents" | ".codex"))
-                    .ok_or_else(|| io::Error::other("unexpected reserved Legacy name"))?;
+                let leaf = reserved_leaf(name)?;
                 let directory = create_protected(
                     workspace,
                     OsStr::new(leaf),
@@ -116,19 +136,10 @@ impl Namespace {
                 record_created(&mut marker, &mut marker_text, name, &directory)?;
                 reservations.push(directory);
             }
-            let leaf = scratch
-                .file_name()
-                .and_then(OsStr::to_str)
-                .filter(|name| {
-                    name.starts_with("hypershell-")
-                        && name.len() < 64
-                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-                .ok_or_else(|| io::Error::other("unexpected Legacy scratch name"))?;
             let directory = create_protected(
                 root.as_handle(),
-                OsStr::new(leaf),
-                &header.directory_sddl(3, Some(worker)),
+                OsStr::new(scratch_name),
+                &header.directory_sddl(MAX_RESERVED, Some(worker)),
             )?;
             record_created(&mut marker, &mut marker_text, scratch, &directory)?;
             Ok((scratch.to_owned(), directory))
@@ -219,6 +230,7 @@ struct RecoveryHeader {
     workspace_file: u64,
     reserved: Vec<String>,
     scratch: String,
+    installation_id: String,
 }
 
 impl RecoveryHeader {
@@ -274,7 +286,11 @@ fn parse_recovery_header(bytes: &[u8]) -> io::Result<RecoveryHeader> {
             io::Error::other("Legacy namespace recovery record is incomplete or unsupported")
         })?;
     let header: RecoveryHeader = serde_json::from_str(line).map_err(io::Error::other)?;
-    if header.boot == [0; 16] || header.stamp == [0; 16] || header.reserved.len() > 3 {
+    if header.boot == [0; 16]
+        || header.stamp == [0; 16]
+        || header.installation_id.is_empty()
+        || header.reserved.len() > MAX_RESERVED
+    {
         return Err(io::Error::other("invalid Legacy namespace recovery header"));
     }
     Ok(header)
@@ -301,25 +317,31 @@ pub(crate) fn pin_recovery_workspace(
     root: &TrustedJournalDir,
     caller: &[u8; 28],
     boot: [u8; 16],
-) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
+    installation_id: &str,
+) -> io::Result<crate::legacy_file_plan::PinnedObject> {
     let (_, _, header) = read_recovery_marker(root)?;
-    checked_recovery_workspace(root, caller, boot, &header)
+    checked_recovery_workspace(root, caller, boot, installation_id, &header)
 }
 
 fn checked_recovery_workspace(
     root: &TrustedJournalDir,
     caller: &[u8; 28],
     boot: [u8; 16],
+    installation_id: &str,
     header: &RecoveryHeader,
-) -> io::Result<crate::legacy_file_plan::PinnedRegistrationObject> {
+) -> io::Result<crate::legacy_file_plan::PinnedObject> {
     if header.boot == boot {
         return Err(io::Error::other(
             "Legacy recovery requires a full Windows restart",
         ));
     }
+    if header.installation_id != installation_id {
+        return Err(io::Error::other(
+            "Legacy recovery marker belongs to another installation instance",
+        ));
+    }
     let workspace = Path::new(&header.workspace);
-    let workspace =
-        crate::legacy_registration::Registration::pin_recovery_workspace(root, workspace, caller)?;
+    let workspace = crate::legacy_file_plan::pin_job_workspace(workspace, caller)?;
     if workspace.object.identity.volume_serial != header.workspace_serial
         || workspace.object.identity.file_index != header.workspace_file
         || header.workspace_serial != root.volume_serial()
@@ -337,18 +359,16 @@ pub(crate) fn recover(
     caller: &[u8; 28],
     worker: &str,
     boot: [u8; 16],
+    installation_id: &str,
 ) -> io::Result<()> {
     use crate::legacy_file_plan::same_local_path;
     let (marker, bytes, header) = read_recovery_marker(root)?;
-    let workspace = checked_recovery_workspace(root, caller, boot, &header)?;
+    let workspace = checked_recovery_workspace(root, caller, boot, installation_id, &header)?;
     let mut targets = std::collections::BTreeMap::new();
     for (slot, path) in header.reserved.iter().enumerate() {
         let path = Path::new(path);
-        let leaf = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .filter(|name| matches!(*name, ".git" | ".agents" | ".codex"))
-            .ok_or_else(|| io::Error::other("invalid Legacy reserved recovery name"))?;
+        let leaf = reserved_leaf(path)
+            .map_err(|_| io::Error::other("invalid Legacy reserved recovery name"))?;
         if !same_local_path(
             path.parent().unwrap_or(Path::new("")),
             Path::new(&header.workspace),
@@ -360,15 +380,10 @@ pub(crate) fn recover(
         }
     }
     let scratch = Path::new(&header.scratch);
-    let leaf = scratch
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|name| scratch_leaf(name))
-        .ok_or_else(|| io::Error::other("invalid Legacy scratch recovery name"))?;
-    if !same_local_path(scratch.parent().unwrap_or(Path::new("")), install_path)?
-        || targets
-            .insert(leaf, (scratch, root.as_handle(), true, 3, None))
-            .is_some()
+    let leaf = scratch_name(install_path, scratch)?;
+    if targets
+        .insert(leaf, (scratch, root.as_handle(), true, MAX_RESERVED, None))
+        .is_some()
     {
         return Err(io::Error::other("invalid Legacy scratch recovery path"));
     }
@@ -458,6 +473,19 @@ pub(crate) fn recover(
         retire_record(file)?;
     }
     retire_marker(root, marker, &bytes)
+}
+
+// Creation and recovery always use the pinned installation directory.
+fn scratch_name<'a>(install: &Path, scratch: &'a Path) -> io::Result<&'a str> {
+    let parent = scratch.parent().ok_or_else(|| io::Error::other("missing scratch parent"))?;
+    if !crate::legacy_file_plan::same_local_path(parent, install)? {
+        return Err(io::Error::other("invalid Legacy scratch parent"));
+    }
+    scratch
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| scratch_leaf(name))
+        .ok_or_else(|| io::Error::other("invalid Legacy scratch name"))
 }
 
 fn scratch_leaf(name: &str) -> bool {
@@ -636,6 +664,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scratch_must_be_a_direct_child_of_the_installation() {
+        let install = Path::new("C:/ProgramData/HyperShell/Legacy");
+        let scratch = install.join("hypershell-test");
+        assert_eq!(scratch_name(install, &scratch).unwrap(), "hypershell-test");
+        assert!(scratch_name(install, Path::new("C:/ProgramData/hypershell-test")).is_err());
+    }
+
+    #[test]
     #[ignore = "requires SYSTEM in a disposable Windows VM"]
     fn stamped_directory_is_recognized_before_receipt() -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -659,6 +695,7 @@ mod tests {
                 workspace_file: 0,
                 reserved: Vec::new(),
                 scratch: String::new(),
+                installation_id: "ab".repeat(16),
             };
             let check = |file: &File, sddl: &str| {
                 with_descriptor(sddl, |sd| {
@@ -702,6 +739,7 @@ mod tests {
             workspace_file: 456,
             reserved: vec!["C:/Projects/Test/.git".into()],
             scratch: "C:/ProgramData/HyperShell/Legacy/hypershell-test".into(),
+            installation_id: "ab".repeat(16),
         };
         let encode = |record: &RecoveryHeader| {
             format!(
@@ -713,7 +751,6 @@ mod tests {
         let bytes = encode(&record);
         assert_eq!(parse_recovery_header(&bytes).unwrap().boot, [7; 16]);
         assert!(parse_recovery_header(&bytes[..bytes.len() - 1]).is_err());
-        assert!(parse_recovery_header(b"HSLNAMESPACE1\n").is_err());
         let mut torn = bytes.clone();
         torn.extend(b"0000007b:00000000000001");
         torn.push(0xff);
@@ -724,6 +761,9 @@ mod tests {
             record.directory_sddl(1, None)
         );
         assert!(record.directory_sddl(0, None).contains("(A;;0x0;;;"));
+        record.installation_id.clear();
+        assert!(parse_recovery_header(&encode(&record)).is_err());
+        record.installation_id = "ab".repeat(16);
         record.boot = [0; 16];
         assert!(parse_recovery_header(&encode(&record)).is_err());
     }

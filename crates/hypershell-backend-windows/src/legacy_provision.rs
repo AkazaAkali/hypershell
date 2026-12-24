@@ -4,12 +4,10 @@ use crate::{
     legacy_account_secret::{persist_worker, require_system},
     legacy_installation::{program_data, InstallRecord, InstalledController},
     legacy_journal_dir::TrustedJournalDir,
-    legacy_registration::{installation_profile, Registration},
 };
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read},
-    path::PathBuf,
 };
 
 struct Secret {
@@ -62,10 +60,10 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         println!("{}", serde_json::json!({ "account": account, "sid": sid }));
         return Ok(());
     }
-    if verb != "prepare" || !(5..=8).contains(&rest.len()) {
+    if verb != "prepare" || rest.len() != 3 {
         return Err(invalid("invalid Legacy provisioning arguments"));
     }
-    let [worker, worker_sid, caller_sid, approved_parent, shell, optional @ ..] = rest else {
+    let [worker, worker_sid, caller_sid] = rest else {
         unreachable!("checked preparation arity");
     };
     let worker = ascii(worker)?;
@@ -75,37 +73,12 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
     let path = program_data()?.join("HyperShell").join("Legacy");
     let root = TrustedJournalDir::open_installation_root(&path)?;
     let runs = TrustedJournalDir::open_installation_root(&path.join("runs"))?;
-    let binding = InstallRecord {
-        account: worker.into(),
-        account_sid: worker_sid.into(),
-        caller_sid: caller_sid.into(),
-        runs: runs.identity(),
-    };
-    let (optional, unlimited) = match optional {
-        [options @ .., flag] if flag == "--unlimited-wall-time" => (options, true),
-        _ => (optional, false),
-    };
-    let policy = installation_profile(unlimited)?;
-    let mut registration = Registration::scoped(
-        crate::legacy_trial::ID.into(),
-        crate::legacy_trial::GENERATION,
-        policy.document_hash().into(),
-        PathBuf::from(shell),
-        PathBuf::from(approved_parent),
+    let binding = InstallRecord::fresh(
+        worker.into(),
+        worker_sid.into(),
+        caller_sid.into(),
+        runs.identity(),
     )?;
-    let (python, git) = match optional {
-        [] => (None, false),
-        [flag] if flag == "--git" => (None, true),
-        [python] => (Some(python), false),
-        [python, flag] if flag == "--git" && python != "--git" => (Some(python), true),
-        _ => return Err(invalid("invalid optional Legacy provisioning arguments")),
-    };
-    if let Some(python) = python {
-        registration = registration.with_python(PathBuf::from(python))?;
-    }
-    if git {
-        registration = registration.with_git()?;
-    }
 
     // The trusted caller closes stdin after this one fixed-size credential;
     // never log it or put it in arguments, an environment value, or a file.
@@ -126,9 +99,8 @@ pub fn provision_legacy(args: &[OsString]) -> io::Result<()> {
         *word = u16::from(byte);
     }
 
-    // Publish the authoritative binding last. CreateNew on all three records
+    // Publish the authoritative binding last. CreateNew on both records
     // refuses an existing installation instead of overwriting it.
     persist_worker(&root, worker, worker_sid, &secret.wide)?;
-    registration.persist(&root)?;
     binding.persist(&root)
 }

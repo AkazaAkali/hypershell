@@ -48,6 +48,10 @@ pub struct JobSpec {
     pub max_output_bytes: Option<u64>,
     /// Allow non-consuming reads of captured output before completion.
     pub stream_output: bool,
+    /// Windows Legacy foreground output is consumed once without replay history.
+    #[cfg(windows)]
+    pub forward_output:
+        Option<std::sync::mpsc::SyncSender<(crate::backend::OutputStream, Vec<u8>)>>,
     pub python: Option<PythonJob>,
     pub pool: Option<String>,
     /// Optional finite stdin payload materialized as the child's fd 0.
@@ -74,6 +78,8 @@ impl JobSpec {
             timeout: None,
             max_output_bytes: None,
             stream_output: false,
+            #[cfg(windows)]
+            forward_output: None,
             python: None,
             pool: None,
             stdin: None,
@@ -259,6 +265,13 @@ pub struct CleanupReport {
     pub completed: bool,
 }
 
+/// Raw bytes accepted under the output budgets, before console transcoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputUsage {
+    pub stdout: u64,
+    pub stderr: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct JobResult {
     pub id: JobId,
@@ -271,6 +284,8 @@ pub struct JobResult {
     pub stdout: Vec<u8>,
     #[serde(serialize_with = "serialize_output")]
     pub stderr: Vec<u8>,
+    #[serde(skip)]
+    pub output_usage: OutputUsage,
     pub elapsed: Duration,
     pub preparation_duration: Duration,
     pub queue_duration: Duration,
@@ -631,18 +646,44 @@ impl Runtime {
                 "timeout must be positive and fit the monotonic clock".into(),
             ));
         }
-        let max_output_bytes = narrow(
-            job.max_output_bytes,
-            limits.max_output_bytes(),
-            "max_output_bytes",
-        )?
-        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
-        if max_output_bytes == 0 || usize::try_from(max_output_bytes).is_err() {
+        let declaration = job.snapshot.declaration();
+        let legacy = declaration.runtime.backend == hypershell_policy::v1::WINDOWS_LEGACY_BACKEND;
+        #[cfg(windows)]
+        if job.forward_output.is_some()
+            && (!legacy
+                || job.stream_output
+                || job.interactive_stdio
+                || matches!(purpose, PreparationPurpose::Protected))
+        {
+            return Err(ExecutionError::Unsupported(
+                "forward output requires a non-interactive Windows Legacy job without replay"
+                    .into(),
+            ));
+        }
+        let policy_output = if legacy {
+            declaration.resources.output_budget()
+        } else {
+            limits.max_output_bytes()
+        };
+        let max_output_bytes =
+            match narrow(job.max_output_bytes, policy_output, "max_output_bytes")? {
+                None if !legacy => DEFAULT_MAX_OUTPUT_BYTES,
+                // Inspection never launches a workload or allocates output history.
+                None if matches!(purpose, PreparationPurpose::Inspection) => 0,
+                #[cfg(windows)]
+                None if job.forward_output.is_some() => 0,
+                None => {
+                    return Err(ExecutionError::Rejected(
+                        "unlimited output requires windows.legacy forward delivery".into(),
+                    ))
+                }
+                Some(bytes) => bytes,
+            };
+        if job.max_output_bytes == Some(0) || usize::try_from(max_output_bytes).is_err() {
             return Err(ExecutionError::Rejected(
                 "output budget must be positive and fit usize".into(),
             ));
         }
-        let declaration = job.snapshot.declaration();
         if let (
             PreparationPurpose::Execution | PreparationPurpose::Protected,
             None,
@@ -700,7 +741,12 @@ impl Runtime {
         } = self.admit(job, purpose, accepted)?;
         let descriptor = backend.descriptor();
         let id = JobId(next_id()?);
-        let plan = backend.prepare(job)?;
+        let plan = match purpose {
+            PreparationPurpose::Inspection => backend.prepare_inspection(job)?,
+            PreparationPurpose::Execution | PreparationPurpose::Protected => {
+                backend.prepare(job)?
+            }
+        };
         let report = plan.report();
         if report.backend != descriptor.id || report.cleanup_scope != descriptor.cleanup_scope {
             plan.discard()?;
@@ -880,6 +926,11 @@ fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<
     }
     shared.sync_running(&mut progress);
     record_terminal(&mut progress.history, &outcome.reason, reaped);
+    let output_usage = if job.protected {
+        OutputUsage::default()
+    } else {
+        shared.control.output_usage(&outcome)
+    };
     progress.result = Some(JobResult {
         id: job.id,
         pid: outcome.pid,
@@ -889,6 +940,7 @@ fn collect(shared: Arc<JobShared>, job: PreparedJob, failed_jobs: Arc<Mutex<Vec<
         reason: outcome.reason,
         stdout: outcome.stdout,
         stderr: outcome.stderr,
+        output_usage,
         elapsed: outcome.elapsed,
         preparation_duration: job.prepared.duration_since(job.accepted),
         queue_duration: outcome.queue_duration,

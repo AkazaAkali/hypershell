@@ -221,6 +221,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn forward_reports_final_offsets_without_retaining_output() {
+        let task = TaskControl::new(None, 0, false);
+        let outcome = failed_outcome();
+        let usage = crate::execution::OutputUsage {
+            stdout: u32::MAX as u64 + 1,
+            stderr: 7,
+        };
+        task.finish_forwarding(usage);
+        assert_eq!(task.output_usage(&outcome), usage);
+        assert!(outcome.stdout.is_empty() && outcome.stderr.is_empty());
+    }
+
+    #[test]
     fn sealing_after_a_pipe_failure_preserves_delivered_bytes_and_blocks_late_writes() {
         let mut task = TaskControl::new(None, 3, false);
         task.output = Some(Box::default());
@@ -240,6 +254,13 @@ mod tests {
         assert!(lock(&live.captured).is_none());
         assert_eq!(outcome.stdout, b"ab");
         assert_eq!(outcome.stderr, b"c");
+        assert_eq!(
+            task.output_usage(&outcome),
+            crate::execution::OutputUsage {
+                stdout: 2,
+                stderr: 1
+            }
+        );
     }
 
     #[test]
@@ -296,6 +317,7 @@ mod tests {
             pid: None,
             generation: 1,
             profile_hash: String::new(),
+            output_usage: job.shared.control.output_usage(&outcome),
             reason: outcome.reason,
             exit_code: outcome.exit_code,
             stdout: outcome.stdout,

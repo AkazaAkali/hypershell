@@ -37,6 +37,14 @@ pub(crate) enum JournalOpen {
     Retire,
 }
 
+pub(crate) fn run_record_name(lease_id: u128) -> String {
+    format!("{lease_id:032x}.run")
+}
+
+pub(crate) fn run_segment_name(lease_id: u128, index: u16) -> String {
+    format!("{lease_id:032x}.{index:04x}.acl")
+}
+
 /// Caller supplies the held installer-validated directory, not a bare path.
 /// The untrusted payload cannot choose a name: only one fixed-format leaf
 /// is submitted relative to that handle. Sharing is refused while validating.
@@ -51,21 +59,29 @@ pub(crate) fn open_run_record(
             "zero Legacy journal lease ID",
         ));
     }
-    open_fixed_leaf(directory, &format!("{lease_id:032x}.run"), use_for, 0)
+    open_fixed_leaf(directory, &run_record_name(lease_id), use_for, 0)
+}
+
+pub(crate) fn open_run_segment(
+    directory: BorrowedHandle<'_>,
+    lease_id: u128,
+    index: u16,
+    use_for: JournalOpen,
+) -> io::Result<File> {
+    if lease_id == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "zero Legacy journal lease ID",
+        ));
+    }
+    open_fixed_leaf(directory, &run_segment_name(lease_id, index), use_for, 0)
 }
 
 pub(crate) fn open_installation_record(
     directory: BorrowedHandle<'_>,
     use_for: JournalOpen,
 ) -> io::Result<File> {
-    open_fixed_leaf(directory, "installation-v1", use_for, 0)
-}
-
-pub(crate) fn open_registration_record(
-    directory: BorrowedHandle<'_>,
-    use_for: JournalOpen,
-) -> io::Result<File> {
-    open_shared_metadata(directory, "registration-v1", use_for)
+    open_fixed_leaf(directory, "installation-v2", use_for, 0)
 }
 
 /// Open exactly one validated component under a live parent. Neither

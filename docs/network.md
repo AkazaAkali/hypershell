@@ -42,6 +42,12 @@ Linux 的显式离线策略启用 UnixDeny，拒绝创建 pathname 和 abstract 
 
 Policy v1 按授权路径控制文件系统暴露。若策略不应暴露某个 socket 文件，需从授权范围排除其路径，或拒绝覆盖它的目录。目录拒绝约束该路径下的文件系统访问。详见 [目录拒绝规则](policy.md#目录拒绝规则)。
 
+## Windows Legacy 回环入站
+
+`windows.legacy` 省略 `network.ingress_default` 时默认拒绝入站。在已有的 `[network]` 中设为 `ingress_default = "allow"`，即可允许本机从 `127.0.0.1` 通过 TCP 连接入口程序在 `127.0.0.1` 上的任意端口。程序可自行选择端口，调用方无需将端口写入 Profile。
+
+Legacy 使用 WFP 按入口映像和本次作业登录身份授权。该设置不放行非回环、IPv6 或 UDP 入站，也不改变 `network.egress`。本机其他进程也可能发起连接，敏感服务应自行认证客户端。详见 [Windows Legacy](windows-legacy.md#loopback-tcp-ingress)。
+
 ## Windows MXC 受管代理
 
 | 配置 | 模式 | MXC 策略 |
