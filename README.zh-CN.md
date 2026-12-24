@@ -99,6 +99,8 @@ Linux 的默认资源模式使用委托的 cgroup v2。部署方通过外层 cgr
 
 可选的 profile `[exec_rules]` 在准备任务沙箱前检查提交的命令参数，三平台使用同一规则引擎。拒绝规则优先；未配置时保留原行为，默认模板允许未匹配的命令。配置、示例与覆盖范围见[命令规则](docs/policy.md#命令权限)。
 
+当 profile 设置 `audit.enabled = true` 时，`run` 和 `check` 每次调用都会在独立目录中写入 `audit.jsonl`，也可用 `--audit-log PATH` 指定其他文件。在 Linux 上，若同时设置 `audit.record_denied = true`，`run` 还会尝试将指定系统调用的拒绝明细写入 `diagnostics.jsonl`。默认路径和 `check --probe-only` 的行为见[审计日志](docs/audit.md)。
+
 Windows 默认离线，`windows-network-proxy` 使用 HTTPS 白名单，`windows-network-host` 开放宿主网络。详见[网络边界](docs/network.md)。
 
 Windows 后端把共享策略映射到 MXC：文件系统授权与拒绝变为容器路径规则，超时、取消、断连与前台退出的清理经 Job Object 强制执行。MXC 能力预先探测，宿主无法满足的要求——例如无原生 deny-path 支持时的 `filesystem.deny`——直接拒绝而非放宽。该后端接入 CLI、`serve --stdio` 与 Python SDK；因 MXC SDK 是 git 依赖而独立成 cargo workspace（`crates/hypershell-backend-windows`），Windows 侧构建与验收（含 `win_amd64` wheel）见 [Windows 验收](tests/windows/README.md)。

@@ -98,6 +98,8 @@ Linux uses delegated cgroup v2 in the default resource mode. Deployments that en
 
 Optional profile `[exec_rules]` checks submitted command arguments before preparing the task sandbox on all three platforms. Deny rules take precedence; omitted rules retain existing behavior, and the default templates allow unmatched commands. See [command rules](docs/policy.md#命令权限) for configuration, examples and limits.
 
+When the profile sets `audit.enabled = true`, `run` and `check` write `audit.jsonl` in a new directory for each invocation. Use `--audit-log PATH` to choose a different file. On Linux, `run` also attempts to record selected denials in `diagnostics.jsonl` when `audit.record_denied = true`. See [audit logs](docs/audit.md) for default paths and the behavior of `check --probe-only`.
+
 Windows defaults to offline execution. Use `windows-network-proxy` for an HTTPS allowlist or `windows-network-host` for unrestricted networking. See [network boundaries](docs/network.md).
 
 The Windows backend maps the shared policy onto MXC: filesystem grants and denials become container path rules, and timeout, cancellation, disconnect and foreground-exit cleanup are enforced through a Job Object. MXC capabilities are probed up front and requirements the host cannot enforce — for example `filesystem.deny` without native deny-path support — are refused rather than relaxed. The backend is wired into the CLI, `serve --stdio`, and the Python SDK, and lives in its own cargo workspace (`crates/hypershell-backend-windows`) because the MXC SDK is a git dependency; build and acceptance for Windows, including the `win_amd64` wheel, are documented in [Windows acceptance](tests/windows/README.md).

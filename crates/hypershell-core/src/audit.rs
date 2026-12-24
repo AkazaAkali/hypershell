@@ -4,6 +4,9 @@
 //! policy compilation does not prove that the child installed enforcement.
 //! The writer adds sequence numbers for ordering, not a tamper-proof hash chain.
 
+mod redact;
+pub use redact::encode_line;
+
 use crate::{
     backend::{BackendProbe, PreparationReport},
     execution::{JobId, TerminationReason},
@@ -143,6 +146,7 @@ pub struct JsonlSink<W> {
     writer: W,
     next_sequence: u64,
     poisoned: bool,
+    redact: bool,
 }
 
 impl<W: Write> JsonlSink<W> {
@@ -151,7 +155,14 @@ impl<W: Write> JsonlSink<W> {
             writer,
             next_sequence: 1,
             poisoned: false,
+            redact: false,
         }
+    }
+
+    /// Apply the profile's redaction policy only to this output.
+    pub fn with_redaction(mut self, enabled: bool) -> Self {
+        self.redact = enabled;
+        self
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -202,45 +213,44 @@ impl<W: Write> JsonlSink<W> {
             event,
             enforcement_installed: matches!(event, AuditEvent::SandboxStarted).then_some(true),
         };
-        // Bound the serializer's buffer as well as the final transport frame.
-        // Reserving one byte for LF keeps the complete record within the cap.
-        struct Line(Vec<u8>);
-        impl Write for Line {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if bytes.len() > MAX_RECORD_BYTES - 1 - self.0.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "audit record exceeds the 64 KiB metadata budget",
-                    ));
-                }
-                self.0.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+        let mut line = Vec::new();
+        let mut encode =
+            |record: &Record<'_, '_>| encode_line(&mut line, record, self.redact, MAX_RECORD_BYTES);
+        let mut fits = encode(&record)?;
+        if !fits && record.context.audit_detail.take().is_some() {
+            fits = encode(&record)?;
         }
-        let mut line = Line(Vec::new());
-        let mut result = serde_json::to_writer(&mut line, &record);
-        if result
-            .as_ref()
-            .is_err_and(|e| e.io_error_kind() == Some(io::ErrorKind::InvalidData))
-            && record.context.audit_detail.take().is_some()
-        {
-            line.0.clear();
-            result = serde_json::to_writer(&mut line, &record);
+        if !fits {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "audit record exceeds the 64 KiB metadata budget",
+            ));
         }
-        result.map_err(|error| {
-            io::Error::new(
-                error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
-                error,
-            )
-        })?;
-        line.0.push(b'\n');
-        self.writer.write_all(&line.0)?;
+        self.writer.write_all(&line)?;
         self.writer.flush()?;
         self.next_sequence = next;
         Ok(())
+    }
+}
+
+impl JsonlSink<Vec<u8>> {
+    /// Best effort for automatic CLI logging. Encoding is atomic in memory.
+    /// A skipped event still consumes a sequence number so readers see the gap.
+    pub fn encode_optional(
+        &mut self,
+        context: Context<'_>,
+        event: AuditEvent<'_>,
+    ) -> io::Result<bool> {
+        if self.is_poisoned() {
+            return self.record(context, event).map(|_| true);
+        }
+        match self.write_record(context, event) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                self.next_sequence += 1;
+                Ok(false)
+            }
+            result => result.map(|_| true),
+        }
     }
 }
 
@@ -535,5 +545,67 @@ mod tests {
                 assert!(record.get(excluded).is_none());
             }
         }
+    }
+
+    #[test]
+    fn audit_redacts_before_writing() {
+        let mut sink = JsonlSink::new(Vec::new()).with_redaction(true);
+        let detail = serde_json::json!({
+            "path":"/tmp/password=fixture-value",
+            "msg":"错误 Token=fixture-value",
+            "header":"Authorization: Bearer fixture-value",
+            "message":"Cookie: a=fixture-value; b=fixture-value",
+            "process_name":"python3", "target_process_name":"token=fixture-value",
+            "pid":24,"errno":1, "syscall":"kill", "normal":"/opt/tokenizer/bin",
+            "quoted":"password=\"fixture-value\"",
+        });
+        sink.record(
+            Context::new("run").with_audit_detail(Some(&detail)),
+            AuditEvent::SandboxStarted,
+        )
+        .unwrap();
+        let line = String::from_utf8(sink.into_inner()).unwrap();
+        assert!(!line.contains("fixture-value"));
+        let actual = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+        for key in ["pid", "errno", "syscall", "normal", "process_name"] {
+            assert_eq!(actual["audit_detail"][key], detail[key]);
+        }
+        assert_eq!(actual["audit_detail"]["path"], "/tmp/password=***");
+        let mut raw = Vec::new();
+        assert!(encode_line(&mut raw, &detail, false, MAX_RECORD_BYTES).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap(),
+            detail
+        );
+    }
+
+    #[test]
+    fn jsonl_limit_includes_lf_and_applies_after_redaction() {
+        let mut line = Vec::new();
+        let value = format!("token={}", "x".repeat(4096));
+        assert!(!encode_line(&mut line, &value, false, 4096).unwrap());
+        assert!(line.is_empty());
+        assert!(encode_line(&mut line, &value, true, 12).unwrap());
+        assert_eq!(line, b"\"token=***\"\n");
+        assert!(!encode_line(&mut line, &value, true, 11).unwrap());
+        assert!(line.is_empty());
+        assert!(encode_line(&mut line, &"ok", false, 5).unwrap());
+        assert_eq!(line, b"\"ok\"\n");
+    }
+
+    #[test]
+    fn oversized_optional_record_does_not_poison_the_next_one() {
+        let mut sink = JsonlSink::new(Vec::new());
+        assert!(!sink
+            .encode_optional(
+                Context::new(&"a".repeat(MAX_RECORD_BYTES)),
+                AuditEvent::SandboxStarted
+            )
+            .unwrap());
+        assert!(sink
+            .encode_optional(Context::new("run"), AuditEvent::SandboxStarted)
+            .unwrap());
+        let record: serde_json::Value = serde_json::from_slice(&sink.into_inner()).unwrap();
+        assert_eq!(record["sequence"], 2);
     }
 }

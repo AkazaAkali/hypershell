@@ -24,7 +24,7 @@ pub fn probe_run(json_output: bool, audit_log: Option<&Path>) -> io::Result<Exit
 
 fn probe_inner(json_output: bool, audit_log: Option<&Path>) -> io::Result<ExitCode> {
     let (descriptor, report) = platform::probe()?;
-    let mut audit = Audit::new(audit_log)?;
+    let mut audit = Audit::probe(audit_log)?;
     audit.record(
         Context::new("probe_only"),
         AuditEvent::ProbeResult { probe: &report },
@@ -59,7 +59,7 @@ fn check_inner(
         Err(error) => return crate::profile_cmd::reject(error),
     };
     let (runtime, descriptor, probe) = platform::runtime_for(&snapshot)?;
-    let mut audit = Audit::new(audit_log)?;
+    let mut audit = Audit::for_policy(&snapshot, audit_log, true)?;
     let (hash, preparation, error, status) = match runtime.inspect_policy(Arc::clone(&snapshot)) {
         Ok(diagnostics) => {
             let hash = diagnostics.policy_hash;

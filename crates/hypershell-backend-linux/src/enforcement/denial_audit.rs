@@ -501,13 +501,16 @@ impl Listener {
             .is_ok()
     }
     fn check(&mut self) -> io::Result<()> {
-        let flags = self.shared.poll(0)?;
+        let mut flags = self.shared.poll(0)?;
         if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             self.worker
                 .take()
                 .unwrap()
                 .join()
                 .map_err(|_| io::Error::other("seccomp responder panicked"))??;
+            // The last task may have exited between poll and is_finished.
+            // Only a fresh post-join observation can distinguish a normal HUP.
+            flags = self.shared.poll(0)?;
             if flags & libc::POLLHUP == 0 {
                 return Err(io::Error::other("responder stopped"));
             }
