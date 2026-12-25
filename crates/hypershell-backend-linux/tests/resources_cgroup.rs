@@ -60,11 +60,12 @@ else:
         &[
             ("memory_max", "\"96MiB\""),
             ("swap_max", "\"8MiB\""),
-            ("cpu_max", "\"137%\""),
+            ("cpu_max", "\"100%\""),
             // The host-side anchor, PID 1, and the workload fill this limit.
             ("pids_max", "3"),
         ],
         code,
+        Default::default(),
     );
     let cgroup = plan.cgroup_path().unwrap().to_owned();
     let report = plan.enforcement_report().unwrap();
@@ -72,12 +73,13 @@ else:
     assert_eq!(report.cgroup_limits.memory_max, 96 * 1024 * 1024);
     assert_eq!(report.cgroup_limits.swap_max, 8 * 1024 * 1024);
     assert_eq!(report.cgroup_limits.pids_max, 3);
-    assert_eq!(report.cgroup_limits.cpu_max, 137);
+    let cpu = 100.min(50 * unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as u64);
+    assert_eq!(report.cgroup_limits.cpu_max, cpu);
     for (name, expected) in [
         ("memory.max", "100663296"),
         ("memory.swap.max", "8388608"),
-        ("memory.oom.group", "1"),
-        ("cpu.max", "137000 100000"),
+        ("memory.oom.group", "0"),
+        ("cpu.max", format!("{} 100000", cpu * 1000).as_str()),
         ("pids.max", "3"),
     ] {
         assert_eq!(
@@ -119,6 +121,7 @@ print('allocation unexpectedly finished')
         &probe,
         &[("memory_max", "\"32MiB\"")],
         code,
+        Default::default(),
     );
     let cgroup = plan.cgroup_path().unwrap().to_owned();
     let control = Arc::new(LaunchControl::new(Some(Duration::from_secs(10)), None));
@@ -127,6 +130,7 @@ print('allocation unexpectedly finished')
         .execute_controlled(plan, control)
         .unwrap();
     assert_eq!(outcome.reason, LaunchReason::Oom, "{outcome:?}");
+    assert_eq!(outcome.exit_code, 137);
     assert!(outcome.stdout.is_empty());
     let events = outcome.cgroup_stats.unwrap();
     assert!(events.memory_oom > 0 && events.memory_oom_kill > 0);
@@ -154,6 +158,7 @@ fn prepare_plan(
     probe: &ProbeReport,
     resource_fields: &[(&str, &str)],
     code: &str,
+    resources: hypershell_core::execution::JobResourceLimits,
 ) -> LaunchPlan {
     let workspace = fixture.0.join("workspace");
     fs::create_dir(&workspace).unwrap();
@@ -202,10 +207,100 @@ fn prepare_plan(
             &JobRestrictions::default(),
         )
         .unwrap();
-    let spec = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]);
+    let mut spec = LaunchSpec::new(["/usr/bin/python3", "-I", "-S", "-c", code]);
+    spec.resources = resources;
     LaunchPlan::prepare(Arc::new(snapshot), spec)
         .and_then(|plan| plan.compile_enforcement(probe))
         .unwrap()
+}
+
+#[test]
+fn per_job_oom_and_pid_recovery() {
+    let Some((uid, probe)) = delegated_probe() else {
+        return;
+    };
+    for children in [1, 2] {
+        let fixture = Fixture::new();
+        let code = format!(
+            r#"import os, errno, signal
+pids = []
+start, release = os.pipe()
+ready, notify = os.pipe()
+hold, wake = os.pipe()
+for index in range({children}):
+    pid = os.fork()
+    if not pid:
+        os.read(start, 1)
+        # Both children fit alone. Keep the first allocation live while
+        # the second commits, so only their combined use exceeds 48 MiB.
+        if index == 1:
+            assert os.read(ready, 1) == b'1'
+        data = bytearray((96 if {children} == 1 else 32) * 1024 * 1024)
+        if index == 0:
+            os.write(notify, b'1')
+            os.read(hold, 1)
+        os._exit(0)
+    pids.append(pid)
+try:
+    if os.fork()==0: os._exit(1)
+except OSError as e:
+    assert e.errno==errno.EAGAIN
+else:
+    raise AssertionError('unexpected process slot')
+os.write(release, b'x' * len(pids))
+# Wait for the last child before releasing the first child's allocation.
+statuses = [os.waitpid(pids.pop(), 0)[1]]
+os.close(release)
+if pids:
+    os.write(wake, b'x')
+    statuses.append(os.waitpid(pids.pop(), 0)[1])
+# The kernel may kill multiple children before memory is reclaimed.
+exit_codes = [os.waitstatus_to_exitcode(status) for status in statuses]
+assert -signal.SIGKILL in exit_codes, exit_codes
+assert all(code in (0, -signal.SIGKILL) for code in exit_codes), exit_codes
+
+# The parent must be able to reuse a slot that was unavailable before OOM.
+pid = os.fork()
+if not pid:
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+print('recovered')
+"#
+        );
+        let plan = prepare_plan(
+            &fixture,
+            false,
+            uid,
+            &probe,
+            &[("swap_max", "\"0B\"")],
+            &code,
+            hypershell_core::execution::JobResourceLimits {
+                max_memory_bytes: Some((48 << 20) + 1),
+                max_processes: Some(3 + children),
+                max_cpu_percent: None,
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(plan.cgroup_path().unwrap().join("memory.max"))
+                .unwrap()
+                .trim(),
+            (48 << 20).to_string()
+        );
+        let result = Launcher::new()
+            .unwrap()
+            .execute_controlled(
+                plan,
+                Arc::new(LaunchControl::new(Some(Duration::from_secs(15)), None)),
+            )
+            .unwrap();
+        assert_eq!(
+            result.reason,
+            LaunchReason::Exited { code: 0 },
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, b"recovered\n");
+        assert!(result.cgroup_stats.unwrap().memory_oom_kill > 0);
+    }
 }
 
 #[test]
@@ -227,7 +322,7 @@ for name in ("setsid", "setpgid"):
         os._exit(0)
     while not os.path.exists(name) or not os.stat(name).st_size: time.sleep(.01)
 "#;
-    let plan = prepare_plan(&fixture, true, uid, &probe, &[], code);
+    let plan = prepare_plan(&fixture, true, uid, &probe, &[], code, Default::default());
     let outcome = Launcher::new()
         .unwrap()
         .execute_controlled(

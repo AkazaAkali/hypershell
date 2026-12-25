@@ -197,6 +197,7 @@ pub fn run(
     };
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
+    job.resources = options.resources;
     job.max_output_bytes = options.max_output_bytes;
     let output = if job.snapshot.backend() == "windows.legacy" {
         let (tx, rx) = std::sync::mpsc::sync_channel(64);

@@ -153,3 +153,8 @@ Linux `run` 在 `audit.enabled` 和 `audit.record_denied` 均为 `true` 时默�
 Rust 代理的透传事件以 `method="CONNECT"` 和空 `url_path` 表示隧道。策略拒绝时，`target_ip` 在解析成功后记录解析地址；握手检查失败时记录策略允许的候选地址；成功连接后记录实际对端。允许事件的状态码为 200，受 `audit.record_allowed` 控制。拒绝事件的 `status_code` 为 0，不能用它推断客户端收到的 HTTP 状态。
 
 确认隧道前，策略拒绝返回 403，DNS 解析失败返回 502。发送 200 后若可见 SNI 不匹配、域名目标缺少 SNI 或携带 ECH 扩展（含 GREASE，均记为 `sni_mismatch`）、读取超时（`connection_timeout`）或上游连接失败，代理记录原因并断开，不再发送 HTTP 错误响应。透传无法记录隧道内的请求路径或响应码。
+
+
+## 每次调用的资源限额
+
+Linux 的 cgroup_limits 和 Windows 的 resource_budget.resources 记录实际限额，参与 policy_hash。内存、CPU 和进程数触限不产生 ResourceLimit 审计事件。见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

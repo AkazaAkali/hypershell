@@ -512,6 +512,7 @@ fn run_inner(
     }
     let mut job = JobSpec::new(Arc::new(snapshot), argv);
     job.timeout = options.timeout_ms.map(Duration::from_millis);
+    job.resources = options.resources;
     job.max_output_bytes = options.max_output_bytes;
     job.stdin = stdin;
     job.interactive_stdio = interactive;

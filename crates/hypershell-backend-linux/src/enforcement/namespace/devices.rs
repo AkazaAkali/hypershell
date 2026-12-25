@@ -231,6 +231,10 @@ impl DevicePlan {
             plan.private_shm = private_ipc || private_tmp;
             let host = host::prepare(plan.private_shm, private_ipc, terminal.is_some())?;
             plan.host = Some(host);
+        } else if mode == DevicesDefault::Allow && memory_max.is_some() {
+            // The standard device tree otherwise shares an unsized tmpfs
+            // with /dev/shm. Keep external mode's existing mount layout.
+            plan.private_shm = true;
         } else if requests_private_shm(mode, explicit) {
             plan.private_shm = true;
             // A zero tmpfs size disables the limit. Required budgets are page-aligned.

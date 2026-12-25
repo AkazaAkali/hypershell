@@ -80,13 +80,15 @@ sudo systemctl daemon-reload
 
 编译步骤在实际委托下创建独占叶子，写入并回读：
 
+调用显式指定的限额不能超过策略上限。省略时，内存、进程数和 CPU 分别取策略上限与默认值中较小者。CPU 先按在线逻辑 CPU 数换算为单核百分比。
+
 | 控制文件 | 配置 |
 |---|---|
-| `memory.max` | 策略 `resources.memory_max` 的字节数 |
+| `memory.max` | 实际内存上限（字节，按页向下取整） |
 | `memory.swap.max` | 策略 `resources.swap_max` 的字节数，零表示禁用 swap |
-| `memory.oom.group` | `1` |
-| `pids.max` | 策略 `resources.pids_max` |
-| `cpu.max` | 固定 100,000 微秒周期，配额微秒由 `resources.cpu_max` 的百分比精确换算 |
+| `memory.oom.group` | `0` |
+| `pids.max` | 实际进程和线程数上限 |
+| `cpu.max` | 固定 100,000 微秒周期，配额微秒为实际单核百分比乘以 1,000 |
 
 所有控制文件在父进程配置，子进程只使用预先打开的 fd。优先 `clone3(CLONE_INTO_CGROUP | CLONE_PIDFD)`；不支持时使用 fork 语义并写已打开的 `cgroup.procs`。父进程确认附着成功与子进程 ready 后才发送 go，写入失败则终止并回收，不执行载荷。
 
@@ -98,6 +100,11 @@ sudo systemctl daemon-reload
 
 正常退出、setup 失败、取消、关闭 launcher 及错误返回都要清理独占叶子：优先 `cgroup.kill` 清除残留进程，确认 `cgroup.events` 的 `populated=0`，回收直接子进程并删除叶子。主进程先退出也不留下仍活着的后代；无需扫描或杀死同 uid 的其它 cgroup。清理失败必须报告，不能返回成功结果掩盖泄漏。
 
-结果的 `outcome.cgroup_stats` 保存该叶子的 `memory_oom`、`memory_oom_kill` 和 `pids_max` 计数。OOM 依据实际 `memory.events.local` 中的 kill 计数报告 `LaunchReason::Oom`，退出码 137，不把任意 SIGKILL 都当 OOM。达到 `pids.max` 时 fork/clone 由内核拒绝，事件计数反映命中；不要求主进程被信号终止。内核接口细节见 [cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)。
+结果的 `outcome.cgroup_stats` 保存该叶子的 `memory_oom`、`memory_oom_kill` 和 `pids_max` 计数。仅当主命令因 SIGKILL 退出时，才依据非零的 `memory.events.local` 中的 kill 计数报告 `LaunchReason::Oom`，退出码 137，不把任意 SIGKILL 都当 OOM。达到 `pids.max` 时 fork/clone 由内核拒绝，事件计数反映命中；不要求主进程被信号终止。内核接口细节见 [cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html)。
 
 subreaper、固定进程组和 `/proc` 补扫继续用于进程回收。调用者须遵守 launcher 的独占 waitpid 契约，见 [任务生命周期](lifecycle.md)。
+
+
+## 每次调用的资源限额
+
+调用可进一步收紧配置中的限额。见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

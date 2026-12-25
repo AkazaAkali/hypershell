@@ -206,3 +206,8 @@ UTF-8 JSON 数组 `[生效工作目录, argv]` 的 SHA-256，64 个小写十六�
 准备报告中的 `enforcement.details.network_proxy` 描述代理配置。Windows MXC 还在 `execution.network_proxy` 返回运行信息，`attribution` 为 `dedicated_listener`。Rust 代理的 `tls` 为 `passthrough` 时，`ca_bundle` 为 JSON null；为 `authorized_termination` 时，该字段为任务临时目录中的证书路径模板。客户端应允许空值，任务清理后路径不再有效。
 
 Linux 和 Windows MXC 的 `execution.network_proxy_audit` 返回事件数组。Windows MXC 在网关结束请求失败时返回 `execution.network_proxy_error`，正常退出的任务此时报告运行时错误。透传按 CONNECT 隧道记录，详见[代理审计](audit.md#受管代理结果)。
+
+
+## 每次调用的资源限额
+
+job.run 可选字段示例为 `"max_memory_bytes":536870912,"max_cpu_percent":1,"max_processes":32`。未设置的字段不发送。内存为正整数字节，CPU 为整机的 1–100%，进程数为 1–4294967294，默认分别为 2 GiB、50%、128。平台差异和配置上限见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

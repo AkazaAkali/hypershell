@@ -90,3 +90,8 @@ macOS 使用独立的 Seatbelt 后端。sysctl 读取只允许代码中列出的
 有效策略的 `network` 为 `offline`（无出站）、`host`（全允许）或 `proxy`（PSEC 指向任务专用回环代理）。代理模式还记录 `network_proxy_revision`、`network_proxy_backend`、`network_proxy_tls` 与 `proxy_ingress_shape`。准备报告包含 `network_proxy`，执行结果还包含 `network_proxy_audit`。控制器只在授权终止时生成任务 CA，必要时为其补充只读访问权限。透传不需要 CA 或额外文件授权。任务结束后移除策略和 CA。若容器未确认退出，网关保留拒绝请求的端口，避免旧 WFP 规则访问新任务。控制器释放最后一个后端及任务后清理共享网关。
 
 `network_ingress` 表示入站策略。Linux 允许入站时只在宿主回环发布 TCP 端口。MXC 的 `ingress_enforcement` 为 `native`，`mxc_ingress` 表示原生动作。代理模式必须显式允许入站。共享网关故障会影响全部并发代理任务。
+
+
+## 每次调用的资源限额
+
+Windows 对进程树使用 Job Object 限制总提交内存、活动进程数和 CPU 速率，启动前回读验证。MXC 为启动器预留一个名额，Legacy 服务独立校验并创建作业。见[每次调用的资源限额](resources.md#per-job-memory-cpu-and-process-limits)。

@@ -174,6 +174,7 @@ pub struct LaunchPlan {
     pub(super) separate_groups: bool,
     pub(super) stdin: Option<Vec<u8>>,
     pub(crate) ingress: Option<crate::network_bridge::ingress::History>,
+    cgroup_limits: Option<CgroupResourceLimits>,
     pub(crate) managed_network: Option<ManagedProxyJob>,
     landlock_rules: Vec<LandlockRuleSpec>,
     pub(super) landlock_fd: Option<OwnedFd>,
@@ -195,9 +196,20 @@ impl LaunchPlan {
         self.terminal.is_some() || self.separate_groups
     }
 
-    pub fn prepare(
+    pub fn prepare(snapshot: Arc<PolicySnapshot>, spec: LaunchSpec) -> Result<Self, LaunchError> {
+        let cgroup_limits = CgroupResourceLimits::for_job(
+            &snapshot.declaration().resources,
+            spec.resources,
+            snapshot.task_policy().is_some_and(|task| task.pid_private),
+        )?;
+        Self::prepare_with_limits(snapshot, spec, cgroup_limits)
+    }
+
+    // The adapter resolves limits before allocating the managed proxy.
+    pub(crate) fn prepare_with_limits(
         snapshot: Arc<PolicySnapshot>,
         mut spec: LaunchSpec,
+        cgroup_limits: Option<CgroupResourceLimits>,
     ) -> Result<Self, LaunchError> {
         if snapshot.process().interactive() && spec.terminal.is_none() {
             return Err(LaunchError::Unsupported(
@@ -292,6 +304,7 @@ impl LaunchPlan {
                 .transpose()?,
             stdin: spec.stdin,
             ingress: None,
+            cgroup_limits,
             managed_network: spec.managed_network,
             landlock_rules,
             landlock_fd: None,
@@ -403,9 +416,7 @@ impl LaunchPlan {
                 .iter()
                 .any(|name| syscalls.session_allowed(name, self.terminal.is_some()));
         let resources = &declaration.resources;
-        let cgroup_limits = (!external_resources)
-            .then(|| CgroupResourceLimits::for_policy(resources))
-            .transpose()?;
+        let cgroup_limits = self.cgroup_limits;
         self.open_files_max = (resources.open_files_max != 0)
             .then(|| file_descriptor_limit(resources.open_files_max))
             .transpose()?;
@@ -459,7 +470,7 @@ impl LaunchPlan {
                 .as_ref()
                 .and_then(|terminal| terminal.slave.as_ref())
                 .map(std::os::fd::AsRawFd::as_raw_fd),
-            (!external_resources).then_some(resources.memory_max),
+            cgroup_limits.map(|limits| limits.memory_max),
         )?;
         self.namespace = Some(namespace);
         let mut requirements = CapabilityRequirements::for_network_mode(net_mode);

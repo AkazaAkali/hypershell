@@ -78,7 +78,7 @@ pub(crate) enum Request {
     Status,
     #[cfg(feature = "legacy-dev-trial")]
     InfrastructureProbe,
-    Run(legacy_run_request::RunV2),
+    Run(Box<legacy_run_request::RunV2>),
 }
 
 fn decode_request(message: &[u8]) -> io::Result<Request> {
@@ -89,7 +89,9 @@ fn decode_request(message: &[u8]) -> io::Result<Request> {
     if message == HELLO {
         Ok(Request::Status)
     } else {
-        legacy_run_request::decode_run(message).map(Request::Run)
+        legacy_run_request::decode_run(message)
+            .map(Box::new)
+            .map(Request::Run)
     }
 }
 
@@ -206,7 +208,7 @@ impl LocalPipe {
     ) -> io::Result<(AuthenticatedPeer, legacy_run_request::RunV2)> {
         let (peer, request) = self.receive_request(budget)?;
         match request {
-            Request::Run(intent) => Ok((peer, intent)),
+            Request::Run(intent) => Ok((peer, *intent)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected Legacy run request",
@@ -951,10 +953,7 @@ mod request_tests {
     fn run_framing_is_distinct_from_status() {
         let intent = legacy_run_request::test_request();
         let wire = legacy_run_request::encode(&intent).unwrap();
-        assert!(matches!(
-            decode_request(&wire).unwrap(),
-            Request::Run(value) if value == intent
-        ));
+        assert!(matches!(decode_request(&wire).unwrap(), Request::Run(value) if *value == intent));
         assert!(decode_request(&wire[..wire.len() - 1]).is_err());
     }
 }

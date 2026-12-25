@@ -9,6 +9,8 @@ Hypershell 是一个面向AI Agent及其执行工作负载设计的可扩展沙�
 
 后端覆盖 Linux（user/mount namespace、可选 Landlock、seccomp、cgroups）、macOS 26 arm64（Seatbelt）与 Windows 11 x64（MXC 进程容器）；MicroVM（firecracker）仍是计划中的后端。详见[架构](docs/architecture.md)与[安全边界](SECURITY.md)。
 
+Linux（required 模式）和 Windows 支持为每次工具调用设置[内存、CPU 和进程数限额](docs/resources.md#per-job-memory-cpu-and-process-limits)。
+
 ## 平台支持
 
 | 平台 | 强制机制 |

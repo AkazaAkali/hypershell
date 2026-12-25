@@ -206,3 +206,11 @@ Check offline and host access, proxy-only loopback, direct socket error 10013, d
 2. In offline and proxy modes, run a TCP listener for each ingress setting. Test from a private LAN peer and from host loopback. Allow should admit the LAN peer only. Offline deny should block both. Verify that proxy policies with deny or omitted ingress fail before launch. Check that `mxc_ingress` matches `network_ingress` on successful launches. Use host mode as a positive control.
 3. Stop gateway.exe during concurrent jobs. Verify failed connections and `network_proxy_error`, then a fresh identity on the next prepare. Check that the gateway process, temporary directory and AppContainer profile disappear on normal controller exit. After a forced exit check stale cleanup on restart.
 4. On Windows 11 24H2 or later repeat with 1, 4 and 16 active jobs before and after the change. With the Python SDK installed, run `python tests/windows/smoke.py --runtime $runtime --measure-gateway` against each binary. This uses one stdio client per batch and invokes `tools/measure-windows-gateway-memory.ps1` after all jobs connect. Compare combined private bytes and working sets against the reported 184% increase, recording the OS build and workload. Expect one gateway and a small incremental cost per job.
+
+## Per-job limits
+
+Run `py tests/windows/smoke.py --runtime $runtime --resource-limits` on an idle host.
+For Legacy add `--profile windows-legacy` after installing the matching broker.
+Add `--sdk` with a matching wheel to verify reported defaults and policy hashes.
+These cases exercise memory failure and recovery, output delivery, concurrent
+jobs, process slot reuse and CPU throttling, including the default CPU cap.

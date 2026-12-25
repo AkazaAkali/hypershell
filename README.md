@@ -9,6 +9,8 @@ Hypershell is an extensible sandboxing framework designed for AI agents and thei
 
 Backends cover Linux (user/mount namespaces, optional Landlock, seccomp, cgroups), macOS 26 arm64 (Seatbelt), and Windows 11 x64 (MXC process containers); MicroVM (firecracker) remains a planned backend. See [architecture](docs/architecture.md) and [security boundaries](SECURITY.md).
 
+Set [memory, CPU and process limits](docs/resources.md#per-job-memory-cpu-and-process-limits) per tool call on Linux with required cgroups and on Windows.
+
 ## Platform support
 
 | Platform | Enforcement |

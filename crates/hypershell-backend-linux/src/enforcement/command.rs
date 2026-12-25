@@ -25,6 +25,7 @@ pub struct LaunchSpec {
     pub cgroup: Option<CgroupTarget>,
     pub terminal: Option<TerminalIo>,
     pub stdin: Option<Vec<u8>>,
+    pub resources: hypershell_core::execution::JobResourceLimits,
     pub managed_network: Option<ManagedProxyJob>,
 }
 
@@ -153,6 +154,7 @@ impl LaunchSpec {
             cgroup: None,
             terminal: None,
             stdin: None,
+            resources: Default::default(),
             managed_network: None,
         }
     }

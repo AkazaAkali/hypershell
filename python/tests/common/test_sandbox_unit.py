@@ -514,3 +514,20 @@ def test_job_cwd_preserves_trusted_expression_for_rust_resolution(cwd):
     with Sandbox() as sandbox:
         sandbox.run(["/bin/true"], cwd=cwd)
         assert FakeClient.instances[0].calls[1][1]["cwd"] == cwd
+
+
+@pytest.mark.parametrize("key, maximum", [
+    ("max_memory_bytes", 2**64 - 1), ("max_cpu_percent", 100), ("max_processes", 2**32 - 2),
+])
+def test_resource_fields(key, maximum):
+    from hypershell.sandbox import _job_fields
+
+    assert key not in _job_fields()
+    for value in (1, maximum):
+        assert _job_fields(**{key: value})[key] == value
+    for value in (False, True, 1.0, "1"):
+        with pytest.raises(TypeError):
+            _job_fields(**{key: value})
+    for value in (-1, 0, maximum + 1):
+        with pytest.raises(ValueError):
+            _job_fields(**{key: value})

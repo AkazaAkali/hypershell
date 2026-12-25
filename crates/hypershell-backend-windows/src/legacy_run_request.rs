@@ -32,10 +32,29 @@ pub(crate) struct RunV2 {
     pub(crate) stdin_length: u32,
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_cpu_percent: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_processes: Option<u64>,
     pub(crate) policy_source_length: u32,
     pub(crate) restrictions_length: u32,
     pub(crate) agent_root: String,
     pub(crate) output: Delivery,
+}
+
+impl RunV2 {
+    pub(crate) fn resources(
+        &self,
+    ) -> io::Result<hypershell_core::execution::ResolvedResourceLimits> {
+        crate::job::resolve_limits(hypershell_core::execution::JobResourceLimits {
+            max_memory_bytes: self.max_memory_bytes,
+            max_cpu_percent: self.max_cpu_percent,
+            max_processes: self.max_processes,
+        })
+        .map_err(|_| invalid("invalid Legacy resource limits"))
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -89,6 +108,7 @@ fn validate(intent: &RunV2) -> io::Result<()> {
     {
         return Err(invalid("Legacy argument limits exceeded"));
     }
+    intent.resources()?;
     if !valid_abs_path(&intent.program)
         || !valid_abs_path(&intent.workspace)
         || intent.stdin_length as usize > MAX_INPUT
@@ -150,6 +170,9 @@ pub(crate) fn test_request() -> RunV2 {
         stdin_length: 0,
         timeout_ms: None,
         max_output_bytes: None,
+        max_memory_bytes: None,
+        max_cpu_percent: None,
+        max_processes: None,
         policy_source_length: 12,
         restrictions_length: 2,
         agent_root: String::new(),
@@ -166,6 +189,31 @@ mod tests {
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(payload.as_bytes());
         buf
+    }
+
+    #[test]
+    fn broker_defaults_and_rejections() {
+        let mut wire = serde_json::to_value(test_request()).unwrap();
+        for field in ["max_memory_bytes", "max_cpu_percent", "max_processes"] {
+            wire.as_object_mut().unwrap().remove(field);
+        }
+        let decoded = decode_run(&frame(&wire.to_string())).unwrap();
+        let limits = decoded.resources().unwrap();
+        assert_eq!(limits.max_memory_bytes, 2 << 30);
+        assert_eq!(limits.max_cpu_percent, 50);
+        assert_eq!(limits.max_processes, 128);
+        for (key, value) in [
+            ("max_memory_bytes", 0),
+            ("max_memory_bytes", 1),
+            ("max_cpu_percent", 0),
+            ("max_cpu_percent", 101),
+            ("max_processes", 0),
+            ("max_processes", u32::MAX),
+        ] {
+            let mut invalid = wire.clone();
+            invalid[key] = value.into();
+            assert!(decode_run(&frame(&invalid.to_string())).is_err());
+        }
     }
 
     #[test]

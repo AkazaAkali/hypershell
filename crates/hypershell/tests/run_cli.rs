@@ -1230,3 +1230,27 @@ fn restrictions_add_grants_and_keep_nested_profile_readonly_paths() {
     assert_eq!(fs::read(extra.join("out")).unwrap(), b"ok\n");
     assert!(!extra.join(".git/head").exists());
 }
+
+#[test]
+fn malformed_resource_limits_never_start_a_command() {
+    let marker = std::env::temp_dir().join(format!("hypershell-limit-{}", std::process::id()));
+    for flag in ["--max-memory-bytes", "--max-processes", "--max-cpu-percent"] {
+        for invalid in [
+            vec![],
+            vec!["0"],
+            vec!["-1"],
+            vec!["bad"],
+            vec!["1", flag, "1"],
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_hypershell"))
+                .args(["run", flag])
+                .args(invalid)
+                .args(["--", "/usr/bin/touch"])
+                .arg(&marker)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(2));
+            assert!(!marker.exists());
+        }
+    }
+}

@@ -204,10 +204,14 @@ pub(crate) fn request(
         .as_bytes();
     let restrictions =
         serde_json::to_vec(job.snapshot.job_restrictions()).map_err(io::Error::other)?;
+    let resources = crate::job::resolve_limits(job.resources).map_err(io::Error::other)?;
     let request = RunV2 {
         program: string(image)?,
         submitted_program: (program != image).then(|| string(program)).transpose()?,
         args: args.iter().map(|s| string(s)).collect::<io::Result<_>>()?,
+        max_memory_bytes: Some(resources.max_memory_bytes),
+        max_cpu_percent: Some(resources.max_cpu_percent),
+        max_processes: Some(resources.max_processes.into()),
         workspace: string(job.snapshot.workspace_root().as_os_str())?,
         document_hash: job.snapshot.document_hash().to_owned(),
         stdin_length: u32::try_from(input.len()).map_err(io::Error::other)?,
@@ -311,6 +315,7 @@ impl TrialPrepared {
     ) -> Result<Self, hypershell_core::execution::ExecutionError> {
         use hypershell_core::backend::PreparationReport;
         use hypershell_core::execution::{CleanupScope, ExecutionError};
+        let resources = crate::job::resolve_limits(job.resources)?;
         if job.snapshot.declaration().runtime.backend != "windows.legacy"
             || !job.env.is_empty()
             || job.pool.is_some()
@@ -383,11 +388,12 @@ impl TrialPrepared {
                 cleanup_scope: CleanupScope::ProcessTree,
                 controls: crate::backend::legacy_controls(true),
                 details: crate::backend::legacy_boundary_details(serde_json::json!({
-                    "resource_budget": {"wall_time_ms": wall_time_ms},
+                    "resource_budget": {"resources": resources, "wall_time_ms": wall_time_ms},
                 })),
             },
             effective: crate::backend::legacy_boundary_details(serde_json::json!({
                 "direct_network": if direct_deny { "deny" } else { "restricted" },
+                "resources": resources,
                 "wall_time_ms": wall_time_ms,
                 "live_checks_at_launch": true,
             })),
@@ -1101,7 +1107,7 @@ impl<'a> TrialCoordinator<'a> {
         let words = random_cap()?;
         let [a, b, c, d] = words;
         let leaf = format!("task-{a:08x}{b:08x}{c:08x}{d:08x}");
-        let job = crate::job::Job::new()?;
+        let job = crate::job::Job::with_limits(request.resources()?, 0)?;
         let queue_duration = self.enter(peer, &receipt, &snapshot, || {
             if stopped() {
                 Ok(true)
